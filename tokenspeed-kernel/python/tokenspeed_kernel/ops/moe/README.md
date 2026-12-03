@@ -1555,6 +1555,13 @@ precomputed global top-k IDs for a contiguous local expert shard. Deferred
 finalization returns unweighted rows in top-k slot order. The caller owns
 the reduction across EP ranks.
 
+### DeepEP
+
+Use `--all2all-backend deepep` with `--moe-backend auto` or `deep_gemm` for
+MXFP4 or BF16 experts. DeepEP dispatches and combines local token rows.
+Normal mode uses variable-size batches, while low-latency mode uses masked
+grouped GEMMs. Both modes require the SDK's DeepEP and DeepGEMM packages.
+
 ### Native MegaMoE
 
 With `--moe-backend mega_moe`, DeepGEMM owns dispatch, W4A4 expert

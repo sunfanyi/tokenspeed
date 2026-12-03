@@ -3713,13 +3713,17 @@ class ServerArgs:
             raise ValueError("--enable-memory-saver requires --weight-memory-policy")
         if self.enable_memory_saver and current_platform().is_ppu:
             mega_moe_backends = ("mega_moe", "deep_gemm_mega_moe")
-            if self.moe_backend in mega_moe_backends or (
-                self.speculative_algorithm is not None
-                and self.draft_moe_backend in mega_moe_backends
+            if (
+                self.all2all_backend == "deepep"
+                or self.moe_backend in mega_moe_backends
+                or (
+                    self.speculative_algorithm is not None
+                    and self.draft_moe_backend in mega_moe_backends
+                )
             ):
                 raise ValueError(
-                    "PPU MegaMoE cannot use --enable-memory-saver: "
-                    "its native communication buffers do not support pause/resume"
+                    "PPU MegaMoE and DeepEP cannot use --enable-memory-saver: "
+                    "their native communication buffers do not support pause/resume"
                 )
         if self.weight_memory_policy == "discard":
             if self.device == "npu":

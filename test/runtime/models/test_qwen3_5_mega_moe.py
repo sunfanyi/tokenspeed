@@ -75,6 +75,24 @@ def _cpu_shared_add(x, gate, shared, output):
     output.add_(torch.sigmoid(x @ gate)[:, None] * shared)
 
 
+def test_deepep_replicates_shared_expert_with_auto_compute(monkeypatch):
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", MoeBackend.AUTO)
+    monkeypatch.setattr(moe_utils, "ALL2ALL_BACKEND", All2AllBackend.DEEPEP)
+    monkeypatch.setattr(qwen3_5_moe, "MoELayer", CPUExperts)
+    config = Qwen3_5BaseTextConfig(
+        hidden_size=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=64,
+    )
+    mapping = Mapping(
+        rank=0, world_size=2, attn_tp_size=1, moe_tp_size=1, moe_ep_size=2
+    )
+    block = Qwen3_5MoeSparseMoeBlock(config, mapping)
+    assert block.shared_expert.gate_up_proj.weight.shape == (128, 32)
+    assert block.shared_expert.down_proj.weight.shape == (32, 64)
+
+
 @pytest.mark.parametrize("attn_tp", [1, 2, 4])
 @pytest.mark.parametrize("tokens", [0, 1, 3, 8, 11])
 @pytest.mark.parametrize("tune_mode", [False, True])
