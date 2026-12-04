@@ -17,6 +17,7 @@ The adapter supports graph replay.
 
 For FP32 logits and top-k 512, the native PPU selector refines coarse buckets
 in FP32 and preserves exact selection when the candidate buffer overflows.
+It builds against the runtime headers selected by the SAIL toolchain.
 
 ## Native top-k diagnostics
 
@@ -50,6 +51,19 @@ logits and `triton_qsa_block_topk_stream_fp8` selects blocks directly.
 CuTe uses the overlap kernel for E4M3 with a scoring tile adapted from SGLang's [prefill_stream_topk](https://github.com/sgl-project/sglang/blob/c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd/python/sglang/srt/layers/attention/qsa/prefill_stream_topk.py).
 
 ## Streaming block selection
+
+For BF16 or FP16 queries and top-k 512, PPU scores a tile of query rows and
+selects their blocks directly into the output. All tiles reuse one FP32 score
+buffer sized by `max_partial_bytes`. Query rows share keys only within the
+same request, including when a tile cuts through a request. Budgets smaller
+than a score row keep the portable streaming kernel.
+
+For half-precision Q/K with four padded index heads of width 128, PPU score
+tiles with at least 32 query rows and 4,096 block columns can share K across
+up to 32 queries. The group size divides the known request width. Groups of
+16 or 32 use equally many block columns and one pipeline stage to limit
+register pressure. Ragged requests without a known uniform width score one
+query at a time.
 
 On gfx950 the Gluon streaming registration scores and selects row chunks that
 fit `max_partial_bytes` with the gfx950 logits kernels, so both paths select

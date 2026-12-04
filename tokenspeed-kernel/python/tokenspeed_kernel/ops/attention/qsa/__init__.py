@@ -737,7 +737,7 @@ def qsa_block_topk_stream(
     override: str | None,
     solution: str | None,
 ) -> torch.Tensor:
-    """Score and select each row's top-k QSA blocks without materializing scores.
+    """Score and select each row's top-k QSA blocks within the scratch budget.
 
     Args:
         query: Index queries shaped ``[rows, heads, head_dim]``.
@@ -748,7 +748,7 @@ def qsa_block_topk_stream(
         page_size: Compressed rows per page.
         block_topk: Blocks selected per row.
         queries_per_request: Uniform request-run width or None for ragged rows.
-        max_partial_bytes: Memory budget for partial top-k buffers.
+        max_partial_bytes: Memory budget for score tiles or partial top-k buffers.
         enable_pdl: Use programmatic dependent launch where supported.
         override: Optional registered kernel name.
         solution: Optional kernel solution.
@@ -792,6 +792,7 @@ def qsa_block_topk_stream(
             max_partial_bytes=max_partial_bytes,
             enable_pdl=enable_pdl,
         )
+    score_row_bytes = page_table.shape[1] * page_size * 4
     kernel = select_kernel(
         "attention",
         "qsa_block_topk_stream",
@@ -805,6 +806,7 @@ def qsa_block_topk_stream(
             "page_size": page_size,
             "block_topk": block_topk,
             "supported_layout": supported_layout,
+            "fits_score_row": 0 < score_row_bytes <= max_partial_bytes,
         },
         solution=solution,
         override=override,
@@ -1058,14 +1060,15 @@ def qwen4_exp_qsa_block_topk(
             ``None`` for ragged/mixed runs. A positive width must divide rows;
             callers guarantee one owner per run. Each row keeps its frontier.
         max_partial_bytes: Global scratch budget for streaming selection,
-            excluding the output. Grouped CuTe streaming needs no scratch.
+            excluding the output. A streaming provider may hold a tile of
+            FP32 scores. Grouped CuTe streaming needs no scratch.
         max_logits_bytes: Score-matrix budget for ``auto``. Exceeding it
             selects streaming regardless of query size.
         live_page_counts: Optional compressed-cache page count per live request,
             excluding graph padding. Complete four-query SM107 verification can
             use these for selector policy; other layouts retain shape routing.
         path: ``"logits"`` materializes FP32 scores then radix-selects;
-            ``"stream"`` fuses scoring and selection. ``"auto"`` uses the
+            ``"stream"`` scores and selects within the scratch budget. ``"auto"`` uses the
             query-row count, table capacity and supported layout, independently
             of prefill/decode. Explicit paths bypass the logits budget.
         enable_pdl: Explicit programmatic dependent launch ordering.

@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from functools import cache
+from math import gcd
 from pathlib import Path
 
 import torch
@@ -190,6 +191,14 @@ def ppu_qsa_block_topk_select(
     """Return logical block IDs using the PPU current stream for dependencies."""
     if logits.ndim != 2 or logits.dtype != torch.float32 or topk != 512:
         raise ValueError("PPU QSA top-512 requires a 2D FP32 score matrix")
+    output = logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
+    _select_blocks_into(logits, lengths, output)
+    return output
+
+
+def _select_blocks_into(
+    logits: torch.Tensor, lengths: torch.Tensor, output: torch.Tensor
+) -> None:
     rows, cols = logits.shape
     if lengths.shape != (rows,) or lengths.device != logits.device:
         raise ValueError(
@@ -199,11 +208,76 @@ def ppu_qsa_block_topk_select(
         raise ValueError("QSA lengths must be int32 or int64")
     if cols > torch.iinfo(torch.int32).max:
         raise ValueError("QSA block IDs must fit in int32")
-    output = logits.new_empty((rows, topk), dtype=torch.int32)
     if rows == 0 or cols == 0:
-        return output.fill_(-1)
-    if lengths.dtype == torch.int64:
-        lengths = lengths.clamp(0, cols).int()
+        output.fill_(-1)
+        return
     with torch.cuda.device(logits.device):
         _load_fused_qsa_topk().fused_qsa_topk(logits, lengths, output)
-    return output
+
+
+@register_kernel(
+    "attention",
+    "qsa_block_topk_stream",
+    name="ppu_qsa_block_topk_stream",
+    solution="ppu",
+    capability=CapabilityRequirement(vendors=frozenset({"thead"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                query=dense_tensor_format(dtype), key_cache=dense_tensor_format(dtype)
+            )
+            for dtype in (torch.bfloat16, torch.float16)
+        }
+    ),
+    traits={"block_topk": frozenset({512}), "fits_score_row": frozenset({True})},
+    priority=Priority.SPECIALIZED,
+    features=frozenset({"stream"}),
+)
+def ppu_qsa_block_topk_stream(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    page_size: int,
+    block_topk: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Select logical blocks in row tiles. See ``qsa_block_topk_stream`` for arguments and returns."""
+    from tokenspeed_kernel.ops.attention.qsa.triton import score_qsa_blocks_into
+
+    rows = query.shape[0]
+    cols = page_table.shape[1] * page_size
+    selected = query.new_empty((rows, block_topk), dtype=torch.int32)
+    if rows == 0 or cols == 0:
+        return selected.fill_(-1)
+    tile_rows = min(rows, max_partial_bytes // (cols * 4))
+    if tile_rows < 1:
+        raise ValueError("PPU QSA selection requires scratch for one FP32 score row")
+    # Align tiles to a power-of-two divisor of the request width. An odd
+    # scratch capacity must not force independent K loads for every query.
+    run = None
+    if queries_per_request is not None:
+        run = gcd(queries_per_request, 1 << (tile_rows.bit_length() - 1))
+        tile_rows -= tile_rows % run
+    scores = query.new_empty((tile_rows, cols), dtype=torch.float32)
+    for start in range(0, rows, tile_rows):
+        end = min(start + tile_rows, rows)
+        tile = scores[: end - start]
+        lengths = complete_blocks[start:end]
+        score_qsa_blocks_into(
+            query[start:end],
+            key_cache,
+            page_table,
+            request_indices[start:end],
+            lengths,
+            tile,
+            page_size=page_size,
+            queries_per_request=run,
+            enable_pdl=enable_pdl,
+        )
+        _select_blocks_into(tile, lengths, selected[start:end])
+    return selected

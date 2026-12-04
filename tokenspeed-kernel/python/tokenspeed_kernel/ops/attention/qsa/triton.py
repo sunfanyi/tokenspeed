@@ -50,6 +50,7 @@ from tokenspeed_kernel.signature import (
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 _is_nvidia = current_platform().is_nvidia
+_is_ppu = current_platform().is_ppu
 _SCORE_MAX_WAVES = 3
 # Token write locations can exceed int32 while their physical page IDs still fit.
 QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE = torch.int64
@@ -1638,7 +1639,7 @@ def _qwen4_exp_qsa_score_blocks_kernel(
         group_iterations = 1
     for iteration in range(group_iterations):
         group = group_start + iteration * group_step
-        row = group * QUERY_GROUP_SIZE
+        row = group.to(tl.int64) * QUERY_GROUP_SIZE
         tile = tl.program_id(1)
         # Every group stays within one request, but each query keeps its own
         # complete-block frontier and output row.
@@ -1821,26 +1822,63 @@ def triton_qsa_block_scores(
 
     rows = query.shape[0]
     num_blocks = page_table.shape[1] * page_size
-    use_pdl = _is_nvidia and enable_pdl
     logits = torch.empty((rows, num_blocks), dtype=torch.float32, device=query.device)
+    score_qsa_blocks_into(
+        query,
+        key_cache,
+        page_table,
+        request_indices,
+        complete_blocks,
+        logits,
+        page_size=page_size,
+        queries_per_request=queries_per_request,
+        enable_pdl=enable_pdl,
+    )
+    return logits
+
+
+def _score_tile(query_group_size: int) -> tuple[int, int]:
+    # Grouped PPU score tiles gain occupancy with a single pipeline stage.
+    # The largest groups also need narrower column tiles to bound registers.
+    if _is_ppu and query_group_size >= 2:
+        return (query_group_size if query_group_size >= 16 else 128), 1
+    return 128, 2
+
+
+def score_qsa_blocks_into(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    logits: torch.Tensor,
+    *,
+    page_size: int,
+    queries_per_request: int | None,
+    enable_pdl: bool,
+) -> None:
+    """Write valid block scores into contiguous FP32 rows of the supplied logits tile."""
+    rows, num_blocks = logits.shape
     if rows == 0 or num_blocks == 0:
-        return logits
+        return
+    use_pdl = _is_nvidia and enable_pdl
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     block_h = triton.next_power_of_2(query.shape[1])
-    # Long uniform runs reuse K across 32 queries. With four index heads this
-    # exposes a 128-row dot to Blackwell tensor cores instead of padding a
-    # four-row dot to mma.sync's 16-row instruction. Small/ragged batches keep
-    # their latency-oriented grouping; every group stays within one request.
+    # The PPU streaming path can fit only a few hundred rows in a score tile,
+    # even for long prefill runs. Choose from this tile's rows and columns.
     max_query_group = max(1, min(4, 16 // block_h))
-    warm_query_group = (
-        32 if _is_nvidia and block_h == 4 and query.shape[2] == 128 else max_query_group
-    )
-    if rows >= 1024:
-        max_query_group = warm_query_group
+    warm_query_group = max_query_group
+    if block_h == 4 and query.shape[2] == 128:
+        if _is_nvidia:
+            warm_query_group = 32
+            if rows >= 1024:
+                max_query_group = 32
+        elif _is_ppu and query.dtype in (torch.bfloat16, torch.float16):
+            warm_query_group = 32
+            if rows >= 32 and num_blocks >= 4096:
+                max_query_group = 32
     query_group_size = math.gcd(queries_per_request or 1, max_query_group)
-    # The old 512-block tile used 129 KiB shared memory for 4x128 BF16 heads,
-    # limiting a B300 SM to one CTA. 128 blocks leave room for concurrent CTAs.
-    block_n = 128
+    block_n, num_stages = _score_tile(query_group_size)
     query_groups = rows // query_group_size
     sm_count = current_platform().sm_count
     args = (
@@ -1886,17 +1924,20 @@ def triton_qsa_block_scores(
             for table_stride in (1, 16, 17):
                 warm_args[-2] = table_stride
                 for power in range(warm_query_group.bit_length()):
+                    warm_group = 1 << power
+                    warm_block_n, warm_stages = _score_tile(warm_group)
                     for loop_groups in (False, True):
                         variant = _qwen4_exp_qsa_score_blocks_kernel.warmup(
                             *warm_args,
                             **{
                                 **constants,
-                                "QUERY_GROUP_SIZE": 1 << power,
+                                "QUERY_GROUP_SIZE": warm_group,
+                                "BLOCK_N": warm_block_n,
                                 "LOOP_QUERY_GROUPS": loop_groups,
                             },
                             grid=(1,),
                             num_warps=4,
-                            num_stages=2,
+                            num_stages=warm_stages,
                             **pdl_kwargs,
                         )
                         max_active_ctas(variant)
@@ -1907,7 +1948,7 @@ def triton_qsa_block_scores(
         **constants,
         grid=(1,),
         num_warps=4,
-        num_stages=2,
+        num_stages=num_stages,
         **pdl_kwargs,
     )
     grid = _score_grid(
@@ -1917,7 +1958,6 @@ def triton_qsa_block_scores(
         sm_count,
     )
     kernel[grid](*args, *constants.values())
-    return logits
 
 
 def triton_qsa_block_topk_select(

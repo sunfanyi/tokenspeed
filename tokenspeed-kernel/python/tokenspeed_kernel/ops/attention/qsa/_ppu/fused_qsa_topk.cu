@@ -75,13 +75,15 @@ struct Histogram {
 };
 
 // One CTA owns the selection for a row, including exact refinement on overflow.
+template <typename Length>
 __global__ void fused_qsa_topk_kernel(const float* scores, int64_t row_stride,
-                                      int64_t col_stride, const int* lengths,
+                                      int64_t col_stride, const Length* lengths,
                                       int64_t length_stride, int cols, int* output) {
   int row = blockIdx.x;
   scores += row * row_stride;
   output += static_cast<int64_t>(row) * kTopK;
-  unsigned length = min(cols, max(0, lengths[row * length_stride]));
+  int64_t frontier = lengths[row * length_stride];
+  unsigned length = frontier <= 0 ? 0 : frontier >= cols ? cols : static_cast<unsigned>(frontier);
   int t = threadIdx.x;
   if (length <= kTopK) {
     if (t < kTopK) output[t] = t < length ? t : -1;
@@ -196,10 +198,15 @@ using tvm::ffi::TensorView;
 void fused_qsa_topk(TensorView scores, TensorView lengths, TensorView output) {
   auto device = scores.device();
   auto stream = static_cast<hggcStream_t>(TVMFFIEnvGetStream(device.device_type, device.device_id));
-  fused_qsa_topk_kernel<<<scores.size(0), kThreads, 0, stream>>>(
-      static_cast<const float*>(scores.data_ptr()), scores.stride(0), scores.stride(1),
-      static_cast<const int*>(lengths.data_ptr()), lengths.stride(0), scores.size(1),
-      static_cast<int*>(output.data_ptr()));
+  auto launch = [&](auto* frontiers) {
+    fused_qsa_topk_kernel<<<scores.size(0), kThreads, 0, stream>>>(
+        static_cast<const float*>(scores.data_ptr()), scores.stride(0), scores.stride(1),
+        frontiers, lengths.stride(0), scores.size(1), static_cast<int*>(output.data_ptr()));
+  };
+  if (lengths.dtype().bits == 64)
+    launch(static_cast<const int64_t*>(lengths.data_ptr()));
+  else
+    launch(static_cast<const int32_t*>(lengths.data_ptr()));
   auto status = hggcGetLastError();
   TVM_FFI_ICHECK(status == hggcSuccess) << hggcGetErrorString(status);
 }
