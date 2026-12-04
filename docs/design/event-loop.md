@@ -463,7 +463,8 @@ the attention backends only tick the device counter (`StepCounter`).
 Each armed producer step gets one tick, after all of its cache writes have
 been queued on the producer stream. Splitting a layer's DSA index-cache write
 into kernel-sized chunks does not add producer steps: only the final chunk
-publishes cache readiness.
+publishes cache readiness. A Qwen QSA query shard with no local queries still
+records its step after writing the replicated KV and index keys.
 
 The layerwise device counter lives in the CPU-backed cache transfer region.
 It advances in place so sleep and wake preserve its address and value. The

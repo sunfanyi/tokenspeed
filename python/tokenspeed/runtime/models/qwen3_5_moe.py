@@ -31,9 +31,11 @@ from tokenspeed_kernel.ops.activation.triton import (
     moe_finalize_gate_add,
 )
 from tokenspeed_kernel.ops.moe import moe_warmup, try_router_gemm_nvfp4
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig
+from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -230,18 +232,26 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                     "EPLB or redundant experts"
                 )
             if mapping.attn.tp_size == mapping.moe.tp_ep_size:
-                raise ValueError(
-                    "Qwen3.5 MegaMoE requires scattered MoE rows: attention TP must "
-                    "differ from MoE TP*EP; TP8/EP8 is unsupported. Use DP4/TP2/EP8 "
-                    "or DP8/TP1/EP8."
-                )
+                if not (
+                    isinstance(config, Qwen4ExpTextConfig)
+                    and isinstance(quant_config, Mxfp4Config)
+                    and current_platform().is_ppu
+                    and mapping.attn.has_qcp
+                    and mapping.moe.tp_size == 1
+                    and mapping.attn.tp_group == mapping.moe.ep_group
+                ):
+                    raise ValueError(
+                        "Qwen3.5 MegaMoE requires scattered MoE rows when "
+                        "attention TP and MoE TP*EP have the same width"
+                    )
         self.comm_manager = CommManager(
             mapping=mapping,
             layer_id=layer_index,
             is_moe=True,
             prev_is_moe=_is_moe_layer(layer_index - 1, config),
             dense_batch_invariant=False,
-            query_sharded=False,
+            query_sharded=isinstance(config, Qwen4ExpTextConfig)
+            and mapping.attn.has_qcp,
         )
 
         if self.tp_size > config.num_experts:
@@ -361,7 +371,10 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         max_num_tokens_per_gpu: int,
         ctx: ForwardContext,
     ) -> torch.Tensor:
-        """Route already-scattered rows, including empty collective owners."""
+        """Route each token once and return the row layout of the caller."""
+        scatter_decode = self.mapping.attn.has_qcp and ctx.query_shard is None
+        if scatter_decode:
+            hidden_states = self.comm_manager.slice_scattered_rows(hidden_states, ctx)
         num_tokens = hidden_states.shape[0]
         if num_tokens > 0:
             router_logits, _ = self.gate(hidden_states)
@@ -406,6 +419,8 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 shared_output,
                 output,
             )
+        if scatter_decode:
+            return self.comm_manager.gather_scattered_rows(output, ctx)
         return output
 
     def _try_router_quantization(self, hidden_states, ctx):

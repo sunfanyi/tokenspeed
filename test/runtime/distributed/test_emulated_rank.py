@@ -139,6 +139,7 @@ def test_shared_expert_check_is_sized_by_its_process_group(emulated_manager):
 def _server_args(arch: ArchVersion = ArchVersion(9, 5), **overrides) -> ServerArgs:
     platform = SimpleNamespace(
         is_amd=True,
+        is_ppu=False,
         is_nvidia=False,
         is_npu=False,
         is_hopper_plus=False,

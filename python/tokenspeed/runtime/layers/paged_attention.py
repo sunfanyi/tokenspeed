@@ -77,13 +77,12 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class QueryShardGather:
-    """Where a query shard's latent rows come together before the KV write.
+    """Where projected query-shard rows come together before the cache write.
 
-    Under query context parallelism every rank rotates its own rows and the
-    prologue all-gathers the rotated latent over ``group`` (per-rank counts
-    ``plan.row_counts``) and puts it in span order (``plan.to_span_order``)
-    before the owner-masked store of the whole extend span, so page ownership
-    stays independent of the query shard.
+    Gather over ``group`` with ``plan.row_counts`` and restore span order
+    with ``plan.to_span_order``. Page ownership stays independent of the
+    query shard. MLA gathers rotated latents; QSA gathers packed projections
+    before its prologue and index-key compression.
 
     Attributes:
         plan: The forward's shard plan (``ctx.query_shard``).

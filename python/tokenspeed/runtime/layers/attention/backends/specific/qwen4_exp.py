@@ -239,6 +239,10 @@ class Qwen4ExpBackend(AttentionBackend):
             backend.init_cuda_graph_state(max_bs, **kwargs)
 
     def init_forward_metadata(self, *args, **kwargs) -> None:
+        # QSA restore/writes, GDN and PLE all consume the full chronological
+        # span. Only the indexer's selection and sparse attend use local rows.
+        if kwargs.get("query_shard") is not None:
+            kwargs = {**kwargs, "query_shard": None}
         for backend in self.child_backends():
             backend.init_forward_metadata(*args, **kwargs)
 

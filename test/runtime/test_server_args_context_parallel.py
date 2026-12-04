@@ -90,7 +90,7 @@ def test_off_by_default_everywhere():
     ],
 )
 def test_the_roles_that_take_the_flags(kwargs):
-    validate_context_parallel_roles(**kwargs)
+    validate_context_parallel_roles(**kwargs, allow_aggregated_qcp=False)
 
 
 @pytest.mark.parametrize(
@@ -147,7 +147,7 @@ def test_the_roles_that_take_the_flags(kwargs):
 )
 def test_the_roles_that_refuse_the_flags(kwargs, match):
     with pytest.raises(ValueError, match=match):
-        validate_context_parallel_roles(**kwargs)
+        validate_context_parallel_roles(**kwargs, allow_aggregated_qcp=False)
 
 
 def test_the_decode_role_reads_the_shards_with_dcp():
@@ -198,6 +198,40 @@ def test_the_prefill_role_accepts_a_full_tp_query_shard():
     # The GPU DSA backend keeps its prefill eager under a shard; the launch
     # does not have to say so.
     assert not args.disable_prefill_graph
+
+
+def test_aggregated_qcp_checks_the_resolved_modelscope_target(monkeypatch, tmp_path):
+    from tokenspeed_kernel.platform import current_platform
+    from transformers import Qwen3Config
+
+    from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4MoeConfig
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+
+    monkeypatch.setenv("TOKENSPEED_USE_MODELSCOPE", "1")
+    argv = [
+        "--model=test/uncached",
+        "--attn-tp-size=2",
+        "--query-context-parallel-size=2",
+        "--ep-size=2",
+        "--moe-backend=mega_moe",
+        "--disable-prefill-graph",
+    ]
+    if not current_platform().is_ppu:
+        with pytest.raises(ValueError, match="requires --disaggregation-mode prefill"):
+            prepare_server_args(argv)
+        return
+    args = prepare_server_args(argv)
+    args.mapping.rank = 0
+    Qwen4MoeConfig(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config={"indexer_n_heads": 2},
+    ).save_pretrained(tmp_path / "qwen4")
+    target = load_model_config(args, str(tmp_path / "qwen4"), draft_of=None)
+    assert target.hf_text_config.indexer_n_heads == 2
+
+    Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path / "qwen3")
+    with pytest.raises(ValueError, match="requires --disaggregation-mode prefill"):
+        load_model_config(args, str(tmp_path / "qwen3"), draft_of=None)
 
 
 def test_the_prefill_role_shards_its_pages_without_a_query_shard():
@@ -397,20 +431,17 @@ def _dsa_attn_config(**overrides):
     return AttnConfig(**kwargs)
 
 
-def test_the_attention_config_pins_query_sharding_to_a_bf16_native_cache():
-    """The sharded KV write stores gathered rows with ``latent_store``, which
-    writes native rows only: an FP8 / MXFP8 / per-token-head cache is refused
-    where the config is built -- the one place that sees the resolved cache
-    dtype -- not at the first write."""
+def test_dsa_query_sharding_requires_native_bf16_or_packed_mxfp8():
     import torch
 
     assert _dsa_attn_config().qcp_size == 2
+    _dsa_attn_config(kv_cache_dtype=torch.uint8, kv_cache_mxfp8=True)
     for overrides in (
         {"kv_cache_dtype": torch.float8_e4m3fn},
         {"kv_cache_dtype": torch.float8_e4m3fn, "kv_cache_mxfp8": True},
         {"kv_cache_quant_method": "per_token_head"},
     ):
-        with pytest.raises(ValueError, match="bf16 KV cache"):
+        with pytest.raises(ValueError, match="bf16 or packed MXFP8 KV cache"):
             _dsa_attn_config(**overrides)
     # Off, the same caches are allowed.
     _dsa_attn_config(

@@ -430,23 +430,26 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
 
 
 @pytest.mark.parametrize(
-    "attn_tp_size,moe_ep_size,whole_batches",
+    "attn_tp_size,moe_ep_size,query_shard_size,whole_batches",
     [
         # DeepSeek V4.1 admits MegaMoE with attention TP == MoE TP x EP (the
         # attention all-reduce leaves every rank its group's whole batch) or
         # with attention TP 1 (also Qwen3.5's DP8/TP1/EP8).
-        (4, 4, True),
-        (8, 8, True),
-        (1, 4, True),
-        (1, 8, True),
+        (4, 4, 1, True),
+        (8, 8, 1, True),
+        (1, 4, 1, True),
+        (1, 8, 1, True),
         # Qwen3.5 MegaMoE under DP4/TP2/EP8 and DP2/TP4/EP8 stages
         # reduce-scatter shards with uneven live rows: route every row.
-        (2, 8, False),
-        (4, 8, False),
+        (2, 8, 1, False),
+        (4, 8, 1, False),
+        # QCP also scatters replicated decode rows before MegaMoE dispatch.
+        (4, 4, 4, False),
+        (8, 8, 8, False),
     ],
 )
-def test_whole_batch_layouts_are_attention_tp_1_or_the_moe_size(
-    attn_tp_size, moe_ep_size, whole_batches
+def test_mega_moe_whole_batch_layouts(
+    attn_tp_size, moe_ep_size, query_shard_size, whole_batches
 ):
     world_size = max(attn_tp_size, moe_ep_size)
     mapping = Mapping(
@@ -454,6 +457,7 @@ def test_whole_batch_layouts_are_attention_tp_1_or_the_moe_size(
         world_size=world_size,
         attn_tp_size=attn_tp_size,
         attn_dp_size=world_size // attn_tp_size,
+        attn_qcp_size=query_shard_size,
         moe_tp_size=1,
         moe_ep_size=moe_ep_size,
     )
@@ -461,12 +465,15 @@ def test_whole_batch_layouts_are_attention_tp_1_or_the_moe_size(
         mega_moe_stages_whole_batches(
             attention_tp_size=mapping.attn.tp_size,
             moe_tp_ep_size=mapping.moe.tp_ep_size,
+            query_shard_size=mapping.attn.qcp_size,
         )
         is whole_batches
     )
 
 
-def _runner_live_pair(monkeypatch, moe_backend, attn_tp_size, moe_ep_size):
+def _runner_live_pair(
+    monkeypatch, moe_backend, attn_tp_size, moe_ep_size, query_shard_size
+):
     """A CUDA ForwardStepRunner's live-request pair under ``moe_backend``."""
     from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
     from tokenspeed.runtime.layers.moe import utils as moe_utils
@@ -505,7 +512,7 @@ def _runner_live_pair(monkeypatch, moe_backend, attn_tp_size, moe_ep_size):
         prefill_graph_capture_batch_sizes=None,
         enable_adaptive_verify=False,
         enable_dp_local_cuda_graph=False,
-        query_shard_size=1,
+        query_shard_size=query_shard_size,
         query_shard_rank=0,
         enable_memory_saver=False,
         data_parallel_size=world_size // attn_tp_size,
@@ -528,19 +535,19 @@ def _runner_live_pair(monkeypatch, moe_backend, attn_tp_size, moe_ep_size):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    "attn_tp_size,moe_ep_size,armed",
+    "attn_tp_size,moe_ep_size,query_shard_size,armed",
     # Whole-batch layouts arm the pair; Qwen3.5's DP4/TP2/EP8 does not.
-    [(4, 4, True), (1, 8, True), (2, 8, False)],
+    [(4, 4, 1, True), (1, 8, 1, True), (2, 8, 1, False), (4, 4, 4, False)],
 )
 def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
-    monkeypatch, attn_tp_size, moe_ep_size, armed
+    monkeypatch, attn_tp_size, moe_ep_size, query_shard_size, armed
 ):
     from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
 
     from tokenspeed.runtime.layers.moe.utils import MoeBackend
 
     pair = _runner_live_pair(
-        monkeypatch, MoeBackend.MEGA_MOE, attn_tp_size, moe_ep_size
+        monkeypatch, MoeBackend.MEGA_MOE, attn_tp_size, moe_ep_size, query_shard_size
     )
     # Armed, the runner's padded replays write the very pair every MegaMoE
     # staging reads; otherwise it writes none and MegaMoE routes every row.
@@ -565,7 +572,7 @@ def test_runner_arms_gluon_petit_live_rows_only_for_whole_batch_layouts(
     from tokenspeed.runtime.layers.moe.utils import MoeBackend
 
     pair = _runner_live_pair(
-        monkeypatch, MoeBackend.GLUON_PETIT, attn_tp_size, moe_ep_size
+        monkeypatch, MoeBackend.GLUON_PETIT, attn_tp_size, moe_ep_size, 1
     )
     # Armed, a padded decode replay writes the pair every Petit launch reads
     # (its Stage1 dispatch and Combine take num_tokens * live // padded rows),

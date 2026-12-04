@@ -219,6 +219,8 @@ def _checkpoint_architectures(
     return list(architectures) if isinstance(architectures, list) else []
 
 
+_MEGA_MOE_BACKENDS = ("mega_moe", "deep_gemm_mega_moe")
+
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
@@ -235,19 +237,18 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
 )
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
-# Target architectures whose MTP drafts take --speculative-draft-moe-
-# quantization. Qwen4 MoE targets run the Qwen4-Exp runtime and share its MTP
-# draft.
-DRAFT_MOE_QUANTIZATION_ARCHITECTURES = (
+# Qwen4 MoE and Qwen4-Exp targets share the QSA and MTP implementations.
+QWEN4_TARGET_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
     "Qwen4MoeForCausalLM",
     "Qwen4MoeForConditionalGeneration",
 )
+DRAFT_MOE_QUANTIZATION_ARCHITECTURES = QWEN4_TARGET_ARCHITECTURES
 # Target architectures whose MTP drafts take --speculative-draft-lm-head-
 # quantization (their drafts implement quantize_lm_head).
 DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
-    *DRAFT_MOE_QUANTIZATION_ARCHITECTURES,
+    *QWEN4_TARGET_ARCHITECTURES,
     # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
     "Glm53FlashForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
@@ -367,8 +368,9 @@ def validate_context_parallel_roles(
     dcp_size: int,
     qcp_size: int,
     disaggregation_mode: str,
+    allow_aggregated_qcp: bool,
 ) -> None:
-    """Validate KVP/DCP roles and the PD-prefill-only QCP layout.
+    """Validate KVP/DCP roles and which engines may shard extend queries.
 
     Aggregated and PD decode engines require explicit DCP matching KVP.
     """
@@ -382,13 +384,13 @@ def validate_context_parallel_roles(
             f"or decode (got {disaggregation_mode!r})"
         )
     if qcp_size > 1:
-        if disaggregation_mode != "prefill":
+        if disaggregation_mode != "prefill" and not (
+            disaggregation_mode == "null" and allow_aggregated_qcp and kvp_size == 1
+        ):
             raise ValueError(
                 "--query-context-parallel-size > 1 requires --disaggregation-mode "
-                f"prefill (got {disaggregation_mode!r}): the query shard is a "
-                "prefill-role layout whose decode arm runs every row on every "
-                "rank (the drafter's steps only), which no engine serving "
-                "steady-state decode should pay"
+                "prefill except for aggregated PPU Qwen4 QSA with replicated KV "
+                f"(got {disaggregation_mode!r})"
             )
         if kvp_size not in (1, qcp_size):
             raise ValueError(
@@ -1309,10 +1311,9 @@ class ServerArgs:
             raise ValueError("DP-local CUDA graphs require CUDA graphs")
         if self.speculative_algorithm != "DSPARK":
             raise ValueError("DP-local CUDA graphs currently require DSPARK")
-        mega_moe_backends = ("mega_moe", "deep_gemm_mega_moe")
         if (
-            self.moe_backend not in mega_moe_backends
-            or (self.draft_moe_backend or self.moe_backend) not in mega_moe_backends
+            self.moe_backend not in _MEGA_MOE_BACKENDS
+            or (self.draft_moe_backend or self.moe_backend) not in _MEGA_MOE_BACKENDS
         ):
             raise ValueError(
                 "DP-local CUDA graphs require MegaMoE for both target and draft"
@@ -2104,6 +2105,8 @@ class ServerArgs:
             dcp_size=self.decode_context_parallel_size,
             qcp_size=self.mapping.attn.qcp_size,
             disaggregation_mode=self.disaggregation_mode,
+            # ModelConfig checks the target after resolving the checkpoint.
+            allow_aggregated_qcp=current_platform().is_ppu,
         )
         validate_qcp(
             qcp_size=self.mapping.attn.qcp_size,
@@ -2135,6 +2138,36 @@ class ServerArgs:
                 logger.warning("--mm-encoder-tp-mode data on nnodes>1 is experimental")
 
         logger.info(f"Parallelism configuration:\n{self.mapping!s}")
+
+    def validate_qwen4_qcp(self) -> None:
+        """Qwen4 QSA owns query rows; recurrent layers own heads on every row."""
+        attn = self.mapping.attn
+        if not current_platform().is_ppu or self.device != "cuda":
+            raise ValueError("Qwen4 QSA query context parallelism requires PPU")
+        if self.moe_backend not in _MEGA_MOE_BACKENDS or self.all2all_backend != "none":
+            raise ValueError(
+                "PPU Qwen4 QCP uses MegaMoE for the scattered expert rows; "
+                "set --moe-backend mega_moe --all2all-backend none"
+            )
+        if self.speculative_algorithm is not None or not (
+            self.disable_prefill_graph or self.enforce_eager
+        ):
+            raise ValueError(
+                "PPU Qwen4 QCP requires no speculation, and "
+                "--disable-prefill-graph"
+            )
+        if (
+            self.mapping.has_pp
+            or attn.head_tp_size != 1
+            or attn.kvp_size != 1
+            or self.mapping.linear_attn.tp_size != attn.qcp_size
+            or self.mapping.moe.tp_size != 1
+            or self.mapping.moe.ep_size != attn.qcp_size
+        ):
+            raise ValueError(
+                "PPU Qwen4 QCP requires PP1, replicated QSA heads "
+                "and KV, GDN TP and EP equal to QCP, and MoE TP1"
+            )
 
     def _validate_decode_tp_layouts(self):
         """Constraints of the TP layouts over ranks holding different rows:
@@ -3712,13 +3745,12 @@ class ServerArgs:
         if self.enable_memory_saver and self.weight_memory_policy is None:
             raise ValueError("--enable-memory-saver requires --weight-memory-policy")
         if self.enable_memory_saver and current_platform().is_ppu:
-            mega_moe_backends = ("mega_moe", "deep_gemm_mega_moe")
             if (
                 self.all2all_backend == "deepep"
-                or self.moe_backend in mega_moe_backends
+                or self.moe_backend in _MEGA_MOE_BACKENDS
                 or (
                     self.speculative_algorithm is not None
-                    and self.draft_moe_backend in mega_moe_backends
+                    and self.draft_moe_backend in _MEGA_MOE_BACKENDS
                 )
             ):
                 raise ValueError(
@@ -6874,11 +6906,12 @@ class ServerArgs:
             "--query-context-parallel-size",
             type=int,
             default=ServerArgs.query_context_parallel_size,
-            help="Query context parallelism (QCP) on the PD prefill role: shard "
-            "every extend forward's query rows over the attention TP group, rank "
-            "r computing a contiguous slice of the chunk's rows against the "
-            "gathered KV history of its requests. Requires --disaggregation-mode "
-            "prefill, must equal --attn-tp-size and keeps the prefill eager. "
+            help="Query context parallelism (QCP): shard each extend forward's "
+            "query rows over the attention TP group. The PPU Qwen4 QSA target "
+            "also supports aggregated serving with replicated QSA heads and KV, "
+            "separate full-order decode batches and --disable-prefill-graph. "
+            "Other families require --disaggregation-mode prefill. QCP must "
+            "equal --attn-tp-size and keeps the prefill eager. "
             "--kv-parallel-size must be 1 or equal to it. GPU DSA attention "
             "needs it equal to --kv-parallel-size and a bf16 KV cache; its "
             "attention weights are head-replicated unless --attn-head-tp-size "

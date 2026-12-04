@@ -3599,15 +3599,7 @@ class ModelExecutor:
                         decode_width=self.config.output_length,
                     )
                 query_shard = None
-                if self.config.query_shard_size > 1:
-                    # The shard splits the packed extend span; host integers
-                    # from the same lengths gather_ids come from. The prefill
-                    # role never carries decode rows, so num_extends == bs.
-                    if num_extends != bs:
-                        raise RuntimeError(
-                            "query context parallelism shards pure extend "
-                            f"forwards; got {bs - num_extends} decode requests"
-                        )
+                if self.config.query_shard_size > 1 and num_extends:
                     query_shard = QueryShardPlan.from_forward(
                         total_tokens=total_tokens,
                         input_lengths=forward_op.input_lengths[:bs],

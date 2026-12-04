@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 import torch
 
-from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.configs.model_config import ModelConfig, is_qwen4_exp
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -98,6 +98,16 @@ class MHAConfig(SoftmaxAttnConfig):
         )
 
         hf_config = model_config.hf_config
+        attn = server_args.mapping.attn
+        qsa_qcp = (
+            attn.qcp_size > 1
+            and (not is_draft or server_args.speculative_algorithm == "MTP")
+            and is_qwen4_exp(hf_config)
+            and getattr(model_config.hf_text_config, "indexer_n_heads", None)
+            is not None
+        )
+        if qsa_qcp and not is_draft:
+            server_args.validate_qwen4_qcp()
         cache_layer_types = resolve_cache_layer_types(
             hf_config,
             num_layers=model_config.num_attention_layers,
@@ -118,7 +128,12 @@ class MHAConfig(SoftmaxAttnConfig):
             num_attention_heads=model_config.num_attention_heads,
             num_kv_heads=model_config.num_key_value_heads,
             head_dim=model_config.head_dim,
-            attn_tp_size=server_args.attn_tp_size or server_args.mapping.attn.tp_size,
+            attn_tp_size=(
+                attn.head_tp_size
+                if qsa_qcp
+                else (server_args.attn_tp_size or attn.tp_size)
+            ),
+            qsa_qcp=qsa_qcp,
             cache_layer_types=cache_layer_types,
             sliding_window_tokens=sliding_window_tokens,
             skip_softmax_threshold=server_args.skip_softmax_threshold,
@@ -135,6 +150,7 @@ class MHAConfig(SoftmaxAttnConfig):
                 draft_block_causal=(
                     draft_block_decode and block_draft_is_causal(hf_config)
                 ),
+                shards_query_context=qsa_qcp,
                 shards_kv_history=False,
             ),
         )

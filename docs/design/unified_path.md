@@ -2789,10 +2789,9 @@ memory use and performance in addition to kernel correctness.
 
 ## Query context parallelism
 
-`--query-context-parallel-size N` (`mapping.attn.qcp_*`, `N ==
-attn.tp_size == attn.kvp_size`) shards every extend forward of a PD prefill
-engine over the attention TP group, over the pages `--kv-parallel-size N`
-shards. One forward, one path: the scheduler plans the whole
+For GPU DSA, `--query-context-parallel-size N` (`mapping.attn.qcp_*`,
+`N == attn.tp_size == attn.kvp_size`) shards every extend forward of a PD
+prefill engine over the attention TP group and its KV pages. The scheduler plans the whole
 chunk on every rank, the executor builds a `QueryShardPlan` from the request
 lengths (`execution/query_shard.py`) and puts it on
 `ForwardContext.query_shard`. The shard is zigzag per request: every
@@ -2830,6 +2829,18 @@ row-layout and request-history consumers; API 3 adapters are incompatible.
 indices (use `device="cpu"` for host-only plans).
 The CPU permutation tables are `span_to_gather_cpu` and `gather_to_span_cpu`;
 their target-device copies are `span_to_gather` and `gather_to_span`.
+
+The T-HEAD Qwen4-Exp hybrid uses the same per-request zigzag plan on
+aggregated prefill with replicated QSA history (`--kv-parallel-size 1`).
+Each rank computes the sparse attention queries and launches MegaMoE for
+its own new rows. The model gathers token IDs and positions once for chronological consumers.
+The model keeps hyperconnection and MLP activations on their row owners,
+restoring chronological order for PLE and the tensor-parallel GDN scan.
+GDN sums the head projections and returns each owner's rows. The model
+returns the owned hidden rows to the logits processor. This layout also
+applies to partial chunks and packed requests; HC projections compute only
+the owned rows, without padding back to the full chunk height.
+A pure decode step uses the usual replicated token layout.
 
 Adapter migration: a query shard no longer exposes a contiguous range
 (`local_slice`, `local_start`, `local_end`). Use `local_row_ids` for device

@@ -57,7 +57,11 @@ from tokenspeed.runtime.utils.hf_transformers_utils import (
     model_loader_architectures,
     resolve_architecture,
 )
-from tokenspeed.runtime.utils.server_args import ServerArgs, kernel_override_env_key
+from tokenspeed.runtime.utils.server_args import (
+    QWEN4_TARGET_ARCHITECTURES,
+    ServerArgs,
+    kernel_override_env_key,
+)
 from tokenspeed.runtime.utils.spec_block_geometry import (
     BLOCK_SPEC_ALGORITHMS,
     count_dspark_stages,
@@ -895,6 +899,19 @@ class ModelConfig:
 
         self.hf_text_config = get_hf_text_config(self.hf_config)
         if not is_draft_worker:
+            if (
+                server_args.query_context_parallel_size > 1
+                and server_args.disaggregation_mode == "null"
+            ):
+                architecture = resolve_architecture(self.hf_config)
+                if (
+                    architecture not in QWEN4_TARGET_ARCHITECTURES
+                    or getattr(self.hf_text_config, "indexer_n_heads", None) is None
+                ):
+                    raise ValueError(
+                        "--query-context-parallel-size > 1 requires --disaggregation-mode "
+                        f"prefill except for aggregated PPU Qwen4 QSA (got {architecture})"
+                    )
             _configure_inkling2_loop(server_args, self.hf_text_config)
         # A registered model states its own family facts; in-tree models
         # without a profile still resolve through the architecture tables.

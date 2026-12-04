@@ -1266,9 +1266,9 @@ def _prepare_fixed_workspaces(
             qsa_bf16_scratch
         )
         allocated = True
-    # V4.1 allocates its gathered projections and per-request packed history
-    # per forward; it has no DSA history gather workspace to reserve.
-    if config.qcp_size > 1 and config.component(DeepseekV41Config) is None:
+    # Only DSA gathers paged histories for a query shard. Qwen QSA keeps
+    # history replicated and V4.1 constructs its packed history per forward.
+    if config.qcp_size > 1 and config.component(DSAConfig) is not None:
         actual_bytes += backend.preallocate_history_gather_workspace(config.context_len)
         allocated = True
         if draft_backend is not None:

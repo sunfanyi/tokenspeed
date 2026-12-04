@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 import torch
@@ -39,6 +40,7 @@ from tokenspeed.runtime.layers.attention.qsa.slot_expansion import DeferredQSASl
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
 
 def decode_query_lengths(
@@ -85,6 +87,36 @@ class QSADraftRows:
 
 
 @dataclass(frozen=True)
+class QSAQueryShard:
+    logical_positions: torch.Tensor
+    request_indices: torch.Tensor
+    complete_blocks: torch.Tensor
+    offsets: tuple[int, ...]
+    queries_per_request: int | None
+
+    @classmethod
+    def from_span(
+        cls,
+        plan: QueryShardPlan,
+        logical: torch.Tensor,
+        requests: torch.Tensor,
+        complete: torch.Tensor,
+    ) -> QSAQueryShard:
+        ids = plan.local_row_ids
+        counts = plan.local_rows_per_request
+        # Consecutive local rows of a request share the same compressed keys.
+        # A uniform run can share K loads even when its positions are zigzag.
+        width = counts[0] if counts and counts[0] and len(set(counts)) == 1 else None
+        return cls(
+            logical.index_select(0, ids),
+            requests.index_select(0, ids),
+            complete.index_select(0, ids),
+            tuple(accumulate(counts, initial=0)),
+            width,
+        )
+
+
+@dataclass(frozen=True)
 class QSALayout:
     """Layer-invariant cache geometry for one QSA model forward.
 
@@ -104,6 +136,7 @@ class QSALayout:
     full_page_table: torch.Tensor
     full_kernel_page_size: int
     reset_draft_tags: torch.Tensor | None
+    query_shard: QSAQueryShard | None = None
 
 
 def qsa_forward_layout(
@@ -168,6 +201,7 @@ def qsa_forward_layout(
             draft_logical_positions=reset_draft_tags,
         )
     )
+    plan = ctx.query_shard
     layout = QSALayout(
         seq_lens=seq_lens,
         logical_positions=logical,
@@ -180,6 +214,11 @@ def qsa_forward_layout(
         full_page_table=full.page_table,
         full_kernel_page_size=full.kernel_page_size,
         reset_draft_tags=reset_draft_tags,
+        query_shard=(
+            QSAQueryShard.from_span(plan, logical, requests, complete_blocks)
+            if plan is not None
+            else None
+        ),
     )
     ctx.attn_backend.sparse_topk.qsa_metadata = layout
     return layout
