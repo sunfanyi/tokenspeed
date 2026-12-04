@@ -53,3 +53,6 @@ settings for aggregated serving on eight ranks.
 
 Each rank processes its own prefill query rows and stores the full KV
 history in BF16 or FP8 E4M3. Keep prefill and decode batches separate.
+For chain MTP, set `index_share_for_mtp_iteration` to `false` and select
+a draft backend compatible with the draft weights, such as
+`--draft-moe-backend flashinfer_cutlass` for BF16 experts where available.

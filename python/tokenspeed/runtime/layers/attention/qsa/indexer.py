@@ -553,15 +553,19 @@ class QSAIndexer(nn.Module):
             and not backend.is_draft
         )
         is_draft = backend.is_draft
-        is_draft_first_step = is_draft and ctx.draft_narrowing is not None
+        narrow_draft = is_draft and ctx.draft_narrowing is not None
+        # QCP keeps all local queries at step zero, but starts a new draft ring.
+        is_draft_first_step = narrow_draft or (is_draft and ctx.query_shard is not None)
         is_draft_decode_step = (
             is_draft and ctx.draft_narrowing is None and ctx.forward_mode.is_decode()
         )
         draft_scratch = None
         if is_draft_decode_step and token_k.shape[0] != ctx.bs:
             raise RuntimeError("QSA draft decode requires one row per request")
-        if is_draft_first_step or is_draft_decode_step:
+        if narrow_draft or is_draft_decode_step:
             draft_scratch = self.draft_scratch(ctx.bs, token_k.dtype, token_k.device)
+        elif is_draft_first_step:
+            draft_scratch = self._draft_scratch.get((ctx.bs, token_k.device))
         layout = qsa_forward_layout(
             ctx,
             num_rows,
@@ -577,7 +581,7 @@ class QSAIndexer(nn.Module):
         qsa_locs = layout.qsa_locs
         recent_locs = layout.recent_locs
         write_mask = None
-        if is_draft_first_step:
+        if narrow_draft:
             # Layout uses the target's verify window. The draft then publishes
             # its accepted frontier for the write mask and the live attention.
             ctx.draft_narrowing.publish_accepted_prefix()

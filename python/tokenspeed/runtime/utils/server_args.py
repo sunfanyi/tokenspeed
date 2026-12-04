@@ -2160,8 +2160,11 @@ class ServerArgs:
             raise ValueError(
                 "Qwen4 QCP requires aggregated serving without monokernels"
             )
-        if self.speculative_algorithm is not None:
-            raise ValueError("Qwen4 QCP does not support speculation")
+        if (
+            self.speculative_algorithm not in (None, "MTP")
+            or self.speculative_draft_tree
+        ):
+            raise ValueError("Qwen4 QCP supports chain MTP or no speculation")
         if not (self.disable_prefill_graph or self.enforce_eager):
             raise ValueError("Qwen4 QCP requires --disable-prefill-graph")
         if (

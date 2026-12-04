@@ -234,6 +234,48 @@ def test_aggregated_qcp_checks_the_resolved_modelscope_target(monkeypatch, tmp_p
         load_model_config(args, str(tmp_path / "qwen3"), draft_of=None)
 
 
+def test_aggregated_qcp_chain_mtp_uses_the_same_query_shard(tmp_path):
+    from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4MoeConfig
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+    from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+
+    Qwen4MoeConfig(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config={"indexer_n_heads": 2},
+    ).save_pretrained(tmp_path)
+    args = prepare_server_args(
+        [
+            f"--model={tmp_path}",
+            "--world-size=4",
+            "--data-parallel-size=1",
+            "--query-context-parallel-size=4",
+            "--ep-size=4",
+            "--moe-backend=mega_moe",
+            "--draft-moe-backend=flashinfer_cutlass",
+            "--speculative-algorithm=MTP",
+            "--kv-cache-dtype=fp8_e4m3",
+            "--disable-prefill-graph",
+        ]
+    )
+    args.mapping.rank = 1
+    target = load_model_config(args, args.model, draft_of=None)
+    draft = load_model_config(args, args.model, draft_of=target)
+    config = MHAConfig.generate(args, target)
+    draft_config = MHAConfig.generate(args, draft, is_draft=True)
+    assert draft_config.qcp_group == config.qcp_group == (0, 1, 2, 3)
+    assert draft_config.kvp_size == config.kvp_size == 1
+    component = draft_config.component(MHAConfig)
+    assert component.attn_tp_size == 1
+    assert component.num_kv_heads == draft.num_key_value_heads
+    assert not args.enforce_eager
+
+    Qwen4MoeConfig(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+    ).save_pretrained(tmp_path / "no_indexer")
+    with pytest.raises(ValueError, match="aggregated Qwen4 QSA"):
+        load_model_config(args, str(tmp_path / "no_indexer"), draft_of=target)
+
+
 def test_the_prefill_role_shards_its_pages_without_a_query_shard():
     args = prepare_server_args(BASE[:6] + BASE[8:])
     assert args.mapping.attn.has_kvp and not args.mapping.attn.has_qcp

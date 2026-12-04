@@ -101,7 +101,7 @@ class MHAConfig(SoftmaxAttnConfig):
         attn = server_args.mapping.attn
         qsa_qcp = (
             attn.qcp_size > 1
-            and not is_draft
+            and (not is_draft or server_args.speculative_algorithm == "MTP")
             and is_qwen4_exp(hf_config)
             and getattr(model_config.hf_text_config, "indexer_n_heads", None)
             is not None
