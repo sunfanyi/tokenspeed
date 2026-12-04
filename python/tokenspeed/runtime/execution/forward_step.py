@@ -628,7 +628,14 @@ class ForwardStepRunner:
             attention_tp_size=config.attention_tp_size,
             moe_tp_ep_size=config.moe_tp_ep_size,
         )
-        if torch.device(self.device).type == "cuda" and whole_batches:
+        # Aggregated QCP partitions replicated decode rows before dispatch.
+        # Batch-wide live counts cannot describe the live rows in that slice.
+        split_decode = config.query_shard_size > 1 and not config.prefill_only
+        if (
+            torch.device(self.device).type == "cuda"
+            and whole_batches
+            and not split_decode
+        ):
             # Imported here: layers.moe imports this module (latent.py).
             from tokenspeed.runtime.layers.moe.utils import (
                 get_moe_backend,

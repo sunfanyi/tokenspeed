@@ -622,15 +622,21 @@ def _qsa_router(
 
 
 def _qsa_root(
-    *, kernel_page_size: int | None, max_bs: int, spec: int, is_draft: bool
+    *,
+    kernel_page_size: int | None,
+    max_bs: int,
+    spec: int,
+    is_draft: bool,
+    device: str = "cpu",
 ) -> Qwen4ExpBackend:
     config = _qsa_config(kernel_page_size=kernel_page_size, max_bs=max_bs, spec=spec)
     config.is_draft = is_draft
+    config.device = device
     router = attention_registry.create_paged_router(
         config, AttentionArch.MHA, backend_name="qsa"
     )
     pool = make_qsa_pool_for_layers(
-        device="cpu",
+        device=device,
         layer_ids=(3,),
         field_layer_offset=0,
         num_layers=4,
@@ -652,18 +658,19 @@ def _qsa_extend_round(
     query_lengths: list[int],
 ) -> None:
     bs = len(seq_lens)
+    device = block_tables[FULL_ATTENTION].device
     seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
     lengths = torch.tensor(query_lengths, dtype=torch.int32)
     router.init_forward_metadata(
         bs,
         bs,
-        torch.arange(1, bs + 1, dtype=torch.int32),
-        seq_lens,
+        torch.arange(1, bs + 1, dtype=torch.int32, device=device),
+        seq_lens.to(device),
         ForwardMode.EXTEND,
         block_tables=block_tables,
-        extend_seq_lens=lengths,
+        extend_seq_lens=lengths.to(device),
         extend_seq_lens_cpu=lengths,
-        extend_prefix_lens=seq_lens - lengths,
+        extend_prefix_lens=(seq_lens - lengths).to(device),
         extend_prefix_lens_cpu=seq_lens - lengths,
         extend_replay_lens_cpu=torch.zeros_like(seq_lens),
         extend_prompt_lens_cpu=seq_lens,
@@ -890,7 +897,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
         )
     )
 
-    indexer._project_qk_raw = lambda hidden: (
+    indexer._project_qk_raw = lambda hidden, *, key_rows=None: (
         torch.zeros((2, 1)),
         torch.ones((2, 1, 1)),
     )
@@ -1002,7 +1009,10 @@ def test_qsa_forward_uses_indexer_verify_state_without_model_binding(
     indexer.compress_ratio = 4
     pool = SimpleNamespace(layerwise_load_tracker=None)
     indexer.cache_fields = lambda pool: (None, torch.empty(0), None)
-    indexer._project_qk_raw = lambda hidden: (hidden, hidden[:, None, :])
+    indexer._project_qk_raw = lambda hidden, *, key_rows=None: (
+        hidden,
+        hidden[:, None, :],
+    )
     selection_widths = []
 
     def select(q, *args, **kwargs):
@@ -1014,6 +1024,7 @@ def test_qsa_forward_uses_indexer_verify_state_without_model_binding(
     draft_scratch = tuple(torch.empty(2) for _ in range(3))
     indexer.draft_scratch = lambda *args: draft_scratch
     prepared = SimpleNamespace(
+        query_shard=None,
         logical_positions=torch.arange(8),
         request_indices=torch.zeros(8, dtype=torch.int64),
         qsa_locs=torch.ones(8, dtype=torch.int32),
@@ -1272,7 +1283,9 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
         target_capture_sink=None,
     )
     layer._project_qkv = lambda hidden: (q, k, v, None)
-    layer.indexer = (lambda hidden, positions, context: topk) if sparse else None
+    layer.indexer = (
+        (lambda hidden, positions, context, *, key_rows=None: topk) if sparse else None
+    )
     layer.o_proj = lambda hidden: (hidden, None)
     attn_mode = ForwardMode.DECODE if narrow and not sparse else mode
     round_ctx = ctx

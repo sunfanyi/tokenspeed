@@ -2806,10 +2806,9 @@ memory use and performance in addition to kernel correctness.
 
 ## Query context parallelism
 
-`--query-context-parallel-size N` (`mapping.attn.qcp_*`, `N ==
-attn.tp_size == attn.kvp_size`) shards every extend forward of a PD prefill
-engine over the attention TP group, over the pages `--kv-parallel-size N`
-shards. One forward, one path: the scheduler plans the whole
+For GPU DSA, `--query-context-parallel-size N` (`mapping.attn.qcp_*`,
+`N == attn.tp_size == attn.kvp_size`) shards every extend forward of a PD
+prefill engine over the attention TP group and its KV pages. The scheduler plans the whole
 chunk on every rank, the executor builds a `QueryShardPlan` from the request
 lengths (`execution/query_shard.py`) and puts it on
 `ForwardContext.query_shard`. The shard is zigzag per request: every
@@ -2847,6 +2846,20 @@ row-layout and request-history consumers; API 3 adapters are incompatible.
 indices (use `device="cpu"` for host-only plans).
 The CPU permutation tables are `span_to_gather_cpu` and `gather_to_span_cpu`;
 their target-device copies are `span_to_gather` and `gather_to_span`.
+
+Qwen4 QSA uses the same zigzag plan for aggregated prefill with
+replicated KV. Each rank projects its own rows. The model gathers QKV and
+index QK in request order for the existing cache writes, then selects local
+queries for top-k and sparse attention. Even a rank with no queries writes
+the full history.
+
+PLE processes the complete span so that convolution taps and checkpoints
+follow request order. GDN scans the span by head and reduce-scatters the
+projected rows back to their owners. Hyperconnections and MegaMoE operate
+on local rows.
+A pure decode step uses the usual replicated token layout. MegaMoE slices
+those rows before dispatch and gathers the outputs again. Padded replay
+therefore skips whole-batch live counts only on this split decode layout.
 
 Adapter migration: a query shard no longer exposes a contiguous range
 (`local_slice`, `local_start`, `local_end`). Use `local_row_ids` for device
@@ -3146,8 +3159,11 @@ backend declares `CudaGraphSupport(prefill_graph=False)` under a query shard
 and the executor never captures one (it also refuses to replay a prefill
 graph for a sharded forward). A graph-capable form needs equal padding on
 every rank so the gathers are even collectives inside the captured segment.
-Each rule lives once: the prefill role and `--kv-parallel-size` equal to the
-shard in `validate_context_parallel_roles`; MIXED rounds, attention DP and
+For DSA, `validate_context_parallel_roles` checks the prefill role and
+`AttnConfig` requires `--kv-parallel-size` to equal the shard width.
+The aggregated exception is checked against the resolved Qwen4 QSA target,
+with its replicated layout validated by `validate_qwen4_qcp`. Other checks
+cover MIXED rounds, attention DP and
 dense / MoE groups that are neither 1 nor the attention TP width in
 `validate_qcp`; the shard width (`N == attn.tp_size`) in `Mapping`; and the
 attention family (GPU DSA), device, and KV cache (bf16: the gathered write is

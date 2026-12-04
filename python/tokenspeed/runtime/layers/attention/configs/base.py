@@ -152,6 +152,8 @@ class SoftmaxAttnConfig(AttnComponentSpec):
     # Optional model-specific implementation of this paged attention family.
     paged_backend_cls: type | None = None
     is_dsa: ClassVar[bool] = False
+    # QSA shards queries over replicated full-history K/V heads.
+    qsa_qcp: bool = False
     # Whether this family stores a latent KV page (MLA and its DSA variant) as
     # opposed to K/V head rows (MHA, MSA). A draft of the latter kind plans an
     # attention family of its own beside an MLA target.
@@ -264,7 +266,18 @@ class AttnConfig:
             )
         if self.kv_cache_dtype == torch.int8:
             raise ValueError("INT8 KV cache is not supported by the runtime")
-        if self.qcp_size > 1:
+        if self.qcp_size > 1 and softmax_components[0].qsa_qcp:
+            if (
+                self.kvp_size != 1
+                or self.kv_cache_dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+                or self.kv_cache_mxfp8
+                or self.kv_cache_quant_method != "none"
+            ):
+                raise ValueError(
+                    "Qwen4 QCP requires replicated BF16 or FP8 E4M3 KV "
+                    "without an additional KV quantization method"
+                )
+        elif self.qcp_size > 1:
             softmax = softmax_components[0]
             # DSA gathers paged history; V4.1 publishes its packed KV from
             # gathered projections and keeps full logical metadata.
@@ -273,7 +286,7 @@ class AttnConfig:
                 is_v41 or (softmax.is_dsa and softmax.backend_name in (None, "dsa"))
             ):
                 raise ValueError(
-                    "query context parallelism requires GPU DSA or V4.1 attention; "
+                    "query context parallelism requires DSA, V4.1 or Qwen4 QSA; "
                     f"got {softmax.backend_name!r}"
                 )
             if not is_v41 and self.qcp_size != self.kvp_size:
@@ -385,7 +398,7 @@ def model_wide_kwargs(
     convention — the raw speculative width).
 
     ``shards_query_context`` says whether this family can compute a query
-    context parallel shard (GPU DSA through the MLA config, and V4.1). It only
+    context parallel shard (DSA, V4.1, or Qwen4 QSA). It only
     affects a draft config; ``__post_init__`` refuses a target that cannot shard.
 
     ``shards_kv_history`` says whether this family's draft can live in a

@@ -3783,10 +3783,11 @@ class ModelExecutor:
                         decode_width=self.config.output_length,
                     )
                 query_shard = None
-                if self.config.query_shard_size > 1:
-                    # The shard splits the packed extend span; host integers
-                    # from the same lengths gather_ids come from. The prefill
-                    # role never carries decode rows, so num_extends == bs.
+                # Aggregated QCP runs pure decode with replicated rows. Only
+                # a pure extend is sharded, and PD prefill never runs decode.
+                if self.config.query_shard_size > 1 and (
+                    num_extends or self.config.prefill_only
+                ):
                     if num_extends != bs:
                         raise RuntimeError(
                             "query context parallelism shards pure extend "

@@ -58,6 +58,7 @@ from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     build_moe_checkpoint_loader,
 )
+from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.layers.ple_lookup import PLELookup
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
@@ -419,7 +420,7 @@ class Qwen4ExpAttentionDecoderLayer(
             is_moe=self.is_moe,
             prev_is_moe=self.is_moe,
             dense_batch_invariant=False,
-            query_sharded=False,
+            query_sharded=mapping.attn.has_qcp,
         )
         # FP8 projections keep their packed serial path.
         self.qsa_fork = StreamFork(None if enable_fp8_attn_proj else alt_stream)
@@ -458,6 +459,12 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
     ) -> torch.Tensor:
+        plan = ctx.query_shard
+        key_rows = (
+            QueryShardGather(plan, self.mapping.attn.qcp_group)
+            if plan is not None
+            else None
+        )
         overlap = self._can_overlap_qsa(hidden_states, ctx)
         capturing = overlap and torch.cuda.is_current_stream_capturing()
         if overlap:
@@ -474,14 +481,20 @@ class Qwen4ExpAttentionDecoderLayer(
                         raw_q, token_k, positions, ctx
                     )
             q, k, v, gate = self._project_qkv(hidden_states)
-            if overlap:
+            if plan is not None:
+                q, k, v = gather_query_rows(
+                    torch.cat((q.flatten(1), k, v), dim=-1), plan, key_rows.group
+                ).split((self.q_size, self.kv_size, self.kv_size), dim=-1)
+            if overlap or plan is not None:
                 # Prologue remains the sole owner of head transforms and KV
                 # writes. Core attention below consumes its prepared query.
                 q = self.attn.prologue(q, k, v, positions, ctx).q
+                if plan is not None:
+                    q = q.index_select(0, plan.local_row_ids)
                 k = v = None
-            else:
+            if not overlap:
                 selected_slots = (
-                    self.indexer(hidden_states, positions, ctx)
+                    self.indexer(hidden_states, positions, ctx, key_rows=key_rows)
                     if self.indexer is not None
                     else None
                 )
@@ -490,6 +503,13 @@ class Qwen4ExpAttentionDecoderLayer(
             ctx.attn_backend.sparse_topk.qsa_selection.selected_blocks.record_stream(
                 main_stream
             )
+        if plan is not None and not hidden_states.shape[0]:
+            # The KV and index writes are queued. This rank skips the attention
+            # call that normally records the layer's producer step.
+            with ctx.attn_backend.record_pd_cache_step(
+                ctx.forward_mode, writes_in_call=False, record_kv_cache=None
+            ):
+                return hidden_states
         fuse_output_quant = self._should_fuse_output_quant(gate)
         attention_output = self._attn(
             positions,
@@ -633,10 +653,25 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         input_deepstack_embeds: torch.Tensor | None = None,
     ):
         del pp_proxy_tensors
+        plan = ctx.query_shard
         hidden_states = (
-            self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            self.embed_tokens(input_ids, query_shard=plan)
+            if input_embeds is None
+            else input_embeds
         )
-        rows = hidden_states.shape[0]
+        if plan is not None:
+            # PLE histories and QSA cache writes follow chronological rows;
+            # activations, including fused MTP inputs, stay on their owners.
+            input_ids = gather_query_rows(input_ids, plan, self.mapping.attn.qcp_group)
+            # A one-token mRoPE view may be contiguous with token stride > 1.
+            positions = (
+                gather_query_rows(
+                    positions.movedim(-1, 0), plan, self.mapping.attn.qcp_group
+                )
+                .movedim(0, -1)
+                .clone(memory_format=torch.contiguous_format)
+            )
+        rows = plan.total_rows if plan is not None else hidden_states.shape[0]
         if self.monokernel_state is not None:
             self.monokernel_state.start_step()
         if self.layers and self.layers[0].prefetches_ple(rows, ctx):

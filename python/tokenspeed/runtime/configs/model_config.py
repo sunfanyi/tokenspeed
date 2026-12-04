@@ -894,6 +894,21 @@ class ModelConfig:
         )
 
         self.hf_text_config = get_hf_text_config(self.hf_config)
+        if (
+            self.mapping is not None
+            and self.mapping.attn.has_qcp
+            and server_args.disaggregation_mode == "null"
+        ):
+            architecture = resolve_architecture(self.hf_config)
+            if (
+                architecture not in QWEN4_ARCHITECTURES
+                or (architecture == "Qwen4ExpForCausalLMNextN") != self.is_draft_worker
+                or getattr(self.hf_text_config, "indexer_n_heads", None) is None
+            ):
+                raise ValueError(
+                    "--query-context-parallel-size > 1 requires --disaggregation-mode "
+                    f"prefill except for aggregated Qwen4 QSA (got {architecture})"
+                )
         if not is_draft_worker:
             _configure_inkling2_loop(server_args, self.hf_text_config)
         # A registered model states its own family facts; in-tree models
