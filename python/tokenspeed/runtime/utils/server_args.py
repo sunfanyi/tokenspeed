@@ -2149,11 +2149,11 @@ class ServerArgs:
                 "PPU Qwen4 QCP uses MegaMoE for the scattered expert rows; "
                 "set --moe-backend mega_moe --all2all-backend none"
             )
-        if self.speculative_algorithm is not None or not (
+        if self.speculative_algorithm not in (None, "MTP") or not (
             self.disable_prefill_graph or self.enforce_eager
         ):
             raise ValueError(
-                "PPU Qwen4 QCP requires no speculation, and "
+                "PPU Qwen4 QCP requires MTP or no speculation, and "
                 "--disable-prefill-graph"
             )
         if (

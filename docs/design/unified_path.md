@@ -2833,7 +2833,8 @@ their target-device copies are `span_to_gather` and `gather_to_span`.
 The T-HEAD Qwen4-Exp hybrid uses the same per-request zigzag plan on
 aggregated prefill with replicated QSA history (`--kv-parallel-size 1`).
 Each rank computes the sparse attention queries and launches MegaMoE for
-its own new rows. The model gathers token IDs and positions once for chronological consumers.
+its own new rows. Target and draft consume the ordinary shard inputs;
+the model gathers token IDs and positions once for chronological consumers.
 The model keeps hyperconnection and MLP activations on their row owners,
 restoring chronological order for PLE and the tensor-parallel GDN scan.
 GDN sums the head projections and returns each owner's rows. The model
@@ -2841,6 +2842,12 @@ returns the owned hidden rows to the logits processor. This layout also
 applies to partial chunks and packed requests; HC projections compute only
 the owned rows, without padding back to the full chunk height.
 A pure decode step uses the usual replicated token layout.
+MTP consumes the target's owned HC rows on its first extend step and gathers
+only the sampled rows at the model exit. Its QSA cache writes use the full
+chronological positions, while its ordinary BF16 MoE gathers owner rows and
+reduce-scatters expert outputs. Subsequent draft steps and target verify
+use the existing decode path and CUDA graphs. QCP prefill stays eager;
+MTP index sharing across iterations is currently unsupported under QCP.
 
 Adapter migration: a query shard no longer exposes a contiguous range
 (`local_slice`, `local_start`, `local_end`). Use `local_row_ids` for device

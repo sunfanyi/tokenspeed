@@ -538,7 +538,10 @@ class Eagle(HiddenStateDrafter):
             global_num_tokens=draft_input.global_num_tokens,
             global_bs=draft_input.global_bs,
             all_decode_or_idle=draft_input.all_decode_or_idle,
-            draft_narrowing=narrowing,
+            # A query shard keeps its owner rows through the model. Its
+            # logits processor gathers the sampled rows across the group;
+            # batch-global gather_ids cannot narrow local rows mid-layer.
+            draft_narrowing=(narrowing if draft_input.query_shard is None else None),
             query_shard=draft_input.query_shard,
         )
         # The step-0 rows: the whole span, or the target's shard of it.

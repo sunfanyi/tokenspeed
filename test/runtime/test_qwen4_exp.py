@@ -1127,6 +1127,7 @@ def test_qwen4_exp_qsa_reuses_per_forward_metadata_across_layers(monkeypatch) ->
         bs=2,
         forward_mode=ForwardMode.EXTEND,
         attn_backend=backend,
+        query_shard=None,
     )
     outputs = (
         torch.tensor([4, 5, 6, 7, 8, 9, 10, 11]),
@@ -4581,3 +4582,46 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         graph.replay()
         torch.testing.assert_close(captured, expected, atol=0, rtol=0)
         torch.testing.assert_close(cache, expected_cache, atol=0, rtol=0)
+
+
+def test_qwen4_mtp_qcp_cache_keeps_replicated_heads(tmp_path):
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    _tiny_ple_config(
+        architectures=["Qwen4ExpForCausalLM"],
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        indexer_n_heads=4,
+        ple_layer_ids=[],
+    ).save_pretrained(tmp_path)
+    args = ServerArgs(
+        model=str(tmp_path),
+        world_size=4,
+        attn_tp_size=4,
+        query_context_parallel_size=4,
+        disaggregation_mode="prefill",
+        speculative_algorithm="MTP",
+        speculative_num_steps=3,
+        speculative_num_draft_tokens=4,
+        disable_prefill_graph=True,
+        dtype="bfloat16",
+        kv_cache_dtype="bfloat16",
+        max_num_seqs=8,
+    )
+    args.mapping.rank = 0
+    model = ModelConfig(
+        str(tmp_path),
+        trust_remote_code=False,
+        server_args=args,
+        model_override_args="{}",
+        dtype="bfloat16",
+        is_draft_worker=True,
+    )
+    config = MHAConfig.generate(args, model, is_draft=True)
+    component = config.component(MHAConfig)
+    assert config.qcp_size == 4
+    assert config.qcp_group == (0, 1, 2, 3)
+    assert config.kvp_size == 1
+    assert component.attn_tp_size == 1
+    assert component.num_kv_heads == 2
+    assert config.cache_cell_size() == 2 * 16 * 2 * 2

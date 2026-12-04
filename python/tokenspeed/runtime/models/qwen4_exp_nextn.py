@@ -358,6 +358,11 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         config.ple_layer_ids = []
         self.config = config
         self.index_share_for_mtp_iteration = _mtp_index_sharing_enabled(config)
+        if mapping.attn.has_qcp and self.index_share_for_mtp_iteration:
+            raise ValueError(
+                "Qwen4-Exp QCP MTP requires index_share_for_mtp_iteration=False; "
+                "shared top-k rows are local to their query owner"
+            )
         self.mapping = mapping
         self.quant_config = quant_config
         self.hidden_size = int(config.hidden_size)
@@ -572,9 +577,15 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
                 )
             else:
                 fused = self._fuse_inputs(
-                    self.model.embed_tokens(input_ids), captured_hidden_states
+                    self.model.embed_tokens(input_ids, query_shard=ctx.query_shard),
+                    captured_hidden_states,
                 )
-        with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
+        collective_rows, global_rows = (
+            (ctx.input_num_tokens, ctx.global_num_tokens)
+            if ctx.query_shard is not None
+            else (ctx.bs, ctx.global_bs)
+        )
+        with report_collective_sizing(ctx, collective_rows, global_rows):
             try:
                 hidden_states, aux_hidden_states = self.model(
                     input_ids,
