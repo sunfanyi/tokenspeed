@@ -731,6 +731,16 @@ def gdn_decode_step(
         ),
         "strided_state": not initial_state.is_contiguous(),
     }
+    packed_qkv = None
+    if current_platform().is_ppu:
+        packed_qkv = sail.decode_view(
+            (q, k, v, a, b, A_log, dt_bias),
+            (initial_state, initial_state_indices, output_state_indices),
+            solution=solution,
+            override=override,
+        )
+        if packed_qkv is not None:
+            traits["packed_pla_abi"] = True
     if solution != "flashinfer":
         # Only the legacy FlashInfer solution retains its old padding contract.
         # Other named solutions must still accept the actual state dtype.
@@ -745,6 +755,9 @@ def gdn_decode_step(
         solution=solution,
         override=override,
     )
+    packed_args = (
+        {"packed_qkv": packed_qkv} if kernel.name == "sail_pla_gdn_decode_step" else {}
+    )
     with kernel_scope(
         "attention",
         "gdn_decode_step",
@@ -756,6 +769,7 @@ def gdn_decode_step(
         head_v_dim=value_head_dim,
     ):
         return kernel(
+            **packed_args,
             q=q,
             k=k,
             v=v,
@@ -1929,6 +1943,8 @@ def _gdn_decode_feature_kernel(
     probe = torch.empty(0, dtype=dtype, device="meta")
     signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = dict(traits)
+    if op == "gdn_decode_step" and current_platform().is_ppu:
+        traits.setdefault("packed_pla_abi", sail.supports_pla_decode(solution))
     output_only = op == "gdn_decode_mtp" and traits["output_only"]
     traits.setdefault(
         "padding_safe",
@@ -2619,7 +2635,7 @@ def gdn_replay_commit_supported(
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
-from tokenspeed_kernel.ops.attention.gdn import ppu  # noqa: E402
+from tokenspeed_kernel.ops.attention.gdn import ppu, sail  # noqa: E402
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 

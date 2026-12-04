@@ -27,3 +27,13 @@ would lower to an unsupported two-byte async copy, so it uses per-tile replay.
 
 The SDK kernel stages value and state copies without inline L1 prefetch
 assembly. Its reduction order matches per-tile replay on PPU.
+
+## Packed decode
+
+Graph warmup and capture select SAIL PLA for BF16 packed QKV and 128-wide
+BF16 K-last state when `batch_size * local_value_heads` exceeds three times
+the device's compute-unit count. Smaller graphs and eager decode use Triton.
+The packed kernel updates private live pages in place when the decay bias is
+exactly representable in BF16.
+The same graph uses the Triton recurrence for independent read/write pages,
+padding and full-precision bias.
