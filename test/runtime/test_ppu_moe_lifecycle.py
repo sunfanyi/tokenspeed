@@ -38,7 +38,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import register_workspace_region
 
 
-def _check_ppu_moe_lifecycle():
+def _check_ppu_moe_lifecycle(bf16_backend):
     from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.moe import utils as moe_utils
@@ -61,7 +61,6 @@ def _check_ppu_moe_lifecycle():
         numerics="auto",
         enable_memory_saver=False,
     )
-    moe_utils.MOE_BACKEND = moe_utils.MoeBackend.AUTO
     moe_utils.ALL2ALL_BACKEND = moe_utils.All2AllBackend.NONE
     config = Qwen4ExpTextConfig(
         hidden_size=128,
@@ -75,14 +74,16 @@ def _check_ppu_moe_lifecycle():
     )
     saver = TorchMemorySaverAdapter.create(enable=False, device="cuda")
     with saver.region(tag="weights", enable_cpu_backup=True), torch.device("cuda"):
-        blocks = torch.nn.ModuleList(
-            [
+        blocks = torch.nn.ModuleList()
+        for q in (None, quant):
+            moe_utils.MOE_BACKEND = (
+                bf16_backend if q is None else moe_utils.MoeBackend.AUTO
+            )
+            blocks.append(
                 Qwen3_5MoeSparseMoeBlock(
                     config, mapping, q, layer_index=0, prefix="model.layers.0.mlp"
                 )
-                for q in (None, quant)
-            ]
-        )
+            )
         with torch.no_grad():
             for block in blocks:
                 for name, parameter in block.named_parameters():
@@ -118,7 +119,8 @@ def _check_ppu_moe_lifecycle():
         ]
         for rows in (3, 7, 8, 13, 16, 19, 33, 64, 129, 256):
             forward(0, rows)
-    assert all(compile.call_count == 0 for compile in compiles)
+    if bf16_backend != moe_utils.MoeBackend.DEEP_GEMM:
+        assert all(compile.call_count == 0 for compile in compiles)
     expected = [forward(index, 17).cpu() for index in range(2)]
     graph = torch.cuda.CUDAGraph()
     with saver.cuda_graph(
@@ -133,6 +135,8 @@ def _check_ppu_moe_lifecycle():
 
 
 def _check_ppu_moe_allocations(first_entry):
+    from tokenspeed.runtime.layers.moe.utils import MoeBackend
+
     workspace_pool = torch.cuda.MemPool()
     register_workspace_region(lambda: torch.cuda.use_mem_pool(workspace_pool))
     if first_entry == "fp8":
@@ -151,7 +155,9 @@ def _check_ppu_moe_allocations(first_entry):
         )
         del a, b, sa, sb
     for _ in range(3):
-        _check_ppu_moe_lifecycle()
+        _check_ppu_moe_lifecycle(
+            MoeBackend.DEEP_GEMM if first_entry == "bf16" else MoeBackend.TRITON
+        )
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -169,7 +175,7 @@ def _check_ppu_moe_allocations(first_entry):
 
 
 @pytest.mark.skipif(not current_platform().is_ppu, reason="T-HEAD PPU required")
-@pytest.mark.parametrize("first_entry", ["fp8", "mxfp4"])
+@pytest.mark.parametrize("first_entry", ["fp8", "mxfp4", "bf16"])
 def test_ppu_moe_lifecycle(first_entry):
     subprocess.run(
         [

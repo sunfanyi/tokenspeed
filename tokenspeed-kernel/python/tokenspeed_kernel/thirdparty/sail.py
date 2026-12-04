@@ -93,3 +93,37 @@ def mxfp4_moe(
         activated, w2, None, output, experts, counts
     )
     return output, inverse
+
+
+def bf16_moe(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    local_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return expert-sorted BF16 rows and the canonical-route inverse map."""
+    import deep_gemm
+
+    _initialize_runtime(x.device.index)
+    config, counts, expert_blocks, token_ids, num_blocks, inverse, experts = (
+        deep_gemm.moe_align_block_size(x, w13, local_ids)
+    )
+    intermediate = torch.empty(
+        (local_ids.numel(), w13.shape[1]), dtype=x.dtype, device=x.device
+    )
+    deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_fused(
+        x, w13, intermediate, counts, expert_blocks, token_ids, num_blocks, config
+    )
+    activated = deep_gemm.activation_and_mul(
+        deep_gemm.ActivationMode.SILU,
+        deep_gemm.QuantMode.BF16,
+        intermediate,
+        route_ids=experts,
+    )
+    output = torch.empty(
+        (local_ids.numel(), w2.shape[1]), dtype=x.dtype, device=x.device
+    )
+    deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_nopad(
+        activated, w2, output, experts, counts
+    )
+    return output, inverse

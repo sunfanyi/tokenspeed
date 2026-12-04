@@ -263,7 +263,8 @@ def test_fp8_channel_gemm(rows, n, k):
 @pytest.mark.parametrize(
     "rows,hidden,intermediate,experts,topk,ep_rank,solution",
     [
-        (3, 128, 64, 4, 2, 0, "triton"),
+        (17, 128, 64, 4, 2, 0, "triton"),
+        (3, 128, 64, 4, 2, 0, "deep_gemm"),
         (1, 2560, 160, 16, 10, 0, None),
         (17, 2560, 640, 128, 10, 1, None),
     ],
@@ -302,7 +303,11 @@ def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
         features=frozenset(),
         solution=solution,
     )
-    assert plan["apply_kernel_name"] == "ppu_bf16_precomputed_moe_apply"
+    assert plan["apply_kernel_name"] == (
+        "deep_gemm_ppu_bf16_precomputed_moe_apply"
+        if solution != "triton"
+        else "ppu_bf16_precomputed_moe_apply"
+    )
     expected_routes = torch.zeros(
         rows * topk, hidden, device="cuda", dtype=torch.bfloat16
     )
@@ -310,7 +315,10 @@ def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
         token, slot = torch.where(ids == expert + ep_rank * experts)
         if not token.numel():
             continue
-        gate, up = (x[token].float() @ w.w13_weight[expert].float().t()).chunk(2, -1)
+        gate_up = x[token].float() @ w.w13_weight[expert].float().t()
+        if solution != "triton":
+            gate_up = gate_up.bfloat16().float()
+        gate, up = gate_up.chunk(2, -1)
         mid = (F.silu(gate) * up).bfloat16()
         expected_routes[token * topk + slot] = (
             mid.float() @ w.w2_weight[expert].float().t()
@@ -347,7 +355,18 @@ def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
     graph.replay()
     torch.testing.assert_close(captured, torch.zeros_like(captured), rtol=0, atol=0)
 
-    if rows == 17:
+    empty = moe_apply(
+        plan,
+        x[:0],
+        w,
+        None,
+        routing_staged=False,
+        topk_ids=ids[:0],
+        topk_weights=scores[:0],
+    )
+    torch.testing.assert_close(empty, x[:0], rtol=0, atol=0)
+
+    if rows == 17 and solution == "triton":
         plan["warmup_max_num_tokens"] = 256
         plan["warmup"](plan, w)
         with assert_no_triton_compile(

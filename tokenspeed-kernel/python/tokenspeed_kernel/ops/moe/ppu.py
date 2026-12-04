@@ -29,7 +29,12 @@ from tokenspeed_kernel.ops.moe._triton.common import _validate_topk
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.thirdparty.sail import available, mxfp4_moe, prepare_mxfp4_scales
+from tokenspeed_kernel.thirdparty.sail import (
+    available,
+    bf16_moe,
+    mxfp4_moe,
+    prepare_mxfp4_scales,
+)
 from tokenspeed_kernel.weights import get_weight_broker
 
 
@@ -149,6 +154,84 @@ def ppu_mxfp4_precomputed_moe_apply(
     return output, None, torch.where(ids.flatten() >= 0, canonical, -1)
 
 
+_BF16_TRAITS = {
+    "weight_dtype": frozenset({"unquant"}),
+    "activation": frozenset({"silu", "swiglu"}),
+    "swiglu_form": frozenset({"standard"}),
+    "activation_clamped": frozenset({False}),
+    "routing_mode": frozenset({"precomputed_topk"}),
+    "internal_activation_dtype": frozenset({"input"}),
+    "supports_ep": frozenset({True, False}),
+    "supports_all_to_all_ep": frozenset({False}),
+    "supports_deferred_finalize": frozenset({True, False}),
+    "deferred_finalize_is_slot_sum": frozenset({True}),
+    "combine_order": frozenset({"rank"}),
+    "supports_bias": frozenset({False}),
+    "hidden_alignment": frozenset({128}),
+    "ispp_alignment": frozenset({32}),
+    "precision_policy": frozenset({"default"}),
+}
+
+
+@register_kernel(
+    "moe",
+    "apply",
+    name="deep_gemm_ppu_bf16_precomputed_moe_apply",
+    solution="deep_gemm",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits=_BF16_TRAITS,
+    features={"cuda_graph"},
+    availability=available,
+    priority=Priority.PERFORMANT,
+)
+def deep_gemm_ppu_bf16_precomputed_moe_apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    router_logits: torch.Tensor | None,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    num_tokens_global: int | None = None,
+    max_num_tokens_per_gpu: int | None = None,
+    do_finalize: bool = True,
+    enable_pdl: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
+    """Run native BF16 experts; the caller owns EP reduction.
+
+    Global top-k IDs outside the local shard contribute zero. Return weighted
+    token rows, or unweighted canonical route rows for deferred finalization.
+    """
+    del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
+    if topk_ids is None or topk_weights is None:
+        raise ValueError("PPU MoE requires precomputed expert IDs and weights")
+    if w.w13_input_layout != "concatenated":
+        raise ValueError("PPU BF16 MoE requires concatenated gate/up weights")
+    _check_route_tensors(x, w.w13_weight, w.w2_weight, topk_ids)
+    _validate_topk(x, topk_weights, topk_ids)
+    experts = w.w13_weight.shape[0]
+    ids = (topk_ids.to(torch.int32) - w.ep_rank * experts).contiguous()
+    ids = torch.where((ids >= 0) & (ids < experts), ids, -1)
+    if x.shape[0]:
+        routes, inverse = bf16_moe(x, w.w13_weight, w.w2_weight, ids)
+        output = finalize_routes(
+            routes,
+            inverse,
+            ids,
+            topk_weights.contiguous(),
+            experts,
+            finalize=do_finalize,
+        )
+    else:
+        output = x.new_empty((0, x.shape[1]))
+    if do_finalize:
+        return output
+    canonical = torch.arange(ids.numel(), dtype=torch.int32, device=x.device)
+    return output, None, torch.where(ids.flatten() >= 0, canonical, -1)
+
+
 @register_kernel(
     "moe",
     "apply",
@@ -158,23 +241,7 @@ def ppu_mxfp4_precomputed_moe_apply(
         vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
     ),
     signatures=format_signatures("x", "dense", {torch.bfloat16}),
-    traits={
-        "weight_dtype": frozenset({"unquant"}),
-        "activation": frozenset({"silu", "swiglu"}),
-        "swiglu_form": frozenset({"standard"}),
-        "activation_clamped": frozenset({False}),
-        "routing_mode": frozenset({"precomputed_topk"}),
-        "internal_activation_dtype": frozenset({"input"}),
-        "supports_ep": frozenset({True, False}),
-        "supports_all_to_all_ep": frozenset({False}),
-        "supports_deferred_finalize": frozenset({True, False}),
-        "deferred_finalize_is_slot_sum": frozenset({True}),
-        "combine_order": frozenset({"rank"}),
-        "supports_bias": frozenset({False}),
-        "hidden_alignment": frozenset({128}),
-        "ispp_alignment": frozenset({32}),
-        "precision_policy": frozenset({"default"}),
-    },
+    traits=_BF16_TRAITS,
     features={"cuda_graph"},
     priority=Priority.PORTABLE,
 )

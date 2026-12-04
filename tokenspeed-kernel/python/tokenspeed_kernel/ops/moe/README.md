@@ -1550,7 +1550,8 @@ AttnRes) has added its feed-forward row, so drafter captures are taken there.
 
 The local `deep_gemm` backend uses packed E2M1 weights and group32 MXFP4
 activations with round-up E8M0 scales (`activation_scale_calculation_mode="ceil"`).
-The local `triton` backend serves unquantized BF16 experts. Both consume
+Local BF16 experts use `deep_gemm` when available or `triton` when explicitly
+selected. Both consume
 precomputed global top-k IDs for a contiguous local expert shard. Deferred
 finalization returns unweighted rows in top-k slot order. The caller owns
 the reduction across EP ranks.
