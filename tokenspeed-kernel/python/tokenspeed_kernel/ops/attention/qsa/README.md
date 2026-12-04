@@ -15,6 +15,9 @@ rows without valid keys return zero. FP8 caches use scalar descales and also
 round BF16 queries to E4M3FN with unit scale, matching SAIL's QSA path.
 The adapter supports graph replay.
 
+For FP32 logits and top-k 512, the native PPU selector refines coarse buckets
+in FP32 and preserves exact selection when the candidate buffer overflows.
+
 ## Native top-k diagnostics
 
 For eligible FP32 logits selection on NVIDIA SM90+, an unavailable native

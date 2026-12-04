@@ -22,8 +22,12 @@
 
 from __future__ import annotations
 
+from functools import cache
+from pathlib import Path
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops._ppu_native import load_hgcc
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -161,3 +165,45 @@ def ppu_flash_attention_qsa(
         k_scale=k_scale,
         v_scale=v_scale,
     )
+
+
+@cache
+def _load_fused_qsa_topk():
+    source = Path(__file__).with_name("_ppu") / "fused_qsa_topk.cu"
+    return load_hgcc(source, "tokenspeed_qsa_topk_")
+
+
+@register_kernel(
+    "attention",
+    "qsa_block_topk_select",
+    name="ppu_qsa_block_topk_select",
+    solution="ppu",
+    capability=CapabilityRequirement(vendors=frozenset({"thead"})),
+    signatures=frozenset({format_signature(logits=dense_tensor_format(torch.float32))}),
+    traits={"topk": frozenset({512})},
+    priority=Priority.SPECIALIZED,
+    features=frozenset({"logits"}),
+)
+def ppu_qsa_block_topk_select(
+    logits: torch.Tensor, topk: int, *, lengths: torch.Tensor, enable_pdl: bool
+) -> torch.Tensor:
+    """Return logical block IDs using the PPU current stream for dependencies."""
+    if logits.ndim != 2 or logits.dtype != torch.float32 or topk != 512:
+        raise ValueError("PPU QSA top-512 requires a 2D FP32 score matrix")
+    rows, cols = logits.shape
+    if lengths.shape != (rows,) or lengths.device != logits.device:
+        raise ValueError(
+            "QSA lengths must have one element per row on the score device"
+        )
+    if lengths.dtype not in (torch.int32, torch.int64):
+        raise ValueError("QSA lengths must be int32 or int64")
+    if cols > torch.iinfo(torch.int32).max:
+        raise ValueError("QSA block IDs must fit in int32")
+    output = logits.new_empty((rows, topk), dtype=torch.int32)
+    if rows == 0 or cols == 0:
+        return output.fill_(-1)
+    if lengths.dtype == torch.int64:
+        lengths = lengths.clamp(0, cols).int()
+    with torch.cuda.device(logits.device):
+        _load_fused_qsa_topk().fused_qsa_topk(logits, lengths, output)
+    return output
