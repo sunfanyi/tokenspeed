@@ -21,6 +21,16 @@ sets both indices to `-1`. The scan skips the slot, so a full token bucket
 can be replayed with fewer active requests. The indexed checkpoint scratch
 uses the pool dtype.
 
+## PPU packed decode
+
+Graph warmup and capture select SAIL PLA for BF16 packed QKV and 128-wide
+BF16 K-last state when `batch_size * local_value_heads` exceeds three times
+the device's compute-unit count. Smaller graphs and eager decode use Triton.
+The packed kernel updates private live pages in place when the decay bias is
+exactly representable in BF16.
+The same graph uses the Triton recurrence for independent read/write pages,
+padding and full-precision bias.
+
 ## Triton prefill KKT
 
 Accumulate `K @ K.T` before applying the row-wise beta scaling. This avoids

@@ -30,10 +30,15 @@ from tokenspeed_kernel.ops.attention._signature import (
     attention_format_signature,
     mxfp8_attention_format_signature,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    resolve_kernel_override,
+    select_kernel,
+)
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
@@ -731,6 +736,34 @@ def gdn_decode_step(
         ),
         "strided_state": not initial_state.is_contiguous(),
     }
+    packed_qkv = None
+    platform = current_platform()
+    if platform.is_ppu:
+        target = override or solution
+        # The packed path saves device time on graph replay. Its three launches
+        # and layout checks cost more than a single Triton launch in eager mode.
+        if target in ("sail_pla", "sail_pla_gdn_decode_step") or (
+            target is None
+            and q.is_cuda
+            # Warm the same packed shapes that graph replay will use.
+            and q.shape[0] * v.shape[-2] > 3 * platform.sm_count
+            and (is_warming_up() or torch.cuda.is_current_stream_capturing())
+        ):
+            from tokenspeed_kernel.ops.attention.gdn.sail import packed_pla_qkv
+
+            packed_qkv = packed_pla_qkv(
+                q,
+                k,
+                v,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                initial_state,
+                initial_state_indices,
+                output_state_indices,
+            )
+        traits["packed_pla_abi"] = packed_qkv is not None
     if solution != "flashinfer":
         # Only the legacy FlashInfer solution retains its old padding contract.
         # Other named solutions must still accept the actual state dtype.
@@ -745,6 +778,14 @@ def gdn_decode_step(
         solution=solution,
         override=override,
     )
+    packed_args = {}
+    if kernel.name == "sail_pla_gdn_decode_step":
+        # Explicit kernel overrides bypass the registry's platform and trait filters.
+        if not current_platform().is_ppu:
+            raise ValueError("SAIL PLA decode requires a PPU")
+        # An environment override can select PLA even in eager mode; the leaf
+        # validates the actual storage before any native launch in that case.
+        packed_args["packed_qkv"] = packed_qkv
     with kernel_scope(
         "attention",
         "gdn_decode_step",
@@ -756,6 +797,7 @@ def gdn_decode_step(
         head_v_dim=value_head_dim,
     ):
         return kernel(
+            **packed_args,
             q=q,
             k=k,
             v=v,
@@ -1911,6 +1953,17 @@ def _gdn_decode_feature_kernel(
     probe = torch.empty(0, dtype=dtype, device="meta")
     signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = dict(traits)
+    if op == "gdn_decode_step" and current_platform().is_ppu:
+        # A feature probe has no actual QKV buffer. Both the portable PPU
+        # leaf and the packed PLA wrapper accept strided heads and pages.
+        from tokenspeed_kernel.thirdparty.sail_pla import packed_gdn_decoder
+
+        target = resolve_kernel_override("attention", op, None) or solution
+        traits.setdefault(
+            "packed_pla_abi",
+            target in (None, "sail_pla", "sail_pla_gdn_decode_step")
+            and packed_gdn_decoder() is not None,
+        )
     output_only = op == "gdn_decode_mtp" and traits["output_only"]
     traits.setdefault(
         "padding_safe",
@@ -2591,6 +2644,7 @@ def gdn_replay_commit_supported(
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.gdn.sail  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 
