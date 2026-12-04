@@ -28,6 +28,7 @@ import re
 import pytest
 import torch
 
+from tokenspeed.runtime.distributed import comm_manager
 from tokenspeed.runtime.distributed.comm_manager import CommManager, gather_query_rows
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.query_shard import (
@@ -678,3 +679,23 @@ def test_gather_query_rows_restores_chronological_payloads(monkeypatch, lengths,
         )
         actual = gather_query_rows(shard, plan, tuple(range(4)))
         torch.testing.assert_close(actual, span, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("lengths", [[], [1], [4, 1, 5]])
+def test_reduce_query_rows_returns_owned_projections(monkeypatch, lengths):
+    group = tuple(range(4))
+    total = sum(lengths)
+    partial = torch.arange(total * 8, dtype=torch.bfloat16).reshape(total, 8)
+    owners = _zigzag_rows(lengths, len(group))
+    participants = []
+
+    def reduce_scatter(rows, peers, counts):
+        # Each peer contributes the same projection, even on an empty owner.
+        participants.append(plan.rank)
+        return rows.split(counts)[plan.rank] * len(peers)
+
+    monkeypatch.setattr(comm_manager, "token_reduce_scatter", reduce_scatter)
+    for plan in _plans(total, lengths, len(group)):
+        actual = comm_manager.reduce_query_rows(partial, plan, group)
+        assert torch.equal(actual, partial[owners[plan.rank]] * len(group))
+    assert participants == (list(group) if total else [])

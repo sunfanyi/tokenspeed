@@ -177,8 +177,9 @@ def _init_layer(layer, config, layer_id, generator):
     layer.config = config
     layer.layer_id = layer_id
     layer.is_moe = False
+    layer.mapping = Mapping(rank=0, world_size=1)
     layer.comm_manager = CommManager(
-        mapping=Mapping(rank=0, world_size=1),
+        mapping=layer.mapping,
         layer_id=layer_id,
         is_moe=False,
         prev_is_moe=False,
@@ -186,9 +187,7 @@ def _init_layer(layer, config, layer_id, generator):
         query_sharded=False,
     )
     with _model_dtype():
-        layer._init_qwen4_exp_extensions(
-            config, Mapping(rank=0, world_size=1), layer_id, None, ""
-        )
+        layer._init_qwen4_exp_extensions(config, layer.mapping, layer_id, None, "")
     layer.ref = {
         "attn": _load_hc(layer.attn_hyper_connection, generator),
         "mlp": _load_hc(layer.mlp_hyper_connection, generator),

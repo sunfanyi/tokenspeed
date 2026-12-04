@@ -61,6 +61,16 @@ def gather_query_rows(
     return plan.to_span_order(gathered).reshape(shape)
 
 
+def reduce_query_rows(
+    partial: torch.Tensor, plan: QueryShardPlan, group: Group
+) -> torch.Tensor:
+    """Reduce chronological GDN projections [tokens, hidden] to their owners."""
+    if not plan.total_rows:
+        return partial
+    ordered = plan.to_gather_order(partial)
+    return token_reduce_scatter(ordered, group, list(plan.row_counts))
+
+
 def gather_sampled_rows(
     hidden_states: torch.Tensor,
     plan: QueryShardPlan,
