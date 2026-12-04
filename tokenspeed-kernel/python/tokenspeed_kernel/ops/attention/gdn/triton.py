@@ -625,10 +625,19 @@ def _launch_fused_gdn_decode_update(
 
     o = q.new_empty(B, T, HV, V)
 
-    # Serial tree verify needs narrow V tiles for parallelism; chains keep BV=32.
-    BK, BV = triton.next_power_of_2(K), min(
-        triton.next_power_of_2(V), 8 if tree_ancestors is not None else 32
-    )
+    BK = triton.next_power_of_2(K)
+    BV = min(triton.next_power_of_2(V), 8 if tree_ancestors is not None else 32)
+    alternate_bv = None
+    if T == 1 and tree_ancestors is None and current_platform().is_ppu:
+        # A one-warp program keeps its [BK, BV] state tile in FP32.
+        # Aim for 1024 elements, then split V further on an underfilled grid.
+        BV = min(BV, max(8, 1024 // BK))
+        programs_per_request = HV * triton.cdiv(V, BV)
+        target_programs = 2 * current_platform().sm_count
+        if BV > 8 and programs_per_request < target_programs:
+            alternate_bv = 8
+            if B * programs_per_request < target_programs:
+                BV, alternate_bv = alternate_bv, BV
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
 
@@ -702,6 +711,12 @@ def _launch_fused_gdn_decode_update(
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
+    if alternate_bv is not None and (compile_only or is_warming_up()):
+        # Compile the other reachable batch tile without updating the state twice.
+        _fused_gdn_decode_update_kernel.warmup(
+            **{**arguments, "BV": alternate_bv},
+            grid=(NK, triton.cdiv(V, alternate_bv), B * HV),
+        )
     if compile_only:
         _fused_gdn_decode_update_kernel.warmup(**arguments, grid=grid)
     else:
