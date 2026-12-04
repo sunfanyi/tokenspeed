@@ -28,7 +28,7 @@ import re
 import pytest
 import torch
 
-from tokenspeed.runtime.distributed.comm_manager import CommManager
+from tokenspeed.runtime.distributed.comm_manager import CommManager, gather_query_rows
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.query_shard import (
     QueryShardPlan,
@@ -656,3 +656,25 @@ def test_rotated_ced_tails_balance_without_reassigning_rows(count):
     for original, narrowed in zip(plans, retained):
         original_owned = set(original.local_row_ids_cpu.tolist())
         assert set(tails[narrowed.local_row_ids_cpu].tolist()) <= original_owned
+
+
+@pytest.mark.parametrize("lengths", [[1], [4, 1, 5]])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int64])
+def test_gather_query_rows_restores_chronological_payloads(monkeypatch, lengths, dtype):
+    plans = _plans(sum(lengths), lengths, 4)
+    span = torch.arange(sum(lengths) * 6).reshape(-1, 2, 3).to(dtype)
+    shards = [span[p.local_row_ids] for p in plans]
+    wire_rows = torch.cat(shards).flatten(1)
+    for plan, shard in zip(plans, shards):
+
+        def gather(local, group, counts):
+            torch.testing.assert_close(local, shard.flatten(1), atol=0, rtol=0)
+            assert counts == list(plan.row_counts)
+            return wire_rows
+
+        # Emulate only the unavailable peers; the row plan and restoration run unchanged.
+        monkeypatch.setattr(
+            "tokenspeed.runtime.distributed.comm_manager.token_all_gather_rows", gather
+        )
+        actual = gather_query_rows(shard, plan, tuple(range(4)))
+        torch.testing.assert_close(actual, span, atol=0, rtol=0)

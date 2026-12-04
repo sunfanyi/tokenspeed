@@ -941,6 +941,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
         num_extends=2,
         forward_mode=ForwardMode.EXTEND,
         draft_narrowing=None,
+        query_shard=None,
         attn_backend=backend,
         token_to_kv_pool=pool,
     )
@@ -1127,6 +1128,7 @@ def test_qwen4_exp_qsa_reuses_per_forward_metadata_across_layers(monkeypatch) ->
         bs=2,
         forward_mode=ForwardMode.EXTEND,
         attn_backend=backend,
+        query_shard=None,
     )
     outputs = (
         torch.tensor([4, 5, 6, 7, 8, 9, 10, 11]),

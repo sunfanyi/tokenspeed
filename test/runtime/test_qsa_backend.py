@@ -38,6 +38,7 @@ from tokenspeed_kernel.platform import ArchVersion
 from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.graph_ptr_guard import snapshot_graph_metadata
+from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     BatchBlockTables,
 )
@@ -61,7 +62,10 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     qsa_rope_position_field,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
-from tokenspeed.runtime.layers.attention.qsa.metadata import qsa_forward_layout
+from tokenspeed.runtime.layers.attention.qsa.metadata import (
+    QSAQueryShard,
+    qsa_forward_layout,
+)
 from tokenspeed.runtime.layers.attention.qsa.verify_state import QSAVerifyState
 from tokenspeed.runtime.layers.attention.registry import (
     create_paged_router,
@@ -354,7 +358,9 @@ def test_qsa_state_refreshes_layout_and_commits_live_verify_rows(
         gid: torch.tensor([[1], [2]], dtype=torch.int32, device="cuda")
         for gid in pool.paged_group_ids
     }
-    ctx = SimpleNamespace(bs=2, forward_mode=ForwardMode.DECODE, attn_backend=backend)
+    ctx = SimpleNamespace(
+        bs=2, forward_mode=ForwardMode.DECODE, attn_backend=backend, query_shard=None
+    )
 
     def refresh(actual_bs: int) -> None:
         backend.sparse_topk.qsa_metadata = object()
@@ -857,7 +863,9 @@ def test_qsa_extend_table_bound_includes_prefix_and_mixed_decode(
         lambda *args, **kwargs: (torch.zeros(total_rows, dtype=torch.int32),) * 5,
     )
     layout = qsa_forward_layout(
-        SimpleNamespace(bs=bs, forward_mode=ForwardMode.MIXED, attn_backend=root),
+        SimpleNamespace(
+            bs=bs, forward_mode=ForwardMode.MIXED, attn_backend=root, query_shard=None
+        ),
         total_rows,
         compressed_token_page_size=256,
         recent_page_size=64,
@@ -943,7 +951,11 @@ def test_qsa_draft_narrowing_preserves_layout_and_updates_the_frontier(
 
     monkeypatch.setattr(metadata_module, "qwen4_exp_qsa_prepare_metadata", prepare)
     ctx = SimpleNamespace(
-        attn_backend=root, bs=2, num_extends=1, forward_mode=ForwardMode.MIXED
+        attn_backend=root,
+        bs=2,
+        num_extends=1,
+        forward_mode=ForwardMode.MIXED,
+        query_shard=None,
     )
     kwargs = dict(
         compressed_token_page_size=256,
@@ -1403,6 +1415,49 @@ def test_qsa_dual_graph_memory_release() -> None:
             check=True,
             timeout=600,
         )
+
+
+@pytest.mark.parametrize("lengths", [[1], [3, 1, 9], [16, 16], [4097]])
+@pytest.mark.parametrize("prefix", [0, 63, 124000])
+def test_qsa_query_shards_preserve_request_positions_and_compression(lengths, prefix):
+    positions = torch.cat([torch.arange(prefix, prefix + n) for n in lengths])
+    requests = torch.repeat_interleave(
+        torch.arange(len(lengths)), torch.tensor(lengths)
+    )
+    complete = (positions + 1) // 64
+    seen = []
+    for rank in range(4):
+        plan = QueryShardPlan.from_forward(
+            total_tokens=sum(lengths),
+            input_lengths=lengths,
+            size=4,
+            rank=rank,
+            device="cpu",
+        )
+        local = QSAQueryShard.from_span(plan, positions, requests, complete)
+        assert local.offsets[0] == 0
+        assert local.offsets[-1] == plan.local_rows
+        for request, (start, end) in enumerate(zip(local.offsets, local.offsets[1:])):
+            selected = local.logical_positions[start:end]
+            assert torch.all(local.request_indices[start:end] == request)
+            assert torch.all(
+                (selected >= prefix) & (selected < prefix + lengths[request])
+            )
+            assert torch.all(selected[1:] > selected[:-1])
+            torch.testing.assert_close(
+                local.complete_blocks[start:end], (selected + 1) // 64
+            )
+            seen.extend((request, int(position)) for position in selected)
+        if local.queries_per_request is not None:
+            assert all(
+                b - a == local.queries_per_request
+                for a, b in zip(local.offsets, local.offsets[1:])
+            )
+    assert sorted(seen) == [
+        (request, position)
+        for request, length in enumerate(lengths)
+        for position in range(prefix, prefix + length)
+    ]
 
 
 if __name__ == "__main__":
