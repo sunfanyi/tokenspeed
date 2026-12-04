@@ -1484,8 +1484,11 @@ def triton_gdn_decode_mtp_retained(
     name="triton_gdn_decode_mtp_chain",
     solution="triton",
     capability=CapabilityRequirement(
-        vendors=frozenset({"nvidia"}),
-        min_arch_version=ArchVersion(10, 0),
+        vendors=frozenset({"nvidia", "thead"}),
+        vendor_min_arch_versions={
+            "nvidia": ArchVersion(10, 0),
+            "thead": ArchVersion(1, 5),
+        },
         max_arch_version=ArchVersion(10, 7),
     ),
     signatures=format_signatures(
@@ -1577,8 +1580,8 @@ def triton_gdn_decode_mtp_chain(
     "gdn_chain_verify",
     name="triton_gdn_chain_verify",
     solution="triton",
-    # Validated (and selected) on NVIDIA only; its small 16-bit dots are untested on AMD.
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    # Its small 16-bit dots are not validated on AMD.
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),

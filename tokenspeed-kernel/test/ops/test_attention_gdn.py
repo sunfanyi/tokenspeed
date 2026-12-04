@@ -2743,8 +2743,9 @@ def test_gdn_chain_verify_keeps_extreme_gates_finite(
 
 
 @pytest.mark.parametrize("T", [3, 13])
+@pytest.mark.parametrize("op", ["gdn_chain_verify", "gdn_decode_mtp"])
 def test_gdn_chain_verify_reads_strided_rows_gates_and_state(
-    device: str, T: int, require
+    device: str, T: int, op: str, require
 ):
     """Strided projections and state pages preserve dense outputs and state storage."""
     require("attention", "gdn_chain_verify", "triton", torch.bfloat16, "q")
@@ -2766,10 +2767,13 @@ def test_gdn_chain_verify_reads_strided_rows_gates_and_state(
         initial_state_indices=torch.arange(batch, device=device, dtype=torch.int32),
         scale=None,
         use_qk_l2norm=True,
+        num_householder=1,
+        decay_lower_bound=None,
     )
-    dense = gdn_chain_verify(
-        q, k, v, a=a, b=b, **common, num_householder=1, decay_lower_bound=None
-    )
+    run = gdn_chain_verify
+    if op == "gdn_decode_mtp":
+        run = gdn_decode_mtp
+        common.update(tree_ancestors=None, pending_replay=None, solution="triton")
     # [q | k | v] rows padded to a wider stride, gates at an odd column offset.
     widths = [q[0, 0].numel(), k[0, 0].numel(), v[0, 0].numel()]
     packed = torch.zeros(rows, sum(widths) + 64, device=device, dtype=torch.bfloat16)
@@ -2797,14 +2801,16 @@ def test_gdn_chain_verify_reads_strided_rows_gates_and_state(
     )
     state = state_backing[:, :state_elements].view_as(pool)
     state.copy_(pool)
-    strided = gdn_chain_verify(
-        *views,
-        a=gates[0],
-        b=gates[1],
-        **{**common, "initial_state": state},
-        num_householder=1,
-        decay_lower_bound=None,
-    )
+    strided_common = {**common, "initial_state": state}
+    run(*views, a=gates[0], b=gates[1], **strided_common)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        strided = run(*views, a=gates[0], b=gates[1], **strided_common)
+    views[0].neg_()
+    q.neg_()
+    common["initial_state_indices"].copy_(common["initial_state_indices"].roll(1))
+    dense = run(q, k, v, a=a, b=b, **common)
+    graph.replay()
     assert torch.equal(strided, dense)
     assert torch.equal(state, pool)
     assert torch.all(state_backing[:, state_elements:] == 123.0)

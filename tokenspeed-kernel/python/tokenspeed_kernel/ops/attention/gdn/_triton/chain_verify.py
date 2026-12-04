@@ -43,9 +43,9 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enable
 
 
 @triton.jit
-def _window_matmul(x, y, BS: tl.constexpr):
-    """``x @ y`` of fp32 tiles: a dot from 8 rows, in-order outer products below."""
-    if BS >= 8:
+def _window_matmul(x, y, BS: tl.constexpr, MIN_DOT_K: tl.constexpr):
+    """FP32 tile products: a dot where supported, in-order outer products below."""
+    if BS >= MIN_DOT_K:
         out = tl.dot(x, y, input_precision="ieee")
     else:
         cols = tl.arange(0, BS)
@@ -244,6 +244,7 @@ def gdn_chain_verify_kernel(
     BV: tl.constexpr,
     BS: tl.constexpr,
     LOG2_BS: tl.constexpr,
+    WINDOW_DOT_MIN_K: tl.constexpr,
     BK: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -525,7 +526,9 @@ def gdn_chain_verify_kernel(
         path_gates = tl.where(anc, b_g[None, :], 0.0)
         gate = tl.sum(path_gates, 1)
         # Each segment sums its own gates; a difference of prefix sums would cancel an extreme gate.
-        segment = _window_matmul(path_gates, tl.trans(tl.where(anc, 0.0, 1.0)), BS)
+        segment = _window_matmul(
+            path_gates, tl.trans(tl.where(anc, 0.0, 1.0)), BS, WINDOW_DOT_MIN_K
+        )
         decay = tl.where(anc, tl.exp(segment), 0.0)
         m = tl.where(
             anc & (nodes[:, None] != nodes[None, :]), b_beta[:, None] * decay * kk, 0.0
@@ -535,14 +538,18 @@ def gdn_chain_verify_kernel(
         inv = (block == 0).to(tl.float32) - tl.where(block == 1, m, 0.0)
         for level in tl.static_range(1, LOG2_BS):
             c = tl.where((block >> level) == 1, m, 0.0)
-            inv -= _window_matmul(inv, _window_matmul(c, inv, BS), BS)
+            inv -= _window_matmul(
+                inv, _window_matmul(c, inv, BS, WINDOW_DOT_MIN_K), BS, WINDOW_DOT_MIN_K
+            )
 
         decay_h0 = tl.exp(gate)[None, :]
         # A vanished decay drops the h0 terms even where an extreme state overflowed them.
         hkT = tl.where(decay_h0 > 0, decay_h0 * hkT, 0.0)
         hqT = tl.where(decay_h0 > 0, decay_h0 * hqT, 0.0)
-        uT = _window_matmul(b_beta[None, :] * (b_vT - hkT), tl.trans(inv), BS)
-        b_oT = hqT + _window_matmul(uT, tl.trans(decay * qk), BS)
+        uT = _window_matmul(
+            b_beta[None, :] * (b_vT - hkT), tl.trans(inv), BS, WINDOW_DOT_MIN_K
+        )
+        b_oT = hqT + _window_matmul(uT, tl.trans(decay * qk), BS, WINDOW_DOT_MIN_K)
     if HAS_RETAINED:
         tl.store(
             candidates[None, :] + H * K + i_hv * V + o_v[:, None],
@@ -767,6 +774,8 @@ def launch_gdn_chain_verify(
         V=V,
         BS=BS,
         LOG2_BS=BS.bit_length() - 1,
+        # PPU FP32 dot requires a reduction dimension of at least 16.
+        WINDOW_DOT_MIN_K=16 if current_platform().is_ppu else 8,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
         ENABLE_PDL=enable_pdl,
         HAS_RETAINED=retained is not None,
