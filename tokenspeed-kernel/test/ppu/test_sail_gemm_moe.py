@@ -24,6 +24,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
 from tokenspeed_kernel.ops.moe._ppu import (
@@ -34,12 +35,20 @@ from tokenspeed_kernel.ops.moe._ppu import (
 )
 from tokenspeed_kernel.ops.moe._triton.bf16 import _stage1_kernel, _stage2_kernel
 from tokenspeed_kernel.ops.moe._triton.common import _routing_kernel
+from tokenspeed_kernel.ops.moe.routed_norm import gather_moe_routes
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_ppu, reason="T-HEAD PPU required"
 )
+
+
+def _finalize_deferred(result, x, weights):
+    routes, _, row_map = result
+    return moe_finalize_gate_add(
+        routes, row_map, weights, x, torch.zeros_like(x[0]), torch.zeros_like(x)
+    )
 
 
 def _quantize_reference(x):
@@ -202,21 +211,38 @@ def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution)
     expected, expected_routes = module.expected(x, ids, weights)
     actual = forward()
     torch.testing.assert_close(actual, expected, rtol=0.025, atol=0.003)
-    routes, _, expanded = forward(False)
-    torch.testing.assert_close(routes, expected_routes, rtol=0.025, atol=0.003)
+    deferred_result = forward(False)
+    routes, _, expanded = deferred_result
+    gathered = gather_moe_routes(routes, expanded, rows, topk, hidden)
+    torch.testing.assert_close(
+        gathered.flatten(0, 1), expected_routes, rtol=0.025, atol=0.003
+    )
     torch.testing.assert_close(expanded >= 0, (ids >= ep_rank * experts).flatten())
+    deferred = _finalize_deferred(deferred_result, x, weights)
+    torch.testing.assert_close(deferred, actual, rtol=0, atol=0)
     # Warming both grouped GEMMs keeps native compilation outside capture.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = forward()
+        captured_deferred = _finalize_deferred(forward(False), x, weights)
     x.copy_(torch.randn_like(x) * 0.2)
+    ids.copy_(ids.roll(1, dims=-1))
     graph.replay()
     torch.testing.assert_close(captured, forward(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        captured_deferred,
+        _finalize_deferred(forward(False), x, weights),
+        rtol=0,
+        atol=0,
+    )
     ids.fill_(-1)
     for invalid_weight in (float("nan"), float("inf")):
         weights.fill_(invalid_weight)
         graph.replay()
         torch.testing.assert_close(captured, torch.zeros_like(captured), rtol=0, atol=0)
+        torch.testing.assert_close(
+            captured_deferred, torch.zeros_like(captured_deferred), rtol=0, atol=0
+        )
     empty = moe_apply(
         plan,
         x[:0],
@@ -227,6 +253,17 @@ def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution)
         topk_weights=weights[:0],
     )
     assert empty.shape == (0, hidden)
+    empty_routes, _, empty_map = moe_apply(
+        plan,
+        x[:0],
+        module,
+        None,
+        routing_staged=False,
+        topk_ids=ids[:0],
+        topk_weights=weights[:0],
+        do_finalize=False,
+    )
+    assert empty_routes.shape == (0, hidden) and empty_map.numel() == 0
 
 
 @pytest.mark.parametrize("rows,n,k", [(1, 640, 2560), (17, 2560, 160)])
@@ -342,18 +379,34 @@ def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
             do_finalize=finalize,
         )
 
-    torch.testing.assert_close(forward(), expected.bfloat16(), rtol=0.02, atol=2e-5)
-    routes, _, _ = forward(False)
-    torch.testing.assert_close(routes, expected_routes, rtol=0.02, atol=2e-5)
+    actual = forward()
+    torch.testing.assert_close(actual, expected.bfloat16(), rtol=0.02, atol=2e-5)
+    deferred_result = forward(False)
+    routes, _, expanded = deferred_result
+    gathered = gather_moe_routes(routes, expanded, rows, topk, hidden)
+    torch.testing.assert_close(
+        gathered.flatten(0, 1), expected_routes, rtol=0.02, atol=2e-5
+    )
+    deferred = _finalize_deferred(deferred_result, x, scores)
+    torch.testing.assert_close(deferred, actual, rtol=0, atol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = forward()
+        captured_deferred = _finalize_deferred(forward(False), x, scores)
     x.mul_(2)
+    ids.copy_(ids.roll(1, dims=-1))
     graph.replay()
     torch.testing.assert_close(captured, forward(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        captured_deferred, _finalize_deferred(forward(False), x, scores), rtol=0, atol=0
+    )
     ids.fill_(-1)
+    scores.fill_(float("nan"))
     graph.replay()
     torch.testing.assert_close(captured, torch.zeros_like(captured), rtol=0, atol=0)
+    torch.testing.assert_close(
+        captured_deferred, torch.zeros_like(captured_deferred), rtol=0, atol=0
+    )
 
     empty = moe_apply(
         plan,
@@ -365,6 +418,17 @@ def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
         topk_weights=scores[:0],
     )
     torch.testing.assert_close(empty, x[:0], rtol=0, atol=0)
+    empty_routes, _, empty_map = moe_apply(
+        plan,
+        x[:0],
+        w,
+        None,
+        routing_staged=False,
+        topk_ids=ids[:0],
+        topk_weights=scores[:0],
+        do_finalize=False,
+    )
+    assert empty_routes.shape == (0, hidden) and empty_map.numel() == 0
 
     if rows == 17 and solution == "triton":
         plan["warmup_max_num_tokens"] = 256

@@ -120,7 +120,7 @@ def ppu_mxfp4_precomputed_moe_apply(
     """Run local experts; global IDs outside this EP shard contribute zero.
 
     Both expert GEMMs consume dynamically quantized MXFP4 activations. The
-    result is BF16 [tokens,hidden], or canonical route rows and their index map
+    result is BF16 [tokens,hidden], or expert-sorted rows and their index map
     for deferred finalization. The caller owns any EP reduction.
     """
     del router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
@@ -135,23 +135,20 @@ def ppu_mxfp4_precomputed_moe_apply(
     offset = w.ep_rank * local_experts
     ids = topk_ids.to(torch.int32) - offset
     ids = torch.where((ids >= 0) & (ids < local_experts), ids, -1).contiguous()
-    weights = topk_weights.contiguous()
-    if x.shape[0]:
-        routes, inverse = mxfp4_moe(
-            quantize_mxfp4(x),
-            (w.w13_weight, w.w13_weight_scale),
-            (w.w2_weight, w.w2_weight_scale),
-            ids,
-        )
-        output = finalize_routes(
-            routes, inverse, ids, weights, local_experts, finalize=do_finalize
-        )
-    else:
+    if not x.shape[0]:
         output = x.new_empty((0, x.shape[1]))
-    if do_finalize:
-        return output
-    canonical = torch.arange(ids.numel(), dtype=torch.int32, device=x.device)
-    return output, None, torch.where(ids.flatten() >= 0, canonical, -1)
+        return output if do_finalize else (output, None, ids.flatten())
+    routes, inverse = mxfp4_moe(
+        quantize_mxfp4(x),
+        (w.w13_weight, w.w13_weight_scale),
+        (w.w2_weight, w.w2_weight_scale),
+        ids,
+    )
+    if not do_finalize:
+        return routes, None, torch.where(ids.flatten() >= 0, inverse.flatten(), -1)
+    return finalize_routes(
+        routes, inverse, ids, topk_weights.contiguous(), local_experts, finalize=True
+    )
 
 
 _BF16_TRAITS = {
@@ -202,7 +199,7 @@ def deep_gemm_ppu_bf16_precomputed_moe_apply(
     """Run native BF16 experts; the caller owns EP reduction.
 
     Global top-k IDs outside the local shard contribute zero. Return weighted
-    token rows, or unweighted canonical route rows for deferred finalization.
+    token rows, or unweighted expert-sorted rows for deferred finalization.
     """
     del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
     if topk_ids is None or topk_weights is None:
@@ -214,22 +211,15 @@ def deep_gemm_ppu_bf16_precomputed_moe_apply(
     experts = w.w13_weight.shape[0]
     ids = (topk_ids.to(torch.int32) - w.ep_rank * experts).contiguous()
     ids = torch.where((ids >= 0) & (ids < experts), ids, -1)
-    if x.shape[0]:
-        routes, inverse = bf16_moe(x, w.w13_weight, w.w2_weight, ids)
-        output = finalize_routes(
-            routes,
-            inverse,
-            ids,
-            topk_weights.contiguous(),
-            experts,
-            finalize=do_finalize,
-        )
-    else:
+    if not x.shape[0]:
         output = x.new_empty((0, x.shape[1]))
-    if do_finalize:
-        return output
-    canonical = torch.arange(ids.numel(), dtype=torch.int32, device=x.device)
-    return output, None, torch.where(ids.flatten() >= 0, canonical, -1)
+        return output if do_finalize else (output, None, ids.flatten())
+    routes, inverse = bf16_moe(x, w.w13_weight, w.w2_weight, ids)
+    if not do_finalize:
+        return routes, None, torch.where(ids.flatten() >= 0, inverse.flatten(), -1)
+    return finalize_routes(
+        routes, inverse, ids, topk_weights.contiguous(), experts, finalize=True
+    )
 
 
 @register_kernel(

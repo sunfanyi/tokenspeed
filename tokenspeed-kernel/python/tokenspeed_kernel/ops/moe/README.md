@@ -1553,8 +1553,9 @@ activations with round-up E8M0 scales (`activation_scale_calculation_mode="ceil"
 Local BF16 experts use `deep_gemm` when available or `triton` when explicitly
 selected. Both consume
 precomputed global top-k IDs for a contiguous local expert shard. Deferred
-finalization returns unweighted rows in top-k slot order. The caller owns
-the reduction across EP ranks.
+finalization returns unweighted rows in expert order and a route-to-row
+map with `-1` for nonlocal routes. The caller owns the reduction across EP
+ranks.
 
 ### DeepEP
 
