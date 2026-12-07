@@ -438,6 +438,20 @@ def select_gated_residual_mix_kernel(
         ),
         "deterministic": _torch.are_deterministic_algorithms_enabled(),
     }
+    platform = Platform.get()
+    if platform.is_ppu:
+        from tokenspeed_kernel.ops.residual.ppu import _PPU_HC_CAPABILITY
+
+        traits["ppu_hc_supported"] = (
+            _PPU_HC_CAPABILITY.satisfied_by(platform)
+            and flat.is_cuda
+            and flat.dtype == _torch.bfloat16
+            and hc_count == 4
+            # The reference mix can use different FP32 contraction on scalar loads.
+            and hidden_size % 16 == 0
+            and flat.data_ptr() % 16 == 0
+            and traits["contiguous"]
+        )
     signature = format_signature(
         normalized=dense_tensor_format(flat.dtype),
         projection_weight=dense_tensor_format(projection_weight.dtype),
@@ -451,6 +465,14 @@ def select_gated_residual_mix_kernel(
         override=override,
         solution=solution,
     )
+    # An explicit override bypasses the registry's capability and trait filters.
+    if kernel.name == "ppu_fused_gated_residual_mix" and not traits.get(
+        "ppu_hc_supported"
+    ):
+        raise ValueError(
+            "PPU fused HC requires PPU 1.5+, four branches, contiguous BF16 operands, "
+            "a 16-byte aligned input and hidden width divisible by 16"
+        )
     return kernel, traits
 
 
@@ -1742,6 +1764,7 @@ import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual.ppu  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
 from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402

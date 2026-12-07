@@ -1135,6 +1135,7 @@ setup(
     packages=find_packages(),
     package_data={
         "tokenspeed_kernel.ops.attention.qsa": ["_ppu/*.cu"],
+        "tokenspeed_kernel.ops.residual": ["_ppu/*.cu"],
         "tokenspeed_kernel.ops.communication": [
             "_cuda/*.cu",
             "_cuda/*.cuh",

@@ -198,3 +198,11 @@ versus 22.8&nbsp;microseconds at 1,152 rows and 465.6&nbsp;microseconds versus
 views with a non-unit hidden stride select `torch_mhc_stream_mean` on GPUs and
 NPUs, while tensors on any other device are averaged with `residual.mean(dim=1)`
 without going through kernel selection.
+
+## Gated residual mix on PPU
+
+The native BF16 kernel fuses the up projection and four-way residual mix
+for multirow inputs with (hidden width, projection rank) of (2048, 256) or
+(2560, 320). It rounds gates to BF16 before mixing. Other layouts and
+single rows use the vendor projection to preserve its reduction order.
+The SDK compiler `hgcc` builds the native kernels on first use.
