@@ -15,9 +15,23 @@ rows without valid keys return zero. FP8 caches use scalar descales and also
 round BF16 queries to E4M3FN with unit scale, matching SAIL's QSA path.
 The adapter supports graph replay.
 
-For FP32 logits and top-k 512, the native PPU selector refines coarse buckets
-in FP32 and preserves exact selection when the candidate buffer overflows.
-It builds against the runtime headers selected by the SAIL toolchain.
+For FP32 logits and top-k 512, the native PPU selector reads aligned long
+rows four scores at a time and counts 4,096 ordered FP16 bins. Scores above
+the cutoff bin are selected directly. Warps rank up to 256 values in the
+cutoff bin using their original FP32 keys. The shorter specialization retains
+scores in registers and compacts qualifying column IDs into shared memory.
+Longer tiles retain each vector's maximum bin and reread only vectors that
+can contain a selected column. Consecutive threads process those vectors
+before the boundary ranking. The host selects the eight-vector tile for up to
+32,768 allocated columns and the ten-vector tile for up to 40,960. Each row
+uses its own valid frontier to exclude padding on every pass.
+
+Strided inputs, lengths outside the vector tiles, and large cutoff buckets
+use exact sampled selection or radix refinement over the full valid row.
+A constant probe only selects the sampled algorithm, which checks for outliers
+before returning tied positions. Equal scores may select different valid
+IDs. NaNs rank above finite scores. All paths build with native HGCC and
+use the current PPU stream.
 
 ## Native top-k diagnostics
 

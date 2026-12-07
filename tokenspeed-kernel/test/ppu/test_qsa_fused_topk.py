@@ -54,7 +54,13 @@ def assert_topk(scores, lengths, ids):
         assert ids[row, k:].eq(-1).all()
         assert len(selected.unique()) == k
         expected = scores[row, :n].topk(k).values
-        assert torch.equal(scores[row, selected].sort(descending=True).values, expected)
+        torch.testing.assert_close(
+            scores[row, selected].sort(descending=True).values,
+            expected,
+            atol=0,
+            rtol=0,
+            equal_nan=True,
+        )
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
@@ -87,6 +93,86 @@ def test_graph_ragged_and_overflow(dtype):
     assert_topk(scores, lengths, result)
 
 
+@pytest.mark.parametrize(
+    ("width", "frontier"),
+    [(35136, 31019), (39040, 38777), (63040, 62745), (67072, 66887)],
+)
+def test_fp32_cutoffs_and_ragged_vector_tails(width, frontier):
+    generator = torch.Generator(device="cuda").manual_seed(89)
+    scores = torch.randn(8, width, generator=generator, device="cuda")
+    lengths = torch.full((8,), frontier, dtype=torch.int32, device="cuda")
+    # Put the 512th score at both signs of an FP16 coarse-bin boundary.
+    for row, boundary in enumerate((1.015625, -1.015625)):
+        half = torch.tensor(boundary, dtype=torch.float16)
+        prior = torch.nextafter(half, torch.tensor(-torch.inf, dtype=half.dtype))
+        mid = (half.float() + prior.float()) / 2
+        around = torch.stack(
+            (
+                torch.nextafter(mid, torch.tensor(-torch.inf)),
+                mid,
+                torch.nextafter(mid, torch.tensor(torch.inf)),
+            )
+        )
+        scores[row].fill_(boundary - 1)
+        scores[row, :510] = boundary + 1
+        scores[row, 510:516] = around.repeat(2).to(device=scores.device)
+    scores[2, 1::103] = torch.inf
+    scores[3, 1::107] = torch.nan
+    scores[4, 2::101] = -torch.tensor(torch.nan)
+    scores[5].fill_(-torch.inf)
+    scores[5, frontier - 1] = 1
+    scores[6].fill_(0)
+    scores[6, 3000] = 1
+    scores[7] = 1 + torch.arange(width, device="cuda") / (1 << 23)
+    scores[:, frontier:] = torch.inf
+    assert_topk(scores, lengths, select(scores, lengths))
+
+
+@pytest.mark.parametrize("width", [32768, 32772, 35136, 36864, 39040, 63040])
+def test_select_dense_and_scattered_boundary_candidates(width):
+    # 511 strict winners plus 256 scores in the cutoff bin can occupy 767
+    # different four-score vectors, or far fewer vectors with multiple hits.
+    lengths = torch.tensor([width - 1, width - 2, width - 3], device="cuda")
+    scores = torch.full((3, width), -4.0, device=lengths.device)
+    scores[:, 1] = -5.0
+    ramp = 1 + torch.arange(256, device=scores.device) / (1 << 23)
+    for row, frontier in enumerate(lengths.tolist()):
+        if row == 0:
+            # Spread distinct vectors across the row, including the scalar tail.
+            indices = torch.arange(767, device=scores.device) * (
+                (frontier // 767) // 4 * 4
+            )
+        else:
+            # Vary how many winners share each four-score vector.
+            indices = torch.arange(767, device=scores.device) * row
+        indices[-1] = frontier - 1
+        scores[row, indices[:511]] = 3
+        scores[row, indices[511:]] = ramp if row < 2 else 1
+        scores[row, frontier:] = torch.inf
+
+    assert_topk(scores, lengths, select(scores, lengths))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = select(scores, lengths)
+    # The 32,772-column case crosses the 32,768-score boundary at replay.
+    lengths -= 5
+    graph.replay()
+    assert_topk(scores, lengths, result)
+
+
+def test_vector_selector_large_row_stride():
+    if torch.cuda.mem_get_info()[0] < 9 * 1024**3:
+        pytest.skip("three FP32 rows crossing 2**31 elements require 9 GiB free")
+    rows, width, stride = 3, 8192, (1 << 30) + 64
+    scores = torch.empty_strided((rows, width), (stride, 1), device="cuda")
+    values = torch.arange(width, dtype=scores.dtype, device=scores.device)
+    scores[0] = values
+    scores[1] = -values
+    scores[2] = values.roll(730)
+    lengths = torch.tensor([width, width - 1, width - 3], device=scores.device)
+    assert_topk(scores, lengths, select(scores, lengths))
+
+
 @pytest.mark.parametrize("rows, cols", [(0, 1024), (3, 0)])
 def test_empty(rows, cols):
     scores = torch.empty((rows, cols), device="cuda")
@@ -94,11 +180,32 @@ def test_empty(rows, cols):
     assert_topk(scores, lengths, select(scores, lengths))
 
 
+def test_sampled_topk_with_skewed_rows_and_masked_outliers():
+    # Put the largest values in short intervals, broad plateaus, or a periodic
+    # pattern. Sampling can underestimate or overestimate the surviving count.
+    width = 35017
+    col = torch.arange(width, device="cuda")
+    scores = torch.stack(
+        [
+            col.float().remainder(257),
+            torch.where(col < 28000, -col.float(), col.float()),
+            torch.where(col.remainder(31) == 0, col.float() + 50000, -col.float()),
+            torch.where(col < 8192, col.float(), 1e8),
+            torch.where(col < 29000, 2.0, 3.0),
+        ]
+    )
+    lengths = torch.tensor([width, width - 128, width, 8192, width], device="cuda")
+    assert_topk(scores, lengths, select(scores, lengths))
+
+
 def test_tied_overflow_with_outliers():
-    scores = torch.zeros(3, 32768, device="cuda")
-    scores[1:, :27000] = -1
+    scores = torch.zeros(4, 32768, device="cuda")
+    scores[3, 1001] = 8
+    scores[1:3, :27000] = -1
     scores[2, -100:] = 1
-    lengths = torch.full((3,), scores.size(1), dtype=torch.int32, device="cuda")
+    lengths = torch.full(
+        (scores.size(0),), scores.size(1), dtype=torch.int32, device="cuda"
+    )
     assert_topk(scores, lengths, select(scores, lengths))
 
 
