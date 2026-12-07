@@ -66,11 +66,28 @@ CuTe uses the overlap kernel for E4M3 with a scoring tile adapted from SGLang's 
 
 ## Streaming block selection
 
-For BF16 or FP16 queries and top-k 512, PPU scores a tile of query rows and
-selects their blocks directly into the output. All tiles reuse one FP32 score
-buffer sized by `max_partial_bytes`. Query rows share keys only within the
-same request, including when a tile cuts through a request. Budgets smaller
-than a score row keep the portable streaming kernel.
+On PPU 1.5, HGCC can fuse BF16 block scoring and candidate collection for
+four 128-wide query heads, one key head and top-512. The 32-key bulk load
+requires a page size divisible by 32. The final physical page may be partial.
+Uniform request runs share K. With no known run width, each query reads its
+own request's page table. Explicit `stream` can use this kernel for one query
+and a workspace holding just one row: 64 bytes per 256 columns (rounded up),
+8 bytes per candidate for at least 1,024 candidates, and 8 bytes for counters
+and threshold. The output is separate. Automatic dispatch estimates the benefit
+from score volume, query-tile utilization and K reuse across a request.
+The fused scorer reuses each query tile across eight sampling intervals and
+prefetches the next key tile while collecting candidates for the current tile.
+One thread block per row selects the final candidates. Rows whose candidate
+count cannot certify top-512 still use exact recovery.
+Automatic dispatch warms the HGCC module only for compatible inputs. If the module cannot
+be built or loaded, `auto` keeps the score-tile or logits path within the
+workspace budget, or uses portable streaming. Restart the worker to retry
+the build after repairing the toolchain. Explicit `stream` reports a load
+failure for an otherwise eligible fused call. Kernel execution errors propagate.
+
+The other BF16/FP16 top-512 streaming path materializes FP32 scores in a
+reusable row tile. If neither implementation fits the workspace, the portable
+streaming kernel selects blocks without allocating a global score buffer.
 
 For half-precision Q/K with four padded index heads of width 128, PPU score
 tiles with at least 32 query rows and 4,096 block columns can share K across

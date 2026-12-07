@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import pairwise
 
 import torch
@@ -817,6 +817,7 @@ def qsa_block_topk_stream(
     enable_pdl: bool,
     override: str | None,
     solution: str | None,
+    _allow_native_prefill: bool = True,
 ) -> torch.Tensor:
     """Score and select each row's top-k QSA blocks within the scratch budget.
 
@@ -874,6 +875,20 @@ def qsa_block_topk_stream(
             enable_pdl=enable_pdl,
         )
     score_row_bytes = page_table.shape[1] * page_size * 4
+    ppu_stream_fits = 0 < score_row_bytes <= max_partial_bytes
+    if not ppu_stream_fits and _allow_native_prefill and current_platform().is_ppu:
+        from tokenspeed_kernel.ops.attention.qsa.ppu import can_use_ppu_prefill_topk
+
+        ppu_stream_fits = can_use_ppu_prefill_topk(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            page_size=page_size,
+            block_topk=block_topk,
+            max_partial_bytes=max_partial_bytes,
+        )
     kernel = select_kernel(
         "attention",
         "qsa_block_topk_stream",
@@ -887,12 +902,14 @@ def qsa_block_topk_stream(
             "page_size": page_size,
             "block_topk": block_topk,
             "supported_layout": supported_layout,
-            "fits_score_row": 0 < score_row_bytes <= max_partial_bytes,
+            "ppu_stream_fits": ppu_stream_fits,
         },
         solution=solution,
         override=override,
         features=frozenset({"stream"}),
     )
+    if not _allow_native_prefill and kernel.name == "ppu_qsa_block_topk_stream":
+        kernel = partial(kernel, use_native_prefill=False)
     return kernel(
         query,
         key_cache,
@@ -1196,6 +1213,7 @@ def qwen4_exp_qsa_block_topk(
             (rows, block_topk), -1, dtype=torch.int32, device=query.device
         )
 
+    allow_native_prefill = True
     if path == "auto":
         plan = qwen4_exp_qsa_block_topk_auto_plan(
             rows=rows,
@@ -1225,6 +1243,37 @@ def qwen4_exp_qsa_block_topk(
         plan = replace(plan, supported_layout=supported_layout)
         # Host spans complement shape routing without reading device frontiers.
         path = plan.path(live_page_counts)
+        if current_platform().is_ppu:
+            from tokenspeed_kernel.ops.attention.qsa.ppu import auto_ppu_prefill_topk
+
+            stream_override = resolve_kernel_override(
+                "attention", "qsa_block_topk_stream", override
+            )
+            stream_allowed = (
+                stream_override in ("ppu", "ppu_qsa_block_topk_stream")
+                if stream_override is not None
+                else solution in (None, "ppu")
+            )
+            allow_native_prefill = False
+            if stream_allowed:
+                # Let an explicit scorer or selector see logits whenever they fit.
+                allow_native_prefill = all(
+                    resolve_kernel_override("attention", mode, None) is None
+                    for mode in ("qsa_block_scores", "qsa_block_topk_select")
+                ) and auto_ppu_prefill_topk(
+                    query,
+                    key_cache,
+                    page_table,
+                    request_indices,
+                    complete_blocks,
+                    page_size=page_size,
+                    block_topk=block_topk,
+                    queries_per_request=queries_per_request,
+                    max_partial_bytes=max_partial_bytes,
+                    fits_logits=plan.fits_logits,
+                )
+                if allow_native_prefill:
+                    path = "stream"
         # A logits startup must still prepare later stream calls. Stream calls
         # share the warmup in qsa_block_topk_stream below.
         if (
@@ -1287,6 +1336,7 @@ def qwen4_exp_qsa_block_topk(
         enable_pdl=enable_pdl,
         solution=solution,
         override=override,
+        _allow_native_prefill=allow_native_prefill,
     )
 
 

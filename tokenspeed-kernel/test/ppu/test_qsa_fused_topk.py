@@ -215,6 +215,56 @@ def test_int64_frontiers_are_clamped_before_narrowing():
     assert_topk(scores, lengths, select(scores, lengths))
 
 
+@pytest.mark.parametrize("cols", [1 << 26, 1 << 27])
+def test_streamed_topk_recovers_long_row_tail(cols):
+    # 2**26 * 32 first overflows int32; at 2**27 the old HGCC build
+    # actually dropped the last warp's winners even with optimizations on.
+    rows, page_size = 17, 512
+    query = torch.ones(rows, 4, 128, device="cuda", dtype=torch.bfloat16)
+    keys = query.new_zeros((2 * page_size, 1, 128))
+    keys[page_size:, 0, 0] = 1
+    table = torch.zeros(1, cols // page_size, device=query.device, dtype=torch.int32)
+    table[0, -1] = 1
+    owners = table.new_zeros((rows,))
+    lengths = torch.zeros_like(owners)
+    lengths[-1] = cols
+
+    # Only 32 of the sampled scores are positive. The 64th is zero, so
+    # every column qualifies and the live row overflows the candidate buffer.
+    # Sixteen empty rows supply space for one exact recovery row plus its header.
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as profile:
+        ids = qwen4_exp_qsa_block_topk(
+            query,
+            keys,
+            table,
+            owners,
+            lengths,
+            page_size=page_size,
+            block_topk=512,
+            queries_per_request=rows,
+            max_partial_bytes=rows * (cols // 16) * 4 + (1 << 20),
+            max_logits_bytes=0,
+            path="stream",
+            enable_pdl=False,
+            solution="ppu",
+            override=None,
+        )
+        torch.cuda.synchronize()
+    assert any(
+        "select_failed" in event.name
+        for event in profile.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ), "expected the native failed-row selector"
+    expected = torch.full((rows, 512), -1, dtype=torch.int32)
+    expected[-1] = torch.arange(cols - 512, cols, dtype=torch.int32)
+    torch.testing.assert_close(ids.cpu().sort().values, expected)
+
+
 @pytest.mark.parametrize("uniform,dtype", [(6, torch.bfloat16), (None, torch.float16)])
 def test_streamed_topk_across_request_and_tile_boundaries(uniform, dtype):
     # The ten-row tile cuts through the second request. The last tile has two rows.

@@ -1134,7 +1134,7 @@ setup(
     install_requires=_selected_install_requires(),
     packages=find_packages(),
     package_data={
-        "tokenspeed_kernel.ops.attention.qsa": ["_ppu/*.cu"],
+        "tokenspeed_kernel.ops.attention.qsa": ["_ppu/*.cu", "_ppu/*.cuh"],
         "tokenspeed_kernel.ops.residual": ["_ppu/*.cu"],
         "tokenspeed_kernel.ops.communication": [
             "_cuda/*.cu",
