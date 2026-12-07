@@ -3463,7 +3463,7 @@ state. Query capacity does not shorten the scheduler's reserved write extent.
 
 ## Deferred GDN accepted state
 
-`--enable-deferred-gdn-state` enables single-round replay for NVIDIA BF16
+`--enable-deferred-gdn-state` enables single-round replay for NVIDIA and PPU BF16
 K128/V128 chain T4 verify when no history capacity is set. The next verify's
 WY read replays the accepted update. Convolution still
 commits during acceptance. Token and KV frontiers advance normally; pending

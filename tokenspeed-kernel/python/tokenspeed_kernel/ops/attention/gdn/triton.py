@@ -67,6 +67,9 @@ from tokenspeed_kernel.ops.attention.gdn._triton.chunk import (
     chunk_gated_delta_rule,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chunk_delta_h import CHUNK_SIZE
+from tokenspeed_kernel.ops.attention.gdn._triton.deferred_verify import (
+    launch_gdn_deferred_verify,
+)
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
     clear_chunk_plan_cache,
     prepare_chunk_indices,
@@ -1475,6 +1478,83 @@ def triton_gdn_decode_mtp_retained(
         replay_payload=None,
         retained=pending_replay,
         compile_only=False,
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_decode_mtp",
+    name="triton_gdn_deferred_mtp",
+    solution="triton",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
+    ),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+    priority=Priority.SPECIALIZED + 3,
+    traits={
+        "head_dim": frozenset({128}),
+        "value_head_dim": frozenset({128}),
+        "verify_tokens": frozenset({4}),
+        "num_householder": frozenset({1}),
+        "decay_lower_bound": frozenset({False}),
+        "output_only": frozenset({True}),
+        "tree": frozenset({False}),
+        "varlen": frozenset({False}),
+        "pending_replay": frozenset({True}),
+        "replay_payload": frozenset({False}),
+        "output_norm": frozenset({False}),
+        "strided_qkv": frozenset({False, True}),
+        "strided_state": frozenset({False, True}),
+    },
+)
+def triton_gdn_deferred_mtp(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    b: torch.Tensor,
+    initial_state: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
+    scale: float | None,
+    disable_state_update: bool,
+    use_qk_l2norm: bool,
+    intermediate_states_buffer: torch.Tensor | None,
+    output_state_indices: torch.Tensor | None,
+    output_state: torch.Tensor | None,
+    tree_ancestors: torch.Tensor | None,
+    replay_payload: torch.Tensor | None,
+    pending_replay,
+) -> torch.Tensor:
+    """Replay the accepted prefix into its live page while verifying the next T4 chain."""
+    if not disable_state_update or any(
+        x is not None
+        for x in (
+            intermediate_states_buffer,
+            output_state_indices,
+            output_state,
+            tree_ancestors,
+            replay_payload,
+        )
+    ):
+        raise ValueError("deferred replay requires output-only chains")
+    return launch_gdn_deferred_verify(
+        q,
+        k,
+        v,
+        pending=pending_replay,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=initial_state,
+        initial_state_indices=initial_state_indices,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
     )
 
 
@@ -2895,7 +2975,7 @@ def triton_gdn_replay_commit(
     "gdn_pending_metadata",
     name="triton_gdn_pending_metadata",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures(
         ("q", "k", "v"), "dense", {torch.bfloat16, torch.float16}
     ),
