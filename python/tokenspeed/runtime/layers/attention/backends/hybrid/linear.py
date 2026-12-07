@@ -214,9 +214,9 @@ class HybridLinearAttnBackend(AttentionBackend):
     def reads_fp8_kv_scales(self, layer):
         return self._backend_for_layer(layer.layer_id).reads_fp8_kv_scales(layer)
 
-    def query_dtype(self, layer, forward_mode, activation):
+    def query_dtype(self, layer, forward_mode, activation, *, sparse_cache=None):
         return self._backend_for_layer(layer.layer_id).query_dtype(
-            layer, forward_mode, activation
+            layer, forward_mode, activation, sparse_cache=sparse_cache
         )
 
     @property

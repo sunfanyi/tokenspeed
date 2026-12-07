@@ -497,7 +497,9 @@ class Qwen4ExpAttentionDecoderLayer(
             if overlap or plan is not None:
                 # Prologue remains the sole owner of head transforms and KV
                 # writes. Core attention below consumes its prepared query.
-                q = self.attn.prologue(q, k, v, positions, ctx).q
+                q = self.attn.prologue(
+                    q, k, v, positions, ctx, sparse=self.indexer is not None
+                ).q
                 if plan is not None:
                     q = q.index_select(0, plan.local_row_ids)
                 k = v = None

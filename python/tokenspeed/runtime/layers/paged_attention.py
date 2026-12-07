@@ -283,7 +283,9 @@ class PagedAttention(nn.Module):
         if k is not None and v is None:
             raise ValueError("v must be provided when k is provided.")
         if k is not None and not ctx.forward_mode.is_idle():
-            out = self.prologue(q, k, v, positions, ctx)
+            out = self.prologue(
+                q, k, v, positions, ctx, sparse=kwargs.get("topk_indices") is not None
+            )
             q, k, v = out.q, out.k, out.v
         return self.attend(q, k, v, ctx, **kwargs)
 
@@ -360,6 +362,8 @@ class PagedAttention(nn.Module):
         v: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
+        *,
+        sparse: bool,
     ) -> GQAPrologueOutput:
         """Run a GQA layer's prologue alone: prepare ``q`` and write K/V.
 
@@ -371,14 +375,17 @@ class PagedAttention(nn.Module):
             decodes (decode attention reads the cache).
         """
         norm, rotary = self._steps(positions)
+        cache = self._write_target(q, ctx)
         return gqa_prologue(
             q,
             k,
             v,
             norm=norm,
             rotary=rotary,
-            cache=self._write_target(q, ctx),
-            query_dtype=ctx.attn_backend.query_dtype(self, ctx.forward_mode, q.dtype),
+            cache=cache,
+            query_dtype=ctx.attn_backend.query_dtype(
+                self, ctx.forward_mode, q.dtype, sparse_cache=cache if sparse else None
+            ),
             return_kv=not ctx.forward_mode.is_decode(),
             solution=None,
             override=None,
@@ -529,7 +536,7 @@ class PagedAttention(nn.Module):
         prefix."""
         ctx.draft_narrowing.publish_accepted_prefix()
         decode_ctx = replace(ctx, forward_mode=ForwardMode.DECODE)
-        q = self.prologue(q, k, v, positions, decode_ctx).q
+        q = self.prologue(q, k, v, positions, decode_ctx, sparse=False).q
         return self.forward(
             q.index_select(0, ctx.gather_ids),
             k=None,

@@ -112,7 +112,7 @@ def _prologue(monkeypatch, *, qk_norm, mode, rows, slots):
             or slots,
             cache_placement=lambda layer: None,
             sparse_topk=SparseTopKShare(),
-            query_dtype=lambda layer, mode, activation: activation,
+            query_dtype=lambda layer, mode, activation, *, sparse_cache=None: activation,
         ),
         token_to_kv_pool=SimpleNamespace(
             kv_write_target=lambda layer_id, s, m: HeadKVCache(cache, cache, None, s)
@@ -120,7 +120,12 @@ def _prologue(monkeypatch, *, qk_norm, mode, rows, slots):
     )
     kv = torch.zeros(rows, 2 * 64, dtype=torch.bfloat16)
     layer.prologue(
-        torch.zeros(rows, 4 * 64, dtype=torch.bfloat16), kv, kv, torch.arange(rows), ctx
+        torch.zeros(rows, 4 * 64, dtype=torch.bfloat16),
+        kv,
+        kv,
+        torch.arange(rows),
+        ctx,
+        sparse=False,
     )
     return handed
 

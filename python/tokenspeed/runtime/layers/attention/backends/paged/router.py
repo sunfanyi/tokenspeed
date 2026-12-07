@@ -1127,8 +1127,10 @@ class CacheGroupRouter(AttentionBackend):
     def decode_kv_view(self, layer, token_to_kv_pool):
         return self._leaf_for(layer).decode_kv_view(layer, token_to_kv_pool)
 
-    def query_dtype(self, layer, forward_mode, activation):
-        return self._leaf_for(layer).query_dtype(layer, forward_mode, activation)
+    def query_dtype(self, layer, forward_mode, activation, *, sparse_cache=None):
+        return self._leaf_for(layer).query_dtype(
+            layer, forward_mode, activation, sparse_cache=sparse_cache
+        )
 
     @break_point
     def forward(

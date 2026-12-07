@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     KVCacheFormat,
     LatentKVCache,
     MLAPrologueOutput,
+    QueryRounding,
     RelativeHeadNorm,
     RopeStyle,
     Rotary,
@@ -397,6 +398,7 @@ def _gqa_prologue_kernel(
     HAS_NORM: tl.constexpr,
     ROUND_BEFORE_ROPE: tl.constexpr,
     DIRECT_FP16_ROUNDING: tl.constexpr,
+    ROUND_QUERY_TO_BF16: tl.constexpr,
     IS_NEOX: tl.constexpr,
     MROPE_ROWS: tl.constexpr,
     INTERLEAVED: tl.constexpr,
@@ -480,6 +482,11 @@ def _gqa_prologue_kernel(
             rows = rows.to(dtype).to(tl.float32)
             o1 = o1.to(dtype).to(tl.float32)
             o2 = o2.to(dtype).to(tl.float32)
+        elif ROUND_QUERY_TO_BF16:
+            # SAIL reads unit-scale E4M3 from the previously materialized BF16 Q.
+            rows = rows.to(tl.bfloat16).to(tl.float32)
+            o1 = o1.to(tl.bfloat16).to(tl.float32)
+            o2 = o2.to(tl.bfloat16).to(tl.float32)
         _gqa_store_tile(
             q_out_ptr + tokens * q_out_stride_t + head * head_dim,
             rows,
@@ -962,7 +969,7 @@ def _block_tokens(num_tokens: int, block: int) -> int:
     "gqa_prologue",
     name="triton_gqa_prologue",
     solution="triton",
-    features=frozenset({"materialized_qk_norm"}),
+    features=frozenset({"materialized_qk_norm", "bf16_rounded_fp8_query"}),
     capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia", "thead"})),
     signatures=format_signatures(("q",), "dense", {torch.float16, torch.bfloat16}),
     priority=Priority.PERFORMANT,
@@ -986,13 +993,15 @@ def triton_gqa_prologue(
     norm: HeadNorm | None,
     rotary: Rotary | None,
     cache: HeadKVCache,
-    query_dtype: torch.dtype,
+    query_dtype: torch.dtype | QueryRounding,
     return_kv: bool,
     enable_pdl: bool,
 ) -> GQAPrologueOutput:
     cache_format = cache.format
     fp4 = cache_format is KVCacheFormat.FP4
     platform = current_platform()
+    round_query = query_dtype is QueryRounding.BF16_THEN_E4M3
+    output_dtype = torch.float8_e4m3fn if round_query else query_dtype
     # A query to convert takes the copying path even when prepared.
     prepared = (
         platform.is_cdna4
@@ -1008,7 +1017,7 @@ def triton_gqa_prologue(
         q.flatten(1)
         if prepared
         else torch.empty(
-            (num_tokens, num_q_heads * head_dim), dtype=query_dtype, device=q.device
+            (num_tokens, num_q_heads * head_dim), dtype=output_dtype, device=q.device
         )
     )
     k_out = (
@@ -1064,6 +1073,7 @@ def triton_gqa_prologue(
         if not parallel:
             # Standalone direct FP16 rounding is verified on gfx950. Keep
             # gfx12 unchanged until its standalone midpoint behavior is checked.
+            launch_options["ROUND_QUERY_TO_BF16"] = round_query
             launch_options["DIRECT_FP16_ROUNDING"] = (
                 platform.is_cdna4
                 and q.dtype == torch.float16

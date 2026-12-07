@@ -66,6 +66,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     MXFP8Scales,
     PackedMXFP8Rows,
     PerTokenHeadPlanes,
+    QueryRounding,
     RelativeHeadNorm,
     RopeStyle,
     Rotary,
@@ -76,6 +77,7 @@ from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
     SelectedKernel,
+    resolve_kernel_override,
     select_kernel,
     spec_matches_shape_traits,
     spec_matches_traits,
@@ -134,7 +136,7 @@ def gqa_prologue(
     norm: HeadNorm | RelativeHeadNorm | None,
     rotary: Rotary | None,
     cache: HeadKVCache,
-    query_dtype: torch.dtype,
+    query_dtype: torch.dtype | QueryRounding,
     return_kv: bool,
     solution: str | None,
     override: str | None,
@@ -157,7 +159,10 @@ def gqa_prologue(
         query_dtype: Dtype of the returned query: ``q``'s dtype, or an FP8
             dtype for an attention kernel that reads FP8 queries at unit
             scale, so the prologue's store converts it instead of a separate
-            cast.
+            cast. QueryRounding.BF16_THEN_E4M3 keeps the intermediate BF16
+            rounding point of a reader that previously converted BF16 to E4M3.
+            PREFER_BF16_THEN_E4M3 also permits the selected producer to
+            return BF16 for the reader to convert.
         return_kv: Also return the rotated key and the value rows, for
             attention kernels that read them instead of the cache.
         solution: Optional registered solution to select.
@@ -168,7 +173,10 @@ def gqa_prologue(
         dtype, for core attention.
     """
     check_gqa_request(q, k, v, norm, rotary, cache)
-    if query_dtype not in (q.dtype, torch.float8_e4m3fn, torch.float8_e5m2):
+    if isinstance(query_dtype, QueryRounding):
+        if q.dtype != torch.bfloat16:
+            raise ValueError("BF16-then-E4M3 query storage requires BF16 projections")
+    elif query_dtype not in (q.dtype, torch.float8_e4m3fn, torch.float8_e5m2):
         raise ValueError(
             f"gqa_prologue returns the query in q's dtype {q.dtype} or FP8, "
             f"not {query_dtype}"
@@ -198,9 +206,25 @@ def gqa_prologue(
         if isinstance(norm, HeadNorm) and norm.round_before_rope
         else frozenset()
     )
+    if query_dtype is QueryRounding.BF16_THEN_E4M3:
+        features |= {"bf16_rounded_fp8_query"}
+    if query_dtype is QueryRounding.PREFER_BF16_THEN_E4M3:
+        override = resolve_kernel_override("attention", "gqa_prologue", override)
     kernel = _select(
-        "gqa_prologue", q.dtype, tuple(traits.items()), features, solution, override
+        "gqa_prologue",
+        q.dtype,
+        tuple(traits.items()),
+        features,
+        solution,
+        override,
     )
+    if query_dtype is QueryRounding.PREFER_BF16_THEN_E4M3:
+        producer = KernelRegistry.get().get_by_name(kernel.name)
+        query_dtype = (
+            QueryRounding.BF16_THEN_E4M3
+            if "bf16_rounded_fp8_query" in producer.features
+            else q.dtype
+        )
     shape_params = {
         "num_tokens": num_tokens,
         "num_q_heads": num_q_heads,
@@ -486,6 +510,7 @@ __all__ = [
     "PackedMXFP8Rows",
     "packed_mxfp8_row_bytes",
     "PerTokenHeadPlanes",
+    "QueryRounding",
     "RelativeHeadNorm",
     "RopeStyle",
     "Rotary",

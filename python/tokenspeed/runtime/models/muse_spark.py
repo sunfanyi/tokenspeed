@@ -1502,7 +1502,7 @@ class MuseSparkAttention(nn.Module):
         q, k, v, output_gate = qkv_gate.split(
             (self.q_size, self.kv_size, self.kv_size, self.q_size), dim=-1
         )
-        prepared = self.attn.prologue(q, k, v, positions, ctx)
+        prepared = self.attn.prologue(q, k, v, positions, ctx, sparse=False)
         return iris.sliding_attention_boundary(
             prepared.q.view(-1, self.num_heads, self.head_dim),
             cache.k_cache,

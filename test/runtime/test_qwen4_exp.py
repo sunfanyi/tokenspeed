@@ -1235,6 +1235,7 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
 
     layer = object.__new__(qwen4_exp_nextn.Qwen4ExpDraftAttentionDecoderLayer)
     torch.nn.Module.__init__(layer)
+    layer.attn_tp_size = 1
     layer.enable_fp8_attn_proj = False
     layer.qsa_fork = StreamFork(None)
     q = torch.arange(24, dtype=torch.float32).reshape(6, 4)
@@ -1271,15 +1272,19 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
         target_capture_sink=None,
     )
     layer._project_qkv = lambda hidden: (q, k, v, None)
-    layer.indexer = (lambda hidden, positions, context: topk) if sparse else None
+    layer.indexer = (
+        (lambda hidden, positions, context, *, key_rows: topk) if sparse else None
+    )
     layer.o_proj = lambda hidden: (hidden, None)
     attn_mode = ForwardMode.DECODE if narrow and not sparse else mode
     round_ctx = ctx
+    expect_sparse = sparse
 
     class _Attention:
         attend_live_rows = PagedAttention.attend_live_rows
 
-        def prologue(self, query, keys, values, positions, context):
+        def prologue(self, query, keys, values, positions, context, *, sparse):
+            assert sparse == expect_sparse
             events.append("prologue")
             # Narrowing discards only queries: the whole catch-up KV window is written.
             assert keys is k and values is v
@@ -4531,13 +4536,14 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         ctx.attn_backend.sparse_topk.qsa_selection = QSASelection(slots, slots, 4)
         return slots
 
-    def prologue(q, k, v, positions, ctx):
+    def prologue(q, k, v, positions, ctx, *, sparse):
+        assert sparse
         cache.copy_((k + v).reshape_as(cache))
         return GQAPrologueOutput(q=q * 2, k=None, v=None)
 
     def attention(q, k, v, positions, ctx, *, topk_indices):
         if k is not None:
-            q = prologue(q, k, v, positions, ctx).q
+            q = prologue(q, k, v, positions, ctx, sparse=topk_indices is not None).q
         keys = cache.repeat_interleave(num_heads // num_kv_heads, dim=1)
         return (
             q.reshape(rows, -1) + keys.reshape(rows, -1) + topk_indices

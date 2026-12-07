@@ -1535,7 +1535,7 @@ def test_owned_attention_stores_prepared_rows_once(
             padded_write_locations=lambda *args: positions,
             cache_placement=lambda layer: None,
             sparse_topk=SparseTopKShare(),
-            query_dtype=lambda layer, mode, activation: activation,
+            query_dtype=lambda layer, mode, activation, *, sparse_cache=None: activation,
             forward=attend,
         ),
         token_to_kv_pool=SimpleNamespace(

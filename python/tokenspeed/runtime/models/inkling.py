@@ -690,7 +690,7 @@ class InklingAttention(nn.Module):
             k = kv[:, : self.kv_size]
             v = kv[:, self.kv_size :]
             # Norm and KV store hide under the rel_logits branch; only attention waits for the join.
-            prepared = self.attn.prologue(q, k, v, None, ctx)
+            prepared = self.attn.prologue(q, k, v, None, ctx, sparse=False)
 
         attn_output = self.attn.attend(
             prepared.q,

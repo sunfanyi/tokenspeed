@@ -38,6 +38,13 @@ KV_CONVS = frozenset({"none", "decode", "extend"})
 CUDA_ROPE_HEAD_DIMS = frozenset({64, 128, 256, 512})
 
 
+class QueryRounding(Enum):
+    """An FP8 query store that preserves the attention reader's rounding order."""
+
+    BF16_THEN_E4M3 = "bf16_then_e4m3"
+    PREFER_BF16_THEN_E4M3 = "prefer_bf16_then_e4m3"
+
+
 class RopeStyle(Enum):
     """Pairing of rotated channels."""
 

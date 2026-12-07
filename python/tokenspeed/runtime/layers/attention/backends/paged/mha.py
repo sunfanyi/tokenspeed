@@ -70,6 +70,8 @@ from tokenspeed.runtime.layers.attention.packed_verify import (
 from tokenspeed.runtime.utils.env import dflash_batch_invariant
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.prologue import HeadKVCache
+
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.paged_attention import (
         PagedAttention,
@@ -303,7 +305,12 @@ class MHAAttnBackend(PagedAttentionBackend):
         )
 
     def query_dtype(
-        self, layer: PagedAttention, forward_mode: ForwardMode, activation: torch.dtype
+        self,
+        layer: PagedAttention,
+        forward_mode: ForwardMode,
+        activation: torch.dtype,
+        *,
+        sparse_cache: HeadKVCache | None = None,
     ) -> torch.dtype:
         # Decode reads an FP8 cache with FP8 queries. A fresh prefill attends
         # the activation-dtype K/V rows instead, so extend converts its own.

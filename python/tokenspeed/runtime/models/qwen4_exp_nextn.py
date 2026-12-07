@@ -255,7 +255,7 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
         else:
             # Sparse QSA attends the live rows in the round's own mode.
             ctx.draft_narrowing.publish_accepted_prefix()
-            q = self.attn.prologue(q, k, v, positions, ctx).q
+            q = self.attn.prologue(q, k, v, positions, ctx, sparse=True).q
             output = self.attn(
                 q.index_select(0, rows),
                 k=None,

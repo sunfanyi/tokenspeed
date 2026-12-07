@@ -305,6 +305,13 @@ class Qwen4ExpBackend(AttentionBackend):
     def supports_narrowed_draft_decode(self, forward_mode: ForwardMode) -> bool:
         return self.attention_backend.supports_narrowed_draft_decode(forward_mode)
 
+    def query_dtype(self, layer, forward_mode, activation, *, sparse_cache=None):
+        if forward_mode.is_extend():
+            return self.attention_backend.query_dtype(
+                layer, forward_mode, activation, sparse_cache=sparse_cache
+            )
+        return activation
+
     def write_locations(
         self, layer: PagedAttention, forward_mode: ForwardMode
     ) -> torch.Tensor:

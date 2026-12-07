@@ -18,17 +18,21 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The MHA backend names the query dtype its attention reads, which the GQA
-prologue returns the query in. CPU only: no kernel runs."""
+"""The attention backend names the query format the GQA prologue produces."""
 
 import os
 import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.attention.prologue import HeadKVCache, QueryRounding
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import kernel_override
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
+from tokenspeed.runtime.layers.attention.backends.paged.qsa import QSAAttnBackend
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
@@ -36,13 +40,12 @@ from tokenspeed.runtime.layers.paged_attention import PagedAttention
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-# This suite is CPU-only, but the runtime suite is consumed by AMD CI too.
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 BF16, FP8 = torch.bfloat16, torch.float8_e4m3fn
 
 
-def _backend(kv_cache_dtype: torch.dtype) -> MHAAttnBackend:
+def _backend(backend_type: type[MHAAttnBackend], kv_cache_dtype: torch.dtype):
     spec = MHAConfig(
         backend_name="mha",
         num_attention_heads=8,
@@ -63,7 +66,7 @@ def _backend(kv_cache_dtype: torch.dtype) -> MHAAttnBackend:
         draft_block_decode=False,
         components=(spec,),
     )
-    return MHAAttnBackend(config, spec, kernel_page_size=16)
+    return backend_type(config, spec, kernel_page_size=16)
 
 
 @pytest.mark.parametrize(
@@ -79,4 +82,39 @@ def _backend(kv_cache_dtype: torch.dtype) -> MHAAttnBackend:
 )
 def test_decode_over_an_fp8_cache_reads_fp8_queries(kv_cache_dtype, mode, expected):
     layer = PagedAttention(8, 64, 0.125, 2, 0, rotary_emb=None, qk_norm=None)
-    assert _backend(kv_cache_dtype).query_dtype(layer, mode, BF16) is expected
+    assert (
+        _backend(MHAAttnBackend, kv_cache_dtype).query_dtype(layer, mode, BF16)
+        is expected
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
+@pytest.mark.parametrize(
+    "dim,reader",
+    [(64, None), (256, None), (256, "triton"), (256, "triton_qsa_sparse_attention")],
+)
+def test_only_the_sail_sparse_prefill_reader_requests_fp8(dim, reader):
+    layer = PagedAttention(8, dim, dim**-0.5, 2, 0, rotary_emb=None, qk_norm=None)
+    backend = _backend(QSAAttnBackend, FP8)
+    cache = torch.empty(8, 2, dim, device="cuda", dtype=FP8)
+    target = HeadKVCache(cache, cache, None, torch.arange(2, device=cache.device))
+    override = (
+        kernel_override("attention", "qsa_sparse_attention", reader)
+        if reader is not None
+        else nullcontext()
+    )
+    with override:
+        expected = (
+            QueryRounding.PREFER_BF16_THEN_E4M3
+            if current_platform().is_ppu and dim == 256 and reader is None
+            else BF16
+        )
+        assert (
+            backend.query_dtype(layer, ForwardMode.EXTEND, BF16, sparse_cache=target)
+            is expected
+        )
+        assert backend.query_dtype(layer, ForwardMode.EXTEND, BF16) is BF16
+        assert (
+            backend.query_dtype(layer, ForwardMode.DECODE, BF16, sparse_cache=target)
+            is BF16
+        )

@@ -2706,6 +2706,8 @@ def triton_qsa_sparse_attention(
     """
 
     del max_seqlen_q, metadata_capacity_rows
+    if q.dtype is torch.float8_e4m3fn:
+        raise TypeError("Triton QSA sparse attention requires an unquantized query")
     rows, num_heads, head_dim = q.shape
     fp4 = k_cache.dtype == torch.uint8
     if fp4:

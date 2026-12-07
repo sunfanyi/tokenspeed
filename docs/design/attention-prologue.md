@@ -222,6 +222,13 @@ instead of the cache (a prefill with no cached prefix) and casts them to an FP8
 cache's dtype itself rounds them twice, as it did before, while the cache holds
 them rounded once.
 
+For sparse PPU prefill with an FP8 cache, the backend checks the selected
+attention implementation before requesting a query format. SAIL consumes
+unit-scale E4M3. A producer supporting the BF16 rounding point stores E4M3
+directly, with the same bytes as casting its BF16 output. Other producers
+return BF16 for SAIL to convert. Dense prefill and the portable Triton
+sparse reader keep BF16 queries, including when selected by override.
+
 A model whose normalized Q/K must round to the activation dtype before rotation
 passes `HeadNorm(round_before_rope=True)` as `PagedAttention.qk_norm`. Only a
 solution with the `materialized_qk_norm` feature serves it: the composite one,

@@ -27,9 +27,11 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention.prologue import HeadKVCache, QueryRounding
 from tokenspeed_kernel.ops.attention.qsa import (
     QSASparseMetadata,
     QSAWorkspace,
+    qsa_prefill_query_dtype,
     qsa_sparse_attention,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -239,9 +241,31 @@ class QSAAttnBackend(MHAAttnBackend):
         return False
 
     def query_dtype(
-        self, layer: PagedAttention, forward_mode: ForwardMode, activation: torch.dtype
-    ) -> torch.dtype:
-        # The sparse kernel reads activation-dtype queries.
+        self,
+        layer: PagedAttention,
+        forward_mode: ForwardMode,
+        activation: torch.dtype,
+        *,
+        sparse_cache: HeadKVCache | None = None,
+    ) -> torch.dtype | QueryRounding:
+        if (
+            sparse_cache is not None
+            and forward_mode.is_extend()
+            and not self.is_draft
+            and self.kv_cache_dtype is torch.float8_e4m3fn
+            and not self.is_mxfp8
+            and self._bf16_scratch is None
+            and activation is torch.bfloat16
+        ):
+            return qsa_prefill_query_dtype(
+                activation,
+                layer.tp_q_head_num,
+                layer.head_dim,
+                sparse_cache.k_cache,
+                sparse_cache.v_cache,
+                solution=None,
+                override=None,
+            )
         return activation
 
     def _sparse_attention(
@@ -384,8 +408,7 @@ class QSAAttnBackend(MHAAttnBackend):
             k_scale = v_scale = 1.0
         else:
             k_scale = v_scale = None
-        fp8_query = self._fp8_query and sparse_metadata is not None
-        if fp8_query:
+        if self._fp8_query and sparse_metadata is not None:
             q = q.to(torch.float8_e4m3fn)
         output = qsa_sparse_attention(
             q,
@@ -400,7 +423,7 @@ class QSAAttnBackend(MHAAttnBackend):
             override=None,
             solution=None,
             sparse_metadata=sparse_metadata,
-            q_scale=1.0 if fp8_query else None,
+            q_scale=1.0 if q.dtype == torch.float8_e4m3fn else None,
         )
         return output.reshape(q.shape[0], -1)
 

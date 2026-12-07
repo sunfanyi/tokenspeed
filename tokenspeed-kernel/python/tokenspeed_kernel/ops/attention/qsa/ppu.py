@@ -89,15 +89,16 @@ _CAPABILITY = CapabilityRequirement(
     signatures=frozenset(
         {
             format_signature(
-                q=dense_tensor_format(torch.bfloat16),
+                q=dense_tensor_format(query_dtype),
                 k_cache=dense_tensor_format(torch.float8_e4m3fn),
                 v_cache=dense_tensor_format(torch.float8_e4m3fn),
             )
+            for query_dtype in (torch.bfloat16, torch.float8_e4m3fn)
         }
     ),
     traits=_COMMON_TRAITS,
     availability=available,
-    features={"cuda_graph"},
+    features={"cuda_graph", "q_scale"},
     priority=Priority.PERFORMANT,
 )
 @register_kernel(
@@ -131,6 +132,7 @@ def ppu_flash_attention_qsa(
     metadata_capacity_rows: int | None,
     k_scale: float | None,
     v_scale: float | None,
+    q_scale: float | None = None,
 ) -> torch.Tensor:
     """Run SDK QSA on independent query rows, including compact MTP rows.
 
@@ -138,11 +140,14 @@ def ppu_flash_attention_qsa(
     also round Q to E4M3FN with unit scale before native attention.
     """
     del max_seqlen_q, metadata_capacity_rows
+    if q_scale is not None:
+        scale *= q_scale
     if selected_slots.dtype not in (torch.int32, torch.int64):
         raise TypeError("PPU QSA slots must be int32 or int64")
     rows, width = selected_slots.shape
     if rows == 0 or width == 0:
-        return torch.zeros_like(q)
+        dtype = torch.bfloat16 if q.dtype is torch.float8_e4m3fn else q.dtype
+        return torch.zeros_like(q, dtype=dtype)
     slots = torch.empty((rows, width), device=q.device, dtype=torch.int32)
     counts = torch.empty(rows, device=q.device, dtype=torch.int32)
     _compact_slots_kernel[(rows,)](

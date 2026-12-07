@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from itertools import pairwise
 
 import torch
@@ -30,12 +31,17 @@ from tokenspeed_kernel.ops.attention._signature import (
     attention_format_signature,
     mxfp8_attention_format_signature,
 )
+from tokenspeed_kernel.ops.attention.prologue.types import QueryRounding
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
+from tokenspeed_kernel.selection import (
+    resolve_kernel_override,
+    select_kernel,
+    spec_matches_traits,
+)
 from tokenspeed_kernel.signature import (
     NVFP4_BLOCK_SCALE,
     dense_tensor_format,
@@ -93,6 +99,92 @@ def _warmup_uses_cute_dsl(
     return solution in (None, "cute_dsl")
 
 
+def _kv_aligned_16(cache: torch.Tensor) -> bool:
+    return (
+        cache.stride(-1) == 1
+        and cache.data_ptr() % 16 == 0
+        and all(
+            stride * cache.element_size() % 16 == 0 for stride in cache.stride()[:-1]
+        )
+    )
+
+
+def _head_traits(q_heads, kv_heads, head_dim, k_dim, v_dim, kv_aligned_16):
+    return {
+        "num_q_heads": q_heads,
+        "num_kv_heads": kv_heads,
+        "head_dim": head_dim,
+        "value_head_dim": v_dim,
+        "equal_head_dims": head_dim == k_dim == v_dim,
+        "q_heads_per_kv": q_heads // kv_heads if q_heads % kv_heads == 0 else None,
+        "kv_aligned_16": kv_aligned_16,
+    }
+
+
+@lru_cache(maxsize=128)
+def _prefill_query_dtype(
+    q_heads, kv_heads, head_dim, k_dim, v_dim, kv_aligned_16, solution, override
+):
+    # PPU FP8 prefill consumes the paged cache at unit scale. Its registered
+    # kernels select on head geometry and alignment, independent of batch size.
+    traits = _head_traits(q_heads, kv_heads, head_dim, k_dim, v_dim, kv_aligned_16)
+    traits.update(scalar_scales=True, unscaled_kv=False, is_decode=False)
+    registry = KernelRegistry.get()
+    native = registry.get_by_name("ppu_flash_attention_qsa_fp8")
+    if native is None or not spec_matches_traits(native, traits):
+        return torch.bfloat16
+    signature = format_signature(
+        q=dense_tensor_format(torch.bfloat16),
+        k_cache=dense_tensor_format(torch.float8_e4m3fn),
+        v_cache=dense_tensor_format(torch.float8_e4m3fn),
+    )
+    consumer = select_kernel(
+        "attention",
+        "qsa_sparse_attention",
+        signature,
+        traits=traits,
+        solution=solution,
+        override=override,
+    )
+    if consumer.name == native.name:
+        return QueryRounding.PREFER_BF16_THEN_E4M3
+    return torch.bfloat16
+
+
+def qsa_prefill_query_dtype(
+    activation: torch.dtype,
+    q_heads: int,
+    head_dim: int,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    *,
+    solution: str | None,
+    override: str | None,
+) -> torch.dtype | QueryRounding:
+    """Choose prologue storage for sparse prefill reading the given KV at unit scale.
+
+    Head geometry and cache layout follow the actual QSA consumer. The PPU
+    FP8 implementation accepts either BF16 or its unit-scale E4M3 rounding.
+    """
+    if (
+        activation is not torch.bfloat16
+        or k_cache.dtype is not torch.float8_e4m3fn
+        or v_cache.dtype is not torch.float8_e4m3fn
+        or not current_platform().is_ppu
+    ):
+        return activation
+    return _prefill_query_dtype(
+        q_heads,
+        k_cache.shape[-2],
+        head_dim,
+        k_cache.shape[-1],
+        v_cache.shape[-1],
+        _kv_aligned_16(k_cache) and _kv_aligned_16(v_cache),
+        solution,
+        resolve_kernel_override("attention", "qsa_sparse_attention", override),
+    )
+
+
 def select_qsa_sparse_attention_kernel(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -146,11 +238,14 @@ def select_qsa_sparse_attention_kernel(
     traits = {
         "batch_size": q.shape[0] // query_width,
         "q_len": query_width,
-        "num_q_heads": q.shape[1],
-        "num_kv_heads": k_cache.shape[1],
-        "head_dim": head_dim,
-        "value_head_dim": value_head_dim,
-        "equal_head_dims": head_dim == key_head_dim == value_head_dim,
+        **_head_traits(
+            q.shape[1],
+            k_cache.shape[1],
+            head_dim,
+            key_head_dim,
+            value_head_dim,
+            _kv_aligned_16(k_cache) and _kv_aligned_16(v_cache),
+        ),
         "selected_width": selected_slots.shape[1],
         "is_decode": max_seqlen_q is not None,
         "has_sparse_metadata": sparse_metadata is not None,
@@ -159,11 +254,6 @@ def select_qsa_sparse_attention_kernel(
             None
             if sparse_metadata is None
             else sparse_metadata.selected_blocks.shape[1]
-        ),
-        "q_heads_per_kv": (
-            q.shape[1] // k_cache.shape[1]
-            if q.shape[1] % k_cache.shape[1] == 0
-            else None
         ),
         "page_size": None if sparse_metadata is None else sparse_metadata.page_size,
         "scalar_scales": scalar_scales,
@@ -180,15 +270,6 @@ def select_qsa_sparse_attention_kernel(
             q, k_cache, v_cache, k_scale, v_scale, sparse_metadata, scale=scale
         ),
         "unscaled_kv": not fp4_kv and k_scale is None and v_scale is None,
-        "kv_aligned_16": all(
-            cache.stride(-1) == 1
-            and cache.data_ptr() % 16 == 0
-            and all(
-                stride * cache.element_size() % 16 == 0
-                for stride in cache.stride()[:-1]
-            )
-            for cache in (k_cache, v_cache)
-        ),
         "supported_tma_gather_layout": supported_tma_gather_layout,
         "supported_fp8_prefill_layout": not fp4_kv
         and max_seqlen_q is None
@@ -1230,6 +1311,7 @@ __all__ = [
     "qsa_block_scores",
     "qsa_block_topk_select",
     "qsa_block_topk_stream",
+    "qsa_prefill_query_dtype",
     "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
     "QSASparseMetadata",

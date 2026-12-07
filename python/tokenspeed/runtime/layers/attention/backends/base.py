@@ -61,6 +61,8 @@ from tokenspeed.runtime.layers.attention.backends.support import (  # noqa: F401
 )
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.prologue import HeadKVCache, QueryRounding
+
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.query_shard import QueryShardPlan
     from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
@@ -347,9 +349,14 @@ class CachePoolBinding:
         return False
 
     def query_dtype(
-        self, layer: PagedAttention, forward_mode: ForwardMode, activation: torch.dtype
-    ) -> torch.dtype:
-        """The dtype ``layer``'s attention reads its query in this forward,
+        self,
+        layer: PagedAttention,
+        forward_mode: ForwardMode,
+        activation: torch.dtype,
+        *,
+        sparse_cache: HeadKVCache | None = None,
+    ) -> torch.dtype | QueryRounding:
+        """The format ``layer``'s attention reads its query in this forward,
         which the GQA prologue returns it in so no separate cast runs."""
         return activation
 
