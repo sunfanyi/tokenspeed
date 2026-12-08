@@ -698,8 +698,11 @@ def launch_gdn_chain_verify(
     else:
         cfg = gdn_chain_verify_launch(B, HV, T)
     nk = cfg["nk"]
-    BV = min(cfg["block_v"], V)
     BS = _row_bucket(T)
+    # Splitting the 128-wide state improves PPU occupancy for short chains.
+    # A 256-wide state benefits from the original larger tile.
+    max_block_v = 64 if current_platform().is_ppu and V == 128 and BS == 4 else V
+    BV = min(cfg["block_v"], max_block_v)
     o = q.new_empty(B, T, HV, V)
     if B == 0:
         return o
@@ -793,7 +796,7 @@ def launch_gdn_chain_verify(
         }
         for batch in gdn_chain_verify_warm_batch_sizes(sorted(batches), HV, T):
             warm_cfg = gdn_chain_verify_launch(batch, HV, T)
-            warm_bv = min(warm_cfg["block_v"], V)
+            warm_bv = min(warm_cfg["block_v"], max_block_v)
             gdn_chain_verify_kernel.warmup(
                 *args,
                 state_descriptor(warm_bv, K // warm_cfg["nk"]),
