@@ -32,6 +32,33 @@ struct Inputs {
       table_row_stride, owner_stride, frontier_stride, key_slots;
 };
 
+template <int R>
+__host__ __device__ int query_group_count(int rows, int width) {
+  return width ? (rows / width + (rows % width != 0)) * (width / R + (width % R != 0))
+               : rows;
+}
+
+// Like the CuTe DSL scorer, ragged groups start at a tile boundary or an
+// ownership change. Inactive groups return before setting up the score pipeline.
+template <int R>
+__device__ __forceinline__ int query_group_start(Inputs& d, int width, int group) {
+  if (width) {
+    int groups = width / R + (width % R != 0), run = group / groups;
+    int first = run * width;
+    d.rows = first + min(width, d.rows - first);
+    return first + (group % groups) * R;
+  }
+  int first = group;
+  if (first >= d.rows) return d.rows;
+  int owner = d.requests[int64_t(first) * d.owner_stride];
+  if (first % R && d.requests[int64_t(first - 1) * d.owner_stride] == owner) return d.rows;
+  int end = first + min(R - first % R, d.rows - first);
+  int last = first + 1;
+  while (last < end && d.requests[int64_t(last) * d.owner_stride] == owner) ++last;
+  d.rows = last;
+  return first;
+}
+
 // Each transfer starts on a 16- or 32-slot boundary. A multiple-of-32 page keeps
 // the tile on one physical page even when the page size has no bit-shift encoding.
 template <bool WholePowerOfTwo = false>

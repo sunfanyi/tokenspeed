@@ -330,13 +330,16 @@ def can_use_ppu_prefill_topk(
 
 
 def prefer_ppu_prefill_topk(
-    rows: int, cols: int, queries_per_request: int | None
+    rows: int, cols: int, queries_per_request: int | None, num_requests: int
 ) -> bool:
-    run = queries_per_request or 1
-    queries_per_tile = run / ((run + 31) // 32)
+    if queries_per_request is None:
+        # Tile boundaries and ownership changes each start a ragged group.
+        queries_per_tile = max(1.0, rows / ((rows + 31) // 32 + num_requests - 1))
+    else:
+        queries_per_tile = queries_per_request / ((queries_per_request + 31) // 32)
     # The logits scorer shares K across a power-of-two divisor of the run.
     # Account for MMA utilization, K reuse, and per-row candidate selection.
-    logits_group = gcd(run, 32)
+    logits_group = gcd(queries_per_request or 1, 32)
     effective_scores = rows * cols * (queries_per_tile / 32)
     score_fraction = cols / (cols + _CANDIDATES)
     effective_scores *= score_fraction * sqrt(queries_per_tile / logits_group)
@@ -357,9 +360,9 @@ def auto_ppu_prefill_topk(
     fits_logits: bool,
 ) -> bool:
     cols = table.shape[1] * page_size
-    preferred = prefer_ppu_prefill_topk(query.shape[0], cols, queries_per_request) or (
-        not fits_logits and cols * 4 > max_partial_bytes
-    )
+    preferred = prefer_ppu_prefill_topk(
+        query.shape[0], cols, queries_per_request, table.shape[0]
+    ) or (not fits_logits and cols * 4 > max_partial_bytes)
     if not (preferred or is_warming_up()) or not can_use_ppu_prefill_topk(
         query,
         keys,
@@ -392,7 +395,7 @@ def _fused_prefill_into(
     lengths: torch.Tensor,
     output: torch.Tensor,
     page_size: int,
-    queries_per_request: int,
+    queries_per_request: int | None,
     max_partial_bytes: int,
 ) -> None:
     rows = query.shape[0]
@@ -406,7 +409,7 @@ def _fused_prefill_into(
     tile_rows = min(rows, max_partial_bytes // _prefill_row_bytes(cols, capacity))
     # Each native CTA must stay inside one request. If the budget cuts a
     # request, process aligned subruns and never cross its last row.
-    if tile_rows >= queries_per_request:
+    if queries_per_request is not None and tile_rows >= queries_per_request:
         tile_rows -= tile_rows % queries_per_request
     samples = query.new_empty(
         (tile_rows, _prefill_sample_count(cols)), dtype=torch.float32
@@ -420,7 +423,7 @@ def _fused_prefill_into(
         start = 0
         while start < rows:
             count = min(rows - start, tile_rows)
-            if tile_rows < queries_per_request:
+            if queries_per_request is not None and tile_rows < queries_per_request:
                 count = min(count, queries_per_request - start % queries_per_request)
             end = start + count
             op(
@@ -430,7 +433,11 @@ def _fused_prefill_into(
                 owners[start:end],
                 lengths[start:end],
                 page_size,
-                min(count, queries_per_request),
+                (
+                    min(count, queries_per_request)
+                    if queries_per_request is not None
+                    else 0
+                ),
                 samples[:count],
                 thresholds[:count],
                 counts[:count],
@@ -499,7 +506,7 @@ def ppu_qsa_block_topk_stream(
             complete_blocks,
             selected,
             page_size,
-            queries_per_request or 1,
+            queries_per_request,
             max_partial_bytes,
         )
         return selected

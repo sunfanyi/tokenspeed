@@ -33,7 +33,9 @@ from tokenspeed_kernel.selection import kernel_override
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.paged.qsa import QSAAttnBackend
-from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import Qwen4ExpBackend
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
+    Qwen4ExpBackend,
+)
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.paged_attention import PagedAttention

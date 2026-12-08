@@ -36,13 +36,6 @@ constexpr int kQueryRows = 32, kSamplePartsPerBlock = 8;
 constexpr int kSampleSpan = 256, kSampleWidth = 16, kSampleRank = 64, kTile = 512;
 // The sampled cutoff is a hint. Only a complete row count between 512
 // and capacity proves that the retained FP32 candidates contain the top 512.
-template <int R>
-__device__ int run_start(Inputs& d, int queries_per_request) {
-  int groups = (queries_per_request + R - 1) / R;
-  int run = blockIdx.y / groups;
-  d.rows = min(d.rows, (run + 1) * queries_per_request);
-  return run * queries_per_request + (blockIdx.y % groups) * R;
-}
 __device__ __forceinline__ int bucket(float x) {
   // 16 bins per power of two. Clamped endpoint bins refine exactly below.
   return max(0, min(255, int(__float_as_uint(x) >> 19) - (127 - 8) * 16));
@@ -60,7 +53,7 @@ __device__ __forceinline__ int sample_offset(int slice, int width, int part) {
 template <int R, int W, int MW, bool WholePowerOfTwo>
 __global__ void sample_scores(Inputs d, int slice, int width, int parts, float* out,
                               int queries_per_request) {
-  const int row = run_start<R>(d, queries_per_request);
+  const int row = qsa_score::query_group_start<R>(d, queries_per_request, blockIdx.y);
   if (row >= d.rows) return;
   qsa_score::QueryTile<R, W, MW> s;
   s.init(d, row);
@@ -291,7 +284,7 @@ struct CandidateCollector {
 template <int R, int MW, int H, int Keep, bool WholePowerOfTwo>
 __global__ void collect(Inputs d, const float* thresholds, int cap, int* counts, float* v, int* ids,
                         int slice, int queries_per_request) {
-  int first = run_start<R>(d, queries_per_request);
+  int first = qsa_score::query_group_start<R>(d, queries_per_request, blockIdx.y);
   if (first >= d.rows) return;
   int start = blockIdx.x * slice, n = min(slice, d.columns - start);
   qsa_score::QueryTile<R, 8, MW> st;
@@ -333,7 +326,7 @@ void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table
   const int64_t rows = query.size(0);
   TVM_FFI_ICHECK(page_table.size(0) > 0 || rows == 0);
   TVM_FFI_ICHECK(owners.size(0) == rows && frontiers.size(0) == rows);
-  TVM_FFI_ICHECK(page_size > 0 && page_size % 32 == 0 && queries_per_request > 0 &&
+  TVM_FFI_ICHECK(page_size > 0 && page_size % 32 == 0 && queries_per_request >= 0 &&
                  queries_per_request <= max(int64_t(1), rows));
   TVM_FFI_ICHECK(query.dtype().code == kDLBfloat && query.dtype().bits == 16 &&
                  query.dtype().lanes == 1 && keys.dtype() == query.dtype());
@@ -389,8 +382,7 @@ void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table
   auto count_ptr = static_cast<int*>(candidate_counts.data_ptr()),
        id_ptr = static_cast<int*>(candidate_ids.data_ptr()),
        output_ptr = static_cast<int*>(output.data_ptr());
-  const int groups = ((inputs.rows + queries_per_request - 1) / queries_per_request) *
-                     ((queries_per_request + kQueryRows - 1) / kQueryRows);
+  const int groups = qsa_score::query_group_count<kQueryRows>(inputs.rows, queries_per_request);
   const int sample_blocks = (parts + kSamplePartsPerBlock - 1) / kSamplePartsPerBlock;
   int* queue = reinterpret_cast<int*>(sample_ptr);
   int sample_pitch = parts * kSampleWidth, header = 1 + inputs.rows;

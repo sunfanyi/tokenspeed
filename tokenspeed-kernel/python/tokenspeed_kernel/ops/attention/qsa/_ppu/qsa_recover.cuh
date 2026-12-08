@@ -61,10 +61,8 @@ __device__ __forceinline__ void scan_tile(Inputs d, const float* thresh, int cap
                                           int sample_pitch, int sample_span, int sample_width,
                                           int tile, int queries_per_request, int blockrow, int part,
                                           int* stats, int scratch_words) {
-  int groups = (queries_per_request + R - 1) / R, run = blockrow / groups,
-      first = run * queries_per_request + int(blockrow % groups) * R;
+  int first = qsa_score::query_group_start<R>(d, queries_per_request, blockrow);
   if (first >= d.rows) return;
-  d.rows = min(d.rows, (run + 1) * queries_per_request);
   int t = threadIdx.x, lane = t % 32, start = part * tile, n = min(tile, d.columns - start);
   struct Buffer {
     __align__(128) uint16_t stage[2 * H * 64];
@@ -121,10 +119,9 @@ __global__ void scan_failed(Inputs d, const float* thresh, int cap, int* counts,
                             const int* queue, int slots, int* stats) {
   if (queue[0] <= slots) return;
   constexpr int rows_per_cta = 32;
-  int rowgroups = (d.rows + queries_per_request - 1) / queries_per_request *
-                  ((queries_per_request + rows_per_cta - 1) / rows_per_cta);
+  int rowgroups = qsa_score::query_group_count<rows_per_cta>(d.rows, queries_per_request);
   int parts = (d.columns + tile - 1) / tile, scratch_words = 1 + 3 * d.rows;
-  for (int task = blockIdx.x; task < parts * rowgroups; task += gridDim.x)
+  for (int64_t task = blockIdx.x; task < int64_t(parts) * rowgroups; task += gridDim.x)
     scan_tile<rows_per_cta, 8, H>(d, thresh, cap, counts, retained, ids, samples, sample_pitch,
                                   span, width, tile, queries_per_request, task / parts,
                                   task % parts, stats, scratch_words);

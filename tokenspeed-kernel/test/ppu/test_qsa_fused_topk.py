@@ -27,6 +27,7 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_block_topk_select,
     qwen4_exp_qsa_block_topk,
 )
+from tokenspeed_kernel.ops.attention.qsa.ppu import _fused_prefill_into
 from tokenspeed_kernel.ops.attention.qsa.triton import (
     _qwen4_exp_qsa_score_blocks_kernel,
 )
@@ -368,6 +369,60 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
             expected = dots.clamp_min_(0).view(2, width, heads, cols).sum(2)
             valid = columns < frontiers[: 2 * width].view(2, width, 1)
             torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tile_rows", [37, 105])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_native_prefill_ragged_groups_and_repair(tile_rows, overflow):
+    torch.manual_seed(913)
+    rows, cols, page_size = 105, 8192, 64
+    q = torch.randint(-2, 3, (rows, 4, 128), device="cuda").to(torch.bfloat16)
+    keys = torch.randint(-2, 3, (4 * cols, 1, 128), device="cuda").to(q.dtype)
+    if overflow:
+        # All columns tie above the sampled cutoff, overflowing every long row.
+        q.fill_(1)
+        keys.fill_(1)
+    table = torch.randperm(4 * cols // page_size, device="cuda", dtype=torch.int32)
+    table = table.view(4, -1)
+    owners = torch.repeat_interleave(
+        torch.arange(4, device="cuda", dtype=torch.int32),
+        torch.tensor([1, 31, 33, 40], device="cuda"),
+    )
+    lengths = torch.full_like(owners, cols)
+    lengths[:5] = torch.tensor([0, 1, 511, 512, 513], device="cuda")
+    output = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
+    # A 37-row scratch tile cuts a request and restarts grouping at its own row zero.
+    budget = tile_rows * ((cols // 16) * 4 + 4096 * 8 + 8)
+
+    def run():
+        _fused_prefill_into(
+            q, keys, table, owners, lengths, output, page_size, None, budget
+        )
+
+    def check():
+        scores = qsa_block_scores(
+            q,
+            keys,
+            table,
+            owners,
+            lengths,
+            page_size=page_size,
+            queries_per_request=None,
+            enable_pdl=False,
+            solution="triton",
+            override=None,
+        )
+        assert_topk(scores, lengths, output)
+
+    run()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    owners.copy_(owners.roll(7))
+    lengths.copy_(lengths.flip(0))
+    graph.replay()
+    check()
 
 
 def test_streamed_topk_budget_and_dynamic_rows():
