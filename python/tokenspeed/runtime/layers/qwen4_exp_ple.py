@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.ple import (
     ple_ngram_ids,
     ple_page_gather_pair,
     ple_page_scatter,
+    ple_tree_history,
     prepare_ngram_reciprocals,
 )
 from torch import nn
@@ -319,6 +320,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         uniform_length: int,
         tail_out: torch.Tensor | None = None,
         tail_block_rows: int = 0,
+        tree_history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return ple_ngram_ids(
             input_ids,
@@ -338,6 +340,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             need_tail=need_tail,
             tail_out=tail_out,
             tail_block_rows=tail_block_rows,
+            tree_history=tree_history,
         )
 
     def forward(self, contexts: torch.Tensor) -> torch.Tensor:
@@ -373,6 +376,7 @@ class _PleExecutionPlan(NamedTuple):
     context_scratch: torch.Tensor | None
     conv_scratch: torch.Tensor | None
     scratch_stride: int
+    tree_history: torch.Tensor | None
 
 
 class Qwen4ExpPLELayer(nn.Module):
@@ -691,6 +695,7 @@ class Qwen4ExpPLELayer(nn.Module):
         add_terms: tuple[torch.Tensor, ...] = (),
         windows_out: torch.Tensor | None = None,
         windows_block_rows: int = 0,
+        tree_history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Short-conv over the flat batch.
 
@@ -727,6 +732,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 add_terms=add_terms,
                 windows_out=windows_out,
                 windows_block_rows=windows_block_rows,
+                tree_history=tree_history,
             )
         conv_output, final_conv, intermediate = self._conv_sequences_torch(
             values,
@@ -761,6 +767,7 @@ class Qwen4ExpPLELayer(nn.Module):
         add_terms: tuple[torch.Tensor, ...] = (),
         windows_out: torch.Tensor | None = None,
         windows_block_rows: int = 0,
+        tree_history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         channels = self.hc_hidden_size
         state_len = self.conv_state_len
@@ -798,6 +805,7 @@ class Qwen4ExpPLELayer(nn.Module):
             windows_block_rows=windows_block_rows,
             scatter_windows=windows_out is not None,
             compact_windows=windows_out is not None,
+            tree_history=tree_history,
         )
 
     def _conv_sequences_torch(
@@ -958,11 +966,17 @@ class Qwen4ExpPLELayer(nn.Module):
         verify = metadata.verify_width is not None
         context_scratch = conv_scratch = None
         scratch_stride = 0
+        tree_history = None
         if verify:
             context_scratch, conv_scratch = backend.ple_verify_scratch(
                 self.context_field_id, self.layer_id, ctx.bs
             )
             scratch_stride = metadata.verify_width + 1
+            if backend.tree_verify is not None:
+                tree_history = ple_tree_history(
+                    backend.tree_verify.parent[: ctx.bs],
+                    max(self.context_len, self.conv_state_len),
+                )
         return _PleExecutionPlan(
             lengths=lengths,
             num_real_tokens=num_real_tokens,
@@ -980,6 +994,7 @@ class Qwen4ExpPLELayer(nn.Module):
             context_scratch=context_scratch,
             conv_scratch=conv_scratch,
             scratch_stride=scratch_stride,
+            tree_history=tree_history,
         )
 
     def local_verify_embeddings(self) -> torch.Tensor:
@@ -1012,6 +1027,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 plan.uniform_length,
                 tail_out=plan.context_scratch,
                 tail_block_rows=plan.scratch_stride,
+                tree_history=plan.tree_history,
             )
             if not plan.verify:
                 final_context = self._final_context(
@@ -1174,6 +1190,7 @@ class Qwen4ExpPLELayer(nn.Module):
             add_terms=(gated, hidden_states),
             windows_out=conv_scratch,
             windows_block_rows=scratch_stride,
+            tree_history=plan.tree_history,
         )
 
         if verify and not flat_ids.is_cuda:

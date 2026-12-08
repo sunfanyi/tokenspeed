@@ -129,6 +129,19 @@ def test_trtllm_router_supports_verify_and_lanes(kv_cache_dtype):
     )
 
 
+def test_qsa_tree_support():
+    from tokenspeed_kernel.platform import current_platform
+
+    qsa = _router(_mha(QSAAttnBackend))
+    if current_platform().is_ppu:
+        resolve_tree_support(qsa, qsa)
+    else:
+        with pytest.raises(
+            NotImplementedError, match="QSAAttnBackend has no tree verify"
+        ):
+            resolve_tree_support(qsa, _router(_trtllm()))
+
+
 def test_mha_router_supports_verify_and_lanes():
     resolve_tree_support(_router(_mha()), _router(_mha()))
 
@@ -204,7 +217,6 @@ def test_draft_with_linear_layers_is_refused():
             lambda: _router(_mha(kv_cache_dtype=torch.float8_e4m3fn, is_mxfp8=True)),
             "MHAAttnBackend .* kv_cache_dtype .*MXFP8",
         ),
-        (lambda: _router(_mha(QSAAttnBackend)), "QSAAttnBackend has no tree verify"),
         (lambda: _router(_trtllm(torch.float8_e5m2)), "kv_cache_dtype"),
         (
             lambda: _router(_trtllm(), _trtllm(), attn_kind="sliding_window"),

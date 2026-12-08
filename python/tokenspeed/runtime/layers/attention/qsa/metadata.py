@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention.qsa.tree import QSATreeRows, tree_metadata
 from tokenspeed_kernel.ops.attention.qsa.triton import (
     qwen4_exp_qsa_prepare_metadata,
 )
@@ -104,6 +105,7 @@ class QSALayout:
     full_page_table: torch.Tensor
     full_kernel_page_size: int
     reset_draft_tags: torch.Tensor | None
+    tree: QSATreeRows | None = None
 
 
 def qsa_forward_layout(
@@ -114,6 +116,7 @@ def qsa_forward_layout(
     recent_page_size: int,
     compress_ratio: int,
     reset_draft_tags: torch.Tensor | None,
+    block_topk: int = 0,
 ) -> QSALayout:
     """Build or reuse the QSA row layout shared by every local QSA layer."""
 
@@ -154,21 +157,49 @@ def qsa_forward_layout(
     qsa_page_table = metadata.qsa_block_table
     recent_page_table = metadata.recent_block_table
     seq_lens = metadata.seq_lens[: ctx.bs]
-    logical, requests, qsa_locs, recent_locs, complete_blocks = (
-        qwen4_exp_qsa_prepare_metadata(
-            seq_lens,
-            query_lengths,
-            total_tokens,
+    tree = None
+    lane = backend.tree_draft
+    verify = backend.tree_verify
+    if lane is not None and lane.active:
+        mask, prefix, width = lane.lane_mask, lane.frontier[: ctx.bs], lane.num_slots
+    elif verify is not None and ctx.forward_mode.is_decode():
+        mask, width = verify.mask, verify.num_nodes
+        prefix = seq_lens - width
+    else:
+        mask = None
+    if mask is not None:
+        tree, columns = tree_metadata(
+            mask,
+            prefix,
+            queries_per_request,
+            width,
             qsa_page_table,
-            compressed_token_page_size,
             recent_page_table,
+            compressed_token_page_size,
             recent_page_size,
             compress_ratio,
-            enable_pdl=pdl_enabled(),
-            draft_logical_positions=reset_draft_tags,
+            block_topk,
         )
-    )
+        logical, requests, qsa_locs, recent_locs, complete_blocks = columns
+        if verify is not None:
+            backend.tree_qsa_locs(ctx.bs).copy_(qsa_locs)
+    else:
+        logical, requests, qsa_locs, recent_locs, complete_blocks = (
+            qwen4_exp_qsa_prepare_metadata(
+                seq_lens,
+                query_lengths,
+                total_tokens,
+                qsa_page_table,
+                compressed_token_page_size,
+                recent_page_table,
+                recent_page_size,
+                compress_ratio,
+                enable_pdl=pdl_enabled(),
+                draft_logical_positions=reset_draft_tags,
+            )
+        )
     layout = QSALayout(
+        tree=tree,
         seq_lens=seq_lens,
         logical_positions=logical,
         request_indices=requests,

@@ -238,6 +238,8 @@ class QSAAttnBackend(MHAAttnBackend):
         )
 
     def tree_support(self) -> TreeSupport:
+        if current_platform().is_ppu:
+            return TreeSupport(None, None)
         # The sparse layers do not read the tree mask; keep the base blockers
         # instead of the MHA tree cascade.
         return PagedAttentionBackend.tree_support(self)
@@ -290,11 +292,11 @@ class QSAAttnBackend(MHAAttnBackend):
         sparse_metadata = None
         share = ctx.attn_backend.sparse_topk
         selection = share.qsa_selection
+        layout = share.qsa_metadata
         if selection is not None:
             if not isinstance(selection, QSASelection):
                 raise RuntimeError("invalid QSA logical selection memo")
             rows = q.shape[0]
-            layout = share.qsa_metadata
             if not isinstance(layout, QSALayout):
                 raise RuntimeError("QSA selection requires the current row layout")
             selected_blocks = selection.selected_blocks
@@ -396,6 +398,7 @@ class QSAAttnBackend(MHAAttnBackend):
         fp8_query = self._fp8_query and sparse_metadata is not None
         if fp8_query:
             q = q.to(torch.float8_e4m3fn)
+        tree = layout.tree if isinstance(layout, QSALayout) else None
         output = qsa_sparse_attention(
             q,
             k_cache,
@@ -410,6 +413,7 @@ class QSAAttnBackend(MHAAttnBackend):
             solution=None,
             sparse_metadata=sparse_metadata,
             q_scale=1.0 if fp8_query else None,
+            packed_slots=tree.packed_slots if tree is not None else None,
         )
         return output.reshape(q.shape[0], -1)
 

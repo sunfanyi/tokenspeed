@@ -268,6 +268,7 @@ class QSAIndexer(nn.Module):
         draft_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         stage_draft: bool,
         query: torch.Tensor | None = None,
+        tree_inputs=None,
         stage_verify_buffers: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ),
@@ -314,9 +315,12 @@ class QSAIndexer(nn.Module):
                 self.q_layernorm.variance_epsilon if query is not None else None
             ),
             num_query_heads=self.index_n_heads if query is not None else None,
+            tree_inputs=tree_inputs,
             stage_verify_buffers=stage_verify_buffers,
             stage_draft=stage_draft,
         )
+        if tree_inputs is not None:
+            return prepared_query
         if stage_draft:
             if draft_scratch is None:
                 raise RuntimeError("QSA draft staging requires scratch buffers")
@@ -564,6 +568,9 @@ class QSAIndexer(nn.Module):
             is_draft and ctx.draft_narrowing is None and ctx.forward_mode.is_decode()
         )
         draft_scratch = None
+        tree_lane = backend.tree_draft is not None and backend.tree_draft.active
+        if tree_lane:
+            is_draft_decode_step = False
         if is_draft_decode_step and token_k.shape[0] != ctx.bs:
             raise RuntimeError("QSA draft decode requires one row per request")
         if is_draft_first_step or is_draft_decode_step:
@@ -574,6 +581,7 @@ class QSAIndexer(nn.Module):
             compressed_token_page_size=self.compressed_token_page_size,
             recent_page_size=self.recent_page_size,
             compress_ratio=self.compress_ratio,
+            block_topk=self.block_topk,
             reset_draft_tags=(
                 draft_scratch[2] if is_draft_first_step and draft_scratch else None
             ),
@@ -598,6 +606,12 @@ class QSAIndexer(nn.Module):
         shared_topk = None
         if self.share_topk_for_mtp_iteration:
             shared_topk = ctx.attn_backend.sparse_topk.decode
+            if tree_lane and shared_topk is not None and shared_topk.shape[0] == ctx.bs:
+                # Step zero gathered the last accepted row; its slots all precede
+                # the lane write frontier. Every sibling reuses this frozen prefix.
+                shared_topk = shared_topk.repeat_interleave(
+                    backend.tree_draft.topk, dim=0
+                )
             if shared_topk is not None and shared_topk.shape[0] < num_rows:
                 raise RuntimeError(
                     "QSA MTP top-k reuse requires target-aligned step-0 indices"
@@ -608,6 +622,24 @@ class QSAIndexer(nn.Module):
             if verify_tokens > token_k.shape[0]:
                 raise RuntimeError("QSA verify rows exceed the current input")
             verify_scratch = backend.verify_staging_buffers(self.layer_id, verify_bs)
+        tree_inputs = None
+        tree = layout.tree
+        rank_tree = (
+            tree is not None
+            and layout.qsa_page_table.shape[1] * compressed.shape[1] > self.block_topk
+        )
+        if tree is not None:
+            from tokenspeed_kernel.ops.attention.qsa.tree import stage_lanes
+
+            rope = self._position_values(positions)
+            if tree_lane:
+                tree_raw, tree_rope, boundary = backend.tree_lane_buffers(self.layer_id)
+                stage_lanes(token_k, rope, requests, tree, tree_raw, tree_rope)
+            else:
+                tree_raw, tree_rope = token_k, rope
+                boundary = backend.tree_boundary_keys(self.layer_id, ctx.bs)
+            tree_inputs = (tree, tree_raw, tree_rope, boundary)
+        prepare_query = shared_topk is None and (tree is None or rank_tree)
         q = self._write_and_compress(
             token_k,
             positions,
@@ -622,11 +654,54 @@ class QSAIndexer(nn.Module):
             stage_draft=is_draft_decode_step,
             # Later MTP iterations reuse step-0 top-k, so their projected Q
             # region is dead; K compression and draft staging still proceed.
-            query=None if shared_topk is not None else raw_q,
+            query=raw_q if prepare_query else None,
             stage_verify_buffers=verify_scratch,
+            tree_inputs=tree_inputs,
         )
         if shared_topk is not None:
             return shared_topk[:num_rows]
+        if tree is not None:
+            from tokenspeed_kernel.ops.attention.qsa.tree import (
+                select_tree_blocks,
+                tree_slots,
+            )
+
+            # When the whole table fits the budget the physical slots are identical
+            # across this forward's layers. Ranked blocks depend on layer weights.
+            if rank_tree or tree.packed_slots is None:
+                blocks = (
+                    select_tree_blocks(
+                        q,
+                        compressed,
+                        layout.qsa_page_table,
+                        requests,
+                        tree,
+                        self.compress_ratio,
+                        boundary,
+                        self.block_topk,
+                        layout.queries_per_request,
+                        envs.TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB.get() << 20,
+                    )
+                    if rank_tree
+                    else None
+                )
+                tree.packed_slots = tree_slots(
+                    blocks,
+                    requests,
+                    logical,
+                    complete_blocks,
+                    tree,
+                    layout.full_page_table,
+                    layout.full_kernel_page_size,
+                    self.compress_ratio,
+                    block_topk=self.block_topk,
+                    pack=True,
+                )
+            selected = tree.packed_slots.slots
+            ctx.attn_backend.sparse_topk.qsa_selection = None
+            if self.share_topk_for_mtp_iteration:
+                ctx.attn_backend.sparse_topk.decode = selected
+            return selected
         if q is None:
             raise RuntimeError("QSA fused query preparation did not return queries")
         live_page_counts = backend.page_counts_for_topk(

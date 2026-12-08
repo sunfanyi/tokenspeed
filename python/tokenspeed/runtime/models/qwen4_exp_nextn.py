@@ -322,6 +322,8 @@ class Qwen4ExpMonokernelDraftAttentionDecoderLayer(
 
 
 class Qwen4ExpDraftModel(Qwen4ExpModel):
+    # The draft layer returns all live rows, including after step-zero narrowing.
+    SUPPORTS_SHARDED_HC = False
     ATTENTION_LAYER_CLS = Qwen4ExpDraftAttentionDecoderLayer
     MONOKERNEL_ATTENTION_LAYER_CLS = Qwen4ExpMonokernelDraftAttentionDecoderLayer
 
@@ -610,7 +612,12 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
                 fused = self._fuse_inputs(
                     self.model.embed_tokens(input_ids), captured_hidden_states
                 )
-        with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
+        collective_rows, global_rows = (
+            (ctx.input_num_tokens, ctx.global_num_tokens)
+            if ctx.output_layout.decode_width > 1
+            else (ctx.bs, ctx.global_bs)
+        )
+        with report_collective_sizing(ctx, collective_rows, global_rows):
             try:
                 hidden_states, aux_hidden_states = self.model(
                     input_ids,

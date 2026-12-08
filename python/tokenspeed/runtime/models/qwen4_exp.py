@@ -472,9 +472,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
         if overlap and not capturing:
             selected_slots.record_stream(main_stream)
-            ctx.attn_backend.sparse_topk.qsa_selection.selected_blocks.record_stream(
-                main_stream
-            )
+            selection = ctx.attn_backend.sparse_topk.qsa_selection
+            if selection is not None:
+                selection.selected_blocks.record_stream(main_stream)
         fuse_output_quant = self._should_fuse_output_quant(gate)
         attention_output = self._attn(
             positions,

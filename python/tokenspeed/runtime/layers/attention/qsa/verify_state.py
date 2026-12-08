@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
 
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+    qsa_compressed_field,
     qsa_rope_position_field,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -61,6 +62,10 @@ class _QSAVerifyWorkspace:
     position_addresses: torch.Tensor
     raw_cache: torch.Tensor
     position_cache: torch.Tensor
+    boundary_keys: torch.Tensor | None
+    qsa_locs: torch.Tensor | None
+    compressed_addresses: torch.Tensor | None
+    compressed_cache: torch.Tensor | None
 
     @property
     def nbytes(self) -> int:
@@ -74,7 +79,11 @@ class _QSAVerifyWorkspace:
                 self.recent_locs,
                 self.raw_addresses,
                 self.position_addresses,
+                self.boundary_keys,
+                self.qsa_locs,
+                self.compressed_addresses,
             )
+            if tensor is not None
         )
 
 
@@ -85,6 +94,7 @@ class QSAVerifyState:
         if config.is_draft or config.speculative_num_draft_tokens <= 1:
             raise ValueError("QSA verify state requires a speculative target")
         self.cache_pool = cache_pool
+        self.tree = config.speculative_eagle_topk > 1
         self.dtype = config.dtype
         self.device = config.device
         self.spec_num_tokens = int(config.speculative_num_draft_tokens)
@@ -126,6 +136,14 @@ class QSAVerifyState:
             pool.arena.field(qsa_rope_position_field(layer_id))
             for layer_id in self._slots
         ]
+        compressed_fields = (
+            [
+                pool.arena.field(qsa_compressed_field(layer_id))
+                for layer_id in self._slots
+            ]
+            if self.tree
+            else []
+        )
         raw, positions = raw_fields[0], position_fields[0]
         for tensors in (raw_fields, position_fields):
             first = tensors[0]
@@ -156,6 +174,22 @@ class QSAVerifyState:
                 dtype=torch.uint64,
                 device=self.device,
             ),
+            boundary_keys=(
+                compressed_fields[0].new_empty((len(fields), *shape, raw.shape[-1]))
+                if self.tree
+                else None
+            ),
+            qsa_locs=(positions.new_empty(shape) if self.tree else None),
+            compressed_addresses=(
+                torch.tensor(
+                    [c.data_ptr() for c in compressed_fields],
+                    dtype=torch.uint64,
+                    device=self.device,
+                )
+                if self.tree
+                else None
+            ),
+            compressed_cache=compressed_fields[0] if self.tree else None,
             raw_cache=raw,
             position_cache=positions,
         )
@@ -185,8 +219,15 @@ class QSAVerifyState:
             workspace.recent_locs[:bs],
         )
 
+    def boundary_keys(self, layer_id: int, bs: int) -> torch.Tensor:
+        slot = self._slots[self.cache_pool._field_layer_id(layer_id)]
+        return self._verify_workspace.boundary_keys[slot, :bs].flatten(0, 1)
+
+    def tree_qsa_locs(self, bs: int) -> torch.Tensor:
+        return self._verify_workspace.qsa_locs[:bs].flatten()
+
     def commit_after_mtp_verify(
-        self, accepted_lengths: torch.Tensor, *, num_extends: int
+        self, accepted_lengths: torch.Tensor, *, num_extends: int, accepted_path=None
     ) -> None:
         """Commit accepted target-verify candidates for all QSA layers once."""
         if num_extends < 0 or num_extends > accepted_lengths.shape[0]:
@@ -199,6 +240,13 @@ class QSAVerifyState:
         if bs == 0 or not self._verify_staged:
             return
         workspace = self._verify_workspace
+        if accepted_path is not None:
+            from tokenspeed_kernel.ops.attention.qsa.tree import commit_tree_keys
+
+            commit_tree_keys(
+                workspace, accepted_path, verify_lengths, self._recent_page_size
+            )
+            return
         qwen4_exp_qsa_commit_verify_layers(
             workspace.raw_addresses,
             workspace.position_addresses,

@@ -52,7 +52,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     qwen4_exp_ple_conv_field,
 )
 from tokenspeed.runtime.layers.attention.qsa.indexer import QSAIndexer
-from tokenspeed.runtime.layers.attention.qsa.metadata import QSASelection
+from tokenspeed.runtime.layers.attention.qsa.metadata import QSALayout, QSASelection
 from tokenspeed.runtime.layers.qwen4_exp_ple import Qwen4ExpPLELayer
 
 
@@ -89,7 +89,9 @@ def test_ple_break_replays_ragged_rows_and_live_state_pages() -> None:
             *,
             tail_out,
             tail_block_rows,
+            tree_history,
         ):
+            assert tree_history is None
             if uniform_length:
                 positions = torch.arange(flat_ids.numel(), device=flat_ids.device)
                 req.copy_(positions // uniform_length)
@@ -199,6 +201,7 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
     indexer.compressed_token_page_size = 256
     indexer.recent_page_size = 64
     indexer.compress_ratio = 4
+    indexer.block_topk = 512
     indexer._project_qk_raw = lambda hidden: (hidden[:, :1], hidden[:, :1])
     indexer.cache_fields = lambda pool: (None, pool.compressed, None)
 
@@ -225,6 +228,7 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
     backend.indexer_backend = SimpleNamespace(
         spec_num_tokens=1,
         is_draft=False,
+        tree_draft=None,
         page_counts_for_topk=lambda ctx, num_rows, queries_per_request: None,
     )
     backend.attention_backend = SimpleNamespace(sparse_topk=SparseTopKShare())
@@ -232,19 +236,22 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
     def make_ctx(lengths, write_page):
         count = sum(lengths)
         logical = torch.arange(count, device="cuda", dtype=torch.int32) + write_page
+        seq_lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
         pool.write_page = write_page
         return SimpleNamespace(
             bs=len(lengths),
             num_extends=len(lengths),
             forward_mode=ForwardMode.EXTEND,
             draft_narrowing=None,
+            query_shard=None,
             attn_backend=backend,
             token_to_kv_pool=pool,
-            layout=SimpleNamespace(
+            layout=QSALayout(
+                seq_lens=seq_lens,
                 logical_positions=logical,
                 request_indices=torch.repeat_interleave(
                     torch.arange(len(lengths), device="cuda", dtype=torch.int32),
-                    torch.tensor(lengths, device="cuda"),
+                    seq_lens,
                 ),
                 qsa_locs=logical,
                 recent_locs=logical,
@@ -253,6 +260,7 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
                 qsa_page_table=pool.compressed,
                 full_page_table=pool.compressed,
                 full_kernel_page_size=64,
+                reset_draft_tags=None,
             ),
         )
 

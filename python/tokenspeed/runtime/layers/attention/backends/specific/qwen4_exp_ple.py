@@ -51,6 +51,7 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     in_forward_state_checkpoints,
 )
 from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
+from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     qwen4_exp_ple_conv_field,
@@ -64,6 +65,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
+        TreeVerifyInputs,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
         SoftmaxAttnConfig,
@@ -107,6 +111,16 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         self._decode_input_blocks: torch.Tensor | None = None
         self._decode_output_blocks: torch.Tensor | None = None
         self._decode_views_by_bs: dict[int, PLEForwardMetadata] = {}
+        self.tree_verify: TreeVerifyInputs | None = None
+
+    def tree_support(self) -> TreeSupport:
+        return TreeSupport(
+            verify_blocker=None,
+            draft_blocker="PLE draft lanes need branch-local history",
+        )
+
+    def bind_tree_verify(self, inputs: TreeVerifyInputs) -> None:
+        self.tree_verify = inputs
 
     def _cache_fields(
         self, cache_pool: CachePool
@@ -432,7 +446,12 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             "conv_row_bytes": conv_fields[0][0].numel() * conv_fields[0].element_size(),
         }
 
-    def commit_verified_state(self, accepted_lengths: torch.Tensor) -> None:
+    def commit_verified_state(
+        self,
+        accepted_lengths: torch.Tensor,
+        *,
+        accepted_path: torch.Tensor | None = None,
+    ) -> None:
         """Commit the accepted PLE checkpoint with a fused page resolve."""
         context = self._verify_commit_ctx
         if context is None:
@@ -471,6 +490,8 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             group_indices=None,
         )
         tables = self._ple_verify_tables
+        if accepted_path is not None:
+            accepted_path = accepted_path.contiguous()
         if tables["context_row_bytes"]:
             copy_state_rows(
                 tables["context_src"],
@@ -480,6 +501,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
                 row_bytes=tables["context_row_bytes"],
                 src_row_strides=tables["context_src_stride"],
                 dst_row_strides=tables["context_dst_stride"],
+                accepted_path=accepted_path,
             )
         compact = tables["conv_compact"]
         if compact is None:
@@ -491,6 +513,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
                 row_bytes=tables["conv_row_bytes"],
                 src_row_strides=tables["conv_src_stride"],
                 dst_row_strides=tables["conv_dst_stride"],
+                accepted_path=accepted_path,
             )
         else:
             scratch, verify_width = compact
@@ -503,5 +526,6 @@ class Qwen4ExpPLEBackend(AttentionBackend):
                 dst_row_strides=tables["conv_dst_stride"],
                 scratch=scratch,
                 verify_width=verify_width,
+                accepted_path=accepted_path,
             )
         self._verify_commit_ctx = None

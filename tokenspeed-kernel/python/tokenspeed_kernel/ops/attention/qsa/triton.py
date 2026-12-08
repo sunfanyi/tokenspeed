@@ -295,6 +295,17 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     norm_epsilon,
     query_norm_epsilon,
     stage_verify_start,
+    tree_path,
+    tree_prefix,
+    tree_self,
+    tree_raw,
+    tree_rope,
+    tree_compressed,
+    tree_raw_row,
+    tree_raw_dim,
+    tree_rope_row,
+    tree_rope_axis,
+    TREE_WIDTH: tl.constexpr,
     ROUND_FP8_VIA_BF16: tl.constexpr,
     recent_page_size,
     compress_ratio,
@@ -485,19 +496,28 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     acc_pass = tl.zeros((BLOCK_D,), dtype=tl.float32)
     for member in tl.static_range(COMPRESS_RATIO):
         offset = COMPRESS_RATIO - 1 - member
-        source = row - offset
         expected = position - offset
-        # Masked loads let every member's tag loads issue at once.
-        safe_source = tl.maximum(source, 0)
-        source_request = tl.load(
-            request_indices + safe_source, mask=source >= 0, other=-1
-        ).to(tl.int64)
-        source_position = tl.load(
-            logical_positions + safe_source, mask=source >= 0, other=-1
-        ).to(tl.int64)
-        from_current = (
-            (source >= 0) & (source_request == request) & (source_position == expected)
-        )
+        if TREE_WIDTH:
+            depth = expected - tl.load(tree_prefix + request)
+            from_current = depth >= 0
+            node = tl.load(
+                tree_path + row * TREE_WIDTH + depth, mask=from_current, other=0
+            )
+            safe_source = request * TREE_WIDTH + node
+        else:
+            source = row - offset
+            safe_source = tl.maximum(source, 0)
+            source_request = tl.load(
+                request_indices + safe_source, mask=source >= 0, other=-1
+            )
+            source_position = tl.load(
+                logical_positions + safe_source, mask=source >= 0, other=-1
+            )
+            from_current = (
+                (source >= 0)
+                & (source_request == request)
+                & (source_position == expected)
+            )
         slot = (expected % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
         from_draft = False
         if HAS_DRAFT:
@@ -513,14 +533,19 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
                     == expected
                 )
             )
-        current_base = token_k + safe_source * stride_k_n
+        if TREE_WIDTH:
+            current_base = tree_raw + safe_source * tree_raw_row
+            current_stride = tree_raw_dim
+        else:
+            current_base = token_k + safe_source * stride_k_n
+            current_stride = stride_k_d
         draft_base = draft_raw_cache + request * stride_drc_r + slot * stride_drc_s
         cached_base = raw_cache + page * stride_raw_p + slot * stride_raw_s
         current_mask = half_mask & from_current
         draft_mask = half_mask & from_draft
         cached_mask = half_mask & (not from_current) & (not from_draft)
         acc_first += tl.load(
-            current_base + half_offsets * stride_k_d, mask=current_mask, other=0.0
+            current_base + half_offsets * current_stride, mask=current_mask, other=0.0
         ).to(tl.float32)
         acc_first += tl.load(
             draft_base + half_offsets * stride_drc_d, mask=draft_mask, other=0.0
@@ -529,7 +554,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
             cached_base + half_offsets * stride_raw_d, mask=cached_mask, other=0.0
         ).to(tl.float32)
         acc_second += tl.load(
-            current_base + second_offsets * stride_k_d, mask=current_mask, other=0.0
+            current_base + second_offsets * current_stride, mask=current_mask, other=0.0
         ).to(tl.float32)
         acc_second += tl.load(
             draft_base + second_offsets * stride_drc_d, mask=draft_mask, other=0.0
@@ -538,7 +563,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
             cached_base + second_offsets * stride_raw_d, mask=cached_mask, other=0.0
         ).to(tl.float32)
         acc_pass += tl.load(
-            current_base + dim_offsets * stride_k_d,
+            current_base + dim_offsets * current_stride,
             mask=pass_mask & from_current,
             other=0.0,
         ).to(tl.float32)
@@ -582,20 +607,32 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
         boundary &= tl.load(write_mask + row) != 0
 
     # Group-start RoPE positions: current batch row or cached page header.
-    head_source = row - (COMPRESS_RATIO - 1)
     head_expected = position - (COMPRESS_RATIO - 1)
-    safe_head_source = tl.maximum(head_source, 0)
-    head_request = tl.load(
-        request_indices + safe_head_source, mask=head_source >= 0, other=-1
-    ).to(tl.int64)
-    head_position = tl.load(
-        logical_positions + safe_head_source, mask=head_source >= 0, other=-1
-    ).to(tl.int64)
-    from_current_head = (
-        (head_source >= 0)
-        & (head_request == request)
-        & (head_position == head_expected)
-    )
+    if TREE_WIDTH:
+        depth = head_expected - tl.load(tree_prefix + request)
+        from_current_head = depth >= 0
+        node = tl.load(
+            tree_path + row * TREE_WIDTH + depth, mask=from_current_head, other=0
+        )
+        safe_head_source = request * TREE_WIDTH + node
+        head_rope = tree_rope + safe_head_source * tree_rope_row
+        head_axis_stride = tree_rope_axis
+    else:
+        head_source = row - (COMPRESS_RATIO - 1)
+        safe_head_source = tl.maximum(head_source, 0)
+        head_request = tl.load(
+            request_indices + safe_head_source, mask=head_source >= 0, other=-1
+        )
+        head_position = tl.load(
+            logical_positions + safe_head_source, mask=head_source >= 0, other=-1
+        )
+        from_current_head = (
+            (head_source >= 0)
+            & (head_request == request)
+            & (head_position == head_expected)
+        )
+        head_rope = position_values + safe_head_source * stride_pv_n
+        head_axis_stride = stride_pv_a
     head_slot = (head_expected % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
     from_draft_head = False
     if HAS_DRAFT:
@@ -614,7 +651,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     axes = tl.arange(0, 4)
     axis_mask = axes < 3
     current_positions = tl.load(
-        position_values + safe_head_source * stride_pv_n + axes * stride_pv_a,
+        head_rope + axes * head_axis_stride,
         mask=axis_mask & from_current_head,
         other=0,
     )
@@ -672,21 +709,28 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
         target = (
             compressed_page * compressed_rows_per_page + within // compress_ratio
         ) * stride_cc_row
-        out_dtype = compressed_cache.dtype.element_ty
+        if TREE_WIDTH:
+            target = (request * TREE_WIDTH + tl.load(tree_self + row)) * head_dim
+            destination = tree_compressed
+            out_stride = 1
+        else:
+            destination = compressed_cache
+            out_stride = stride_cc_d
+        out_dtype = destination.dtype.element_ty
         # NVIDIA rounds through the BF16 index. PPU writes E4M3 directly.
         rounded_dtype = tl.bfloat16 if ROUND_FP8_VIA_BF16 else out_dtype
         tl.store(
-            compressed_cache + target + half_offsets * stride_cc_d,
+            destination + target + half_offsets * out_stride,
             rotated_first.to(rounded_dtype).to(out_dtype),
             mask=half_mask,
         )
         tl.store(
-            compressed_cache + target + second_offsets * stride_cc_d,
+            destination + target + second_offsets * out_stride,
             rotated_second.to(rounded_dtype).to(out_dtype),
             mask=half_mask,
         )
         tl.store(
-            compressed_cache + target + dim_offsets * stride_cc_d,
+            destination + target + dim_offsets * out_stride,
             norm_pass.to(rounded_dtype).to(out_dtype),
             mask=pass_mask,
         )
@@ -775,6 +819,7 @@ def qwen4_exp_qsa_compress_and_store(
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
     ),
     stage_draft: bool,
+    tree_inputs=None,
 ) -> torch.Tensor | None:
     """Pool, normalize, rotate, and scatter compressed QSA keys in one kernel.
 
@@ -941,6 +986,18 @@ def qwen4_exp_qsa_compress_and_store(
     # ``token_k`` is usually a strided view of the QK projection output; the
     # kernel reads it through its strides directly, and index tensors are
     # cast in-kernel, so no host-side copy/cast kernel is launched.
+    tree_width = 0
+    tree_raw, tree_rope = token_k, position_values
+    tree_path = tree_prefix = tree_self = logical_positions
+    tree_compressed = compressed_cache
+    if tree_inputs is not None:
+        tree, tree_raw, tree_rope, tree_compressed = tree_inputs
+        tree_path, tree_prefix, tree_self, tree_width = (
+            tree.path,
+            tree.prefix,
+            tree.self_slots,
+            tree.width,
+        )
     use_pdl = _is_nvidia and enable_pdl
     kernel_launcher(
         _qwen4_exp_qsa_compress_and_store_kernel, (rows, 2 if has_query else 1)
@@ -972,6 +1029,17 @@ def qwen4_exp_qsa_compress_and_store(
         float(norm_epsilon),
         float(query_norm_epsilon),
         rows - staged_rows,
+        tree_path,
+        tree_prefix,
+        tree_self,
+        tree_raw,
+        tree_rope,
+        tree_compressed,
+        tree_raw.stride(0),
+        tree_raw.stride(-1),
+        tree_rope.stride(0),
+        tree_rope.stride(-1),
+        tree_width,
         round_fp8_via_bf16,
         recent_page_size,
         compress_ratio,
@@ -1374,8 +1442,7 @@ def qwen4_exp_qsa_commit_verify_layers(
         )
     if not staged_k.is_contiguous():
         raise ValueError(
-            "QSA staged keys must be contiguous so one layer stride addresses "
-            "every row"
+            "QSA staged keys must be contiguous so one layer stride addresses every row"
         )
     if rows > staged_k.shape[1] * verify_width:
         raise ValueError(

@@ -283,6 +283,14 @@ attention data parallelism, no sliding window in target layers (draft lanes take
 or draft layers, no target or draft that reads request token history or
 n-gram (Engram) input history, and separate target and draft attention backends.
 
+QSA tree verification requires PPU and `topk > 1`. Each query reads the
+committed prefix and its own ancestors. Branches that complete the same
+compressed block keep separate keys until verification selects a path.
+Verification buffers use the target index dtype and draft lanes use the
+draft index dtype. With target-only FP8 indexing, draft keys stay in BF16.
+GDN and PLE commit the same path. The verifier supports greedy and sampled
+requests.
+
 Each attention backend node declares its own part through `tree_support()`
 (verify and lanes, each supported or refused with a reason).
 `resolve_tree_support` composes it over the target and draft backend trees

@@ -52,6 +52,23 @@ from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 
+@triton.jit
+def _ple_tree_history_kernel(
+    parents, history, N: tl.constexpr, LAGS: tl.constexpr, BLOCK: tl.constexpr
+):
+    req = tl.program_id(0)
+    node = tl.arange(0, BLOCK)
+    ancestor = node
+    for lag in tl.static_range(LAGS):
+        tl.store(history + (req * N + node) * LAGS + lag, ancestor, mask=node < N)
+        parent = tl.load(
+            parents + req * N + tl.maximum(ancestor, 0),
+            mask=(node < N) & (ancestor >= 0),
+            other=-1,
+        )
+        ancestor = tl.where(ancestor >= 0, parent, ancestor - 1)
+
+
 @triton.jit(
     do_not_specialize=["total", "batch_size", "tail_block_rows", "uniform_length"],
 )
@@ -81,6 +98,8 @@ def _ngram_ids_kernel(
     ENABLE_PDL: tl.constexpr,
     USE_RECIPROCAL: tl.constexpr,
     BLOCK: tl.constexpr,
+    history=None,
+    LAGS: tl.constexpr = 0,
 ):
     """Fused per-token n-gram hash ids straight from the flat token stream.
 
@@ -139,7 +158,10 @@ def _ngram_ids_kernel(
     mixed = anchor * tl.load(mult_ptr)
     blocked = anchor != anchor
     for p in tl.static_range(1, N):
-        v = col + (N - 1) - p
+        source = col - p
+        if LAGS:
+            source = tl.load(history + rows * LAGS + p, mask=mask, other=-1)
+        v = source + (N - 1)
         from_init = v < (N - 1)
         raw_init = tl.load(
             init_ptr + req * (N - 1) + v, mask=mask & from_init, other=0
@@ -540,6 +562,8 @@ def _ple_dilated_conv_kernel(
     ADD_RESIDUAL: tl.constexpr,
     BLOCK_C: tl.constexpr,
     COMPACT: tl.constexpr,
+    history,
+    LAGS: tl.constexpr,
 ):
     """Fused dilated depthwise conv + SiLU over the packed-free layout.
 
@@ -579,6 +603,8 @@ def _ple_dilated_conv_kernel(
     acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
     for k in tl.static_range(K):
         v = col + k * D
+        if LAGS:
+            v = STATE + tl.load(history + token * LAGS + (K - 1 - k) * D)
         from_state = v < STATE
         tok_idx = tl.maximum(start + (v - STATE), 0)
         x_state = tl.load(
@@ -817,6 +843,8 @@ def _ple_conv_state_kernel(
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
     COMPACT_WINDOWS: tl.constexpr,
+    history=None,
+    LAGS: tl.constexpr = 0,
 ):
     """One launch for token outputs and request states, including empty requests.
 
@@ -886,6 +914,8 @@ def _ple_conv_state_kernel(
                 ADD_RESIDUAL,
                 BLOCK_C,
                 COMPACT_WINDOWS,
+                history,
+                LAGS,
             )
     if WRITE_FINAL or SCATTER_WINDOWS:
         if tl.program_id(0) < BATCH:

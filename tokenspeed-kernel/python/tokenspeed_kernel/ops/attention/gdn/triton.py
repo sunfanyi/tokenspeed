@@ -775,6 +775,15 @@ def triton_gdn_decode_step(
     )
 
 
+@triton.jit
+def _split_dot_scale(scale):
+    """The power-of-two factor of a row normalizer and its signed mantissa."""
+    power = (scale.to(tl.uint32, bitcast=True) & 0x7F800000).to(
+        tl.float32, bitcast=True
+    )
+    return power, scale / tl.where(power != 0.0, power, 1.0)
+
+
 @triton.jit(
     do_not_specialize=[
         "T",
@@ -823,6 +832,7 @@ def _gdn_tree_verify_chunked_kernel(
     LOG2_T_BLOCK: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    BF16_DOT: tl.constexpr,
     Q_STRIDES: tl.constexpr,
     K_STRIDES: tl.constexpr,
     V_STRIDES: tl.constexpr,
@@ -929,6 +939,14 @@ def _gdn_tree_verify_chunked_kernel(
         r_q = scale / tl.sqrt(sq_q + 1e-6)
         r_k = 1.0 / tl.sqrt(sq_k + 1e-6)
 
+    if BF16_DOT:
+        # Apply only the exponent before the BF16 matrix products. It keeps the
+        # products in normalized range and preserves normal BF16 significands.
+        q_scale, r_q = _split_dot_scale(r_q)
+        k_scale, r_k = _split_dot_scale(r_k)
+    else:
+        q_scale, k_scale = r_q, r_k
+
     # K-chunked so the h0 tile and the normalized rows never all sit in registers.
     kk = tl.zeros([T_BLOCK, T_BLOCK], dtype=tl.float32)
     qk = tl.zeros([T_BLOCK, T_BLOCK], dtype=tl.float32)
@@ -956,9 +974,12 @@ def _gdn_tree_verify_chunked_kernel(
             kh += tl.dot(c_k, tl.trans(c_h))
             qh += tl.dot(c_q, tl.trans(c_h))
         else:
-            c_q = c_q.to(tl.float32) * r_q[:, None]
-            c_k = c_k.to(tl.float32) * r_k[:, None]
-            c_h = c_h.to(tl.float32)
+            c_q = c_q.to(tl.float32) * q_scale[:, None]
+            c_k = c_k.to(tl.float32) * k_scale[:, None]
+            if BF16_DOT:
+                c_q, c_k = c_q.to(tl.bfloat16), c_k.to(tl.bfloat16)
+            else:
+                c_h = c_h.to(tl.float32)
             kk += tl.dot(c_k, tl.trans(c_k), input_precision=DOT_PRECISION)
             qk += tl.dot(c_q, tl.trans(c_k), input_precision=DOT_PRECISION)
             kh += tl.dot(c_k, tl.trans(c_h), input_precision=DOT_PRECISION)
@@ -971,7 +992,7 @@ def _gdn_tree_verify_chunked_kernel(
                 c_k,
                 mask=mask_qk & store_key,
             )
-    if RAW_DOT:
+    if RAW_DOT or BF16_DOT:
         kk = kk * r_k[:, None] * tl.reshape(r_k, (1, T_BLOCK))
         qk = qk * r_q[:, None] * tl.reshape(r_k, (1, T_BLOCK))
         kh = kh * r_k[:, None]
@@ -1087,6 +1108,7 @@ def _launch_gdn_tree_verify_chunked(
     replay_payload: torch.Tensor | None,
     retained: GdnRetainedReplay | None,
     compile_only: bool,
+    draft_tree: bool,
 ) -> torch.Tensor:
     enable_pdl = pdl_enabled()
     if k.ndim == 5:
@@ -1184,6 +1206,9 @@ def _launch_gdn_tree_verify_chunked(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
         # Three TF32 products per FP32 one keep FP32 accuracy on tensor cores.
         DOT_PRECISION="tf32x3" if current_platform().is_nvidia else "ieee",
+        BF16_DOT=draft_tree
+        and current_platform().is_ppu
+        and q.dtype == initial_state.dtype == torch.bfloat16,
         Q_STRIDES=q.stride(),
         K_STRIDES=k.stride(),
         V_STRIDES=v.stride(),
@@ -1270,6 +1295,7 @@ def triton_gdn_decode_mtp(
     ``replay_payload``), while all other cases (including ``num_householder >
     1``) run step by step with state in registers.
     """
+    draft_tree = tree_ancestors is not None
     if (
         num_householder == 1
         and tree_ancestors is None
@@ -1310,6 +1336,7 @@ def triton_gdn_decode_mtp(
                 replay_payload=replay_payload,
                 retained=None,
                 compile_only=True,
+                draft_tree=False,
             )
         if form is GdnChainVerifyForm.TREE:
             if is_warming_up() and replay_payload is None:
@@ -1360,6 +1387,7 @@ def triton_gdn_decode_mtp(
             replay_payload=replay_payload,
             retained=None,
             compile_only=False,
+            draft_tree=draft_tree,
         )
     if replay_payload is not None:
         raise ValueError("only a chunked ReplaySSM tree verify fills replay_payload")
@@ -1463,6 +1491,7 @@ def triton_gdn_decode_mtp_retained(
         replay_payload=None,
         retained=pending_replay,
         compile_only=False,
+        draft_tree=False,
     )
 
 

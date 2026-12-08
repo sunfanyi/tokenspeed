@@ -29,6 +29,11 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_block_topk_select,
     qwen4_exp_qsa_block_topk,
 )
+from tokenspeed_kernel.ops.attention.qsa.tree import (
+    score_tree_boundaries,
+    select_tree_blocks,
+    tree_metadata,
+)
 from tokenspeed_kernel.ops.attention.qsa.triton import (
     _qwen4_exp_qsa_stream_block_topk_kernel,
 )
@@ -269,6 +274,48 @@ def test_streamed_topk_recovers_long_row_tail():
     expected = torch.full((rows, 512), -1, dtype=torch.int32)
     expected[-1] = torch.arange(cols - 512, cols, dtype=torch.int32)
     torch.testing.assert_close(ids.cpu().sort().values, expected)
+
+
+def test_tree_boundary_score_past_int32():
+    if torch.cuda.mem_get_info()[0] < 9 * 1024**3:
+        pytest.skip("FP32 scores crossing 2**31 elements require 9 GiB free")
+    # Only the last node completes block 512. Its row offset overflows int32
+    # even though the stride itself fits.
+    prefix = torch.tensor([2049], device="cuda", dtype=torch.int32)
+    mask = torch.tensor([1, 3, 7], device="cuda", dtype=torch.int64)
+    table = torch.arange(1, 10, device="cuda", dtype=torch.int32)[None]
+    tree, (_, requests, _, _, _) = tree_metadata(
+        mask, prefix, 3, 3, table, table, 256, 256, 4, 512
+    )
+    query = torch.ones(3, 4, 128, device="cuda", dtype=torch.bfloat16)
+    keys = query.new_ones((3, 128))
+    scores = torch.empty_strided(
+        (3, 513), ((1 << 30) + 64, 1), device="cuda", dtype=torch.float32
+    )
+    scores[:, 512] = -1
+    score_tree_boundaries(query, keys, requests, tree.score_lengths, tree, 4, scores)
+    torch.testing.assert_close(scores[:, 512], scores.new_tensor([-1, -1, 512]))
+
+
+def test_tree_topk_uses_per_request_prefix_across_score_tiles():
+    prefix = torch.tensor([2051, 2055], device="cuda", dtype=torch.int32)
+    mask = torch.tensor([1, 3, 5, 13] * 2, device="cuda", dtype=torch.int64)
+    table = torch.arange(1, 10, device="cuda", dtype=torch.int32).repeat(2, 1)
+    tree, (_, requests, _, _, _) = tree_metadata(
+        mask, prefix, 4, 4, table, table, 256, 256, 4, 512
+    )
+    query = torch.ones(8, 4, 128, device="cuda", dtype=torch.bfloat16)
+    cache = query.new_ones((10, 64, 1, 128))
+    boundary = query.new_zeros((8, 128))
+    # Only the second request has a committed block 512 to outrank block 0.
+    cache[1, 0] = 0.5
+    expected = requests[:, None] + torch.arange(512, device="cuda", dtype=torch.int32)
+    for tile_rows in (4, 8):
+        budget = tile_rows * table.shape[1] * cache.shape[1] * 4
+        ids = select_tree_blocks(
+            query, cache, table, requests, tree, 4, boundary, 512, 4, budget
+        )
+        torch.testing.assert_close(ids.sort().values, expected)
 
 
 @pytest.mark.parametrize("uniform,dtype", [(6, torch.bfloat16), (None, torch.float16)])
