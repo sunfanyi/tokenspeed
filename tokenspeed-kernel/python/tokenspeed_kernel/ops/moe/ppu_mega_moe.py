@@ -27,7 +27,10 @@ from weakref import WeakSet
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
+from tokenspeed_kernel.ops.moe.deep_gemm import (
+    mega_moe_live_requests,
+    mega_moe_warmup_token_counts,
+)
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -198,7 +201,7 @@ def warmup_ppu_mega_moe(plan: dict, w: torch.nn.Module) -> None:
     scores = torch.full(
         (capacity, w.top_k), 1 / w.top_k, device=device, dtype=torch.float32
     )
-    for rows in range(capacity + 1):
+    for rows in (0, *mega_moe_warmup_token_counts(capacity)):
         ppu_mxfp4_mega_moe_apply(plan, x[:rows], w, None, scores[:rows], ids[:rows])
     _warmed_buffers.add(buffer)
 
