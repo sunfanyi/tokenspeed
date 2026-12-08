@@ -140,6 +140,7 @@ def gqa_prologue(
     return_kv: bool,
     solution: str | None,
     override: str | None,
+    query_row_ids: torch.Tensor | None = None,
 ) -> GQAPrologueOutput:
     """Prepare one GQA layer's query and write its key/value rows to the cache.
 
@@ -155,6 +156,8 @@ def gqa_prologue(
             return the relative logits, and with a K/V convolution take its
             inputs as ``k`` and ``v``), or ``None``.
         rotary: Rotary embedding, or ``None`` for NoPE.
+        query_row_ids: Optional span row for each local query. Keys, values,
+            rotary positions and write slots stay in span order.
         cache: KV cache destination.
         query_dtype: Dtype of the returned query: ``q``'s dtype, or an FP8
             dtype for an attention kernel that reads FP8 queries at unit
@@ -172,7 +175,7 @@ def gqa_prologue(
         The query in ``query_dtype`` and optional key/value rows, in ``k``'s
         dtype, for core attention.
     """
-    check_gqa_request(q, k, v, norm, rotary, cache)
+    check_gqa_request(q, k, v, norm, rotary, cache, query_row_ids)
     if isinstance(query_dtype, QueryRounding):
         if q.dtype != torch.bfloat16:
             raise ValueError("BF16-then-E4M3 query storage requires BF16 projections")
@@ -206,6 +209,8 @@ def gqa_prologue(
         if isinstance(norm, HeadNorm) and norm.round_before_rope
         else frozenset()
     )
+    if query_row_ids is not None:
+        features |= {"sharded_query_rows"}
     if query_dtype is QueryRounding.BF16_THEN_E4M3:
         features |= {"bf16_rounded_fp8_query"}
     if query_dtype is QueryRounding.PREFER_BF16_THEN_E4M3:
@@ -247,6 +252,7 @@ def gqa_prologue(
             query_dtype=query_dtype,
             return_kv=return_kv,
             enable_pdl=pdl_enabled(),
+            **({"query_row_ids": query_row_ids} if query_row_ids is not None else {}),
         )
 
 

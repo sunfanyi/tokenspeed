@@ -69,19 +69,20 @@ def test_fp8_query_matches_separate_cast(rotary_dim):
             torch.cat((angles.cos(), angles.sin()), dim=1), slots, RopeStyle.NEOX, None
         )
 
-    def produce(query_format):
+    def produce(query_format, row_ids=None):
         cache = [
             torch.empty(rows, 2, dim, device=q.device, dtype=torch.float8_e4m3fn)
             for _ in range(2)
         ]
         out = gqa_prologue(
-            q,
+            q if row_ids is None else q.index_select(0, row_ids),
             k,
             v,
             norm=norm,
             rotary=rotary,
             cache=HeadKVCache(*cache, None, slots),
             query_dtype=query_format,
+            query_row_ids=row_ids,
             return_kv=True,
             solution=None,
             override=None,
@@ -95,6 +96,14 @@ def test_fp8_query_matches_separate_cast(rotary_dim):
     )
     for a, b in zip(fused[1:], control[1:], strict=True):
         assert torch.equal(a, b)
+
+    # A shard can own disjoint rows or no queries, but still writes every KV slot.
+    for owned in ([0, 2, 41, 65, 66], []):
+        ids = torch.tensor(owned, device=q.device, dtype=torch.int64)
+        local = produce(QueryRounding.BF16_THEN_E4M3, ids)
+        assert torch.equal(local[0].view(torch.uint8), fused[0].view(torch.uint8)[ids])
+        for a, b in zip(local[1:], fused[1:], strict=True):
+            assert torch.equal(a, b)
 
 
 @pytest.mark.parametrize("rows,width", [(0, 8), (2, 0), (3, 19)])

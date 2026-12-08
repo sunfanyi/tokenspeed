@@ -343,6 +343,7 @@ _CACHE_ROW_ALIGN_BYTES = tl.constexpr(16)
 @triton.jit(
     do_not_specialize=[
         "num_tokens",
+        "num_query_tokens",
         "num_rows",
         "positions_stride",
         "k_cache_ptr",
@@ -391,10 +392,13 @@ def _gqa_prologue_kernel(
     k_cache_stride_p,
     v_cache_stride_p,
     num_q_heads: tl.constexpr,
+    num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
     half_rotary: tl.constexpr,
     weight_offset: tl.constexpr,
     eps: tl.constexpr,
+    query_row_ids,
+    num_query_tokens,
     HAS_NORM: tl.constexpr,
     ROUND_BEFORE_ROPE: tl.constexpr,
     DIRECT_FP16_ROUNDING: tl.constexpr,
@@ -414,15 +418,32 @@ def _gqa_prologue_kernel(
     HALF_BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    tokens = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(
-        tl.int64
-    )
+    block = tl.program_id(0).to(tl.int64)
+    if query_row_ids is None:
+        head = tl.program_id(1).to(tl.int64)
+    else:
+        # Pack local query tiles and full-span KV tiles into one launch.
+        query_tiles = tl.cdiv(num_query_tokens.to(tl.int64), BLOCK_T) * num_q_heads
+        if block < query_tiles:
+            head = block % max(num_q_heads, 1)
+            block = block // max(num_q_heads, 1)
+        else:
+            block -= query_tiles
+            head = num_q_heads + block % num_kv_heads
+            block = block // num_kv_heads
+    first_token = block * BLOCK_T
+    tokens = first_token + tl.arange(0, BLOCK_T).to(tl.int64)
     row_mask = tokens < num_tokens
-    head = tl.program_id(1).to(tl.int64)
 
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
+
+    position_rows = tokens
+    if query_row_ids is not None:
+        if head < num_q_heads:
+            row_mask = tokens < num_query_tokens
+            position_rows = tl.load(query_row_ids + tokens, row_mask, other=0)
 
     cos = 0.0
     sin = 0.0
@@ -430,7 +451,7 @@ def _gqa_prologue_kernel(
         cos, sin = _rope_tables(
             cos_sin_ptr,
             positions_ptr,
-            tokens,
+            position_rows,
             row_mask,
             cos_sin_stride,
             positions_stride,
@@ -443,14 +464,13 @@ def _gqa_prologue_kernel(
             S2,
         )
     # A pointer tensor yielded from a runtime branch fails to lower on AMD; each head kind builds its own.
-    first_token = tl.program_id(0).to(tl.int64) * BLOCK_T
     if head < num_q_heads:
         row_inv_rms = 0.0
         if HAS_NORM and ROUND_BEFORE_ROPE:
             row_inv_rms = _row_inv_rms(
                 q_ptr + head * q_stride_h,
                 first_token,
-                num_tokens,
+                num_query_tokens,
                 q_stride_t,
                 head_dim,
                 eps,
@@ -969,7 +989,9 @@ def _block_tokens(num_tokens: int, block: int) -> int:
     "gqa_prologue",
     name="triton_gqa_prologue",
     solution="triton",
-    features=frozenset({"materialized_qk_norm", "bf16_rounded_fp8_query"}),
+    features=frozenset(
+        {"materialized_qk_norm", "bf16_rounded_fp8_query", "sharded_query_rows"}
+    ),
     capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia", "thead"})),
     signatures=format_signatures(("q",), "dense", {torch.float16, torch.bfloat16}),
     priority=Priority.PERFORMANT,
@@ -996,6 +1018,7 @@ def triton_gqa_prologue(
     query_dtype: torch.dtype | QueryRounding,
     return_kv: bool,
     enable_pdl: bool,
+    query_row_ids: torch.Tensor | None = None,
 ) -> GQAPrologueOutput:
     cache_format = cache.format
     fp4 = cache_format is KVCacheFormat.FP4
@@ -1005,19 +1028,20 @@ def triton_gqa_prologue(
     # A query to convert takes the copying path even when prepared.
     prepared = (
         platform.is_cdna4
+        and query_row_ids is None
         and not fp4
         and norm is None
         and rotary is None
         and query_dtype == q.dtype
     )
-    num_tokens = q.shape[0]
+    num_tokens = k.shape[0]
     num_kv_heads, head_dim = cache.k_cache.shape[-2], cache.head_dim
     num_q_heads = q.shape[1:].numel() // head_dim
     q_out = (
         q.flatten(1)
         if prepared
         else torch.empty(
-            (num_tokens, num_q_heads * head_dim), dtype=output_dtype, device=q.device
+            (q.shape[0], num_q_heads * head_dim), dtype=output_dtype, device=q.device
         )
     )
     k_out = (
@@ -1050,6 +1074,7 @@ def triton_gqa_prologue(
         # reuse its pairs across steps without serial CTA reductions.
         parallel = (
             fp4
+            and query_row_ids is None
             and norm is not None
             and num_tokens > 256
             and head_dim == 256
@@ -1073,6 +1098,8 @@ def triton_gqa_prologue(
         if not parallel:
             # Standalone direct FP16 rounding is verified on gfx950. Keep
             # gfx12 unchanged until its standalone midpoint behavior is checked.
+            launch_options["query_row_ids"] = query_row_ids
+            launch_options["num_query_tokens"] = q.shape[0]
             launch_options["ROUND_QUERY_TO_BF16"] = round_query
             launch_options["DIRECT_FP16_ROUNDING"] = (
                 platform.is_cdna4
@@ -1086,10 +1113,12 @@ def triton_gqa_prologue(
                     )
                 )
             )
-        kernel_launcher(
-            kernel,
-            (triton.cdiv(num_tokens, block_t), num_q_heads + num_kv_heads),
-        )(
+        kv_blocks = triton.cdiv(num_tokens, block_t)
+        grid = (kv_blocks, num_q_heads + num_kv_heads)
+        if query_row_ids is not None:
+            query_blocks = triton.cdiv(q.shape[0], block_t)
+            grid = (query_blocks * num_q_heads + kv_blocks * num_kv_heads,)
+        kernel_launcher(kernel, grid)(
             q,
             k,
             v,
@@ -1128,6 +1157,7 @@ def triton_gqa_prologue(
             cache.k_cache.stride(0),
             cache.v_cache.stride(0),
             num_q_heads,
+            num_kv_heads,
             head_dim,
             half_rotary,
             0.0 if norm is None else norm.weight_offset,

@@ -178,8 +178,6 @@ class QSAIndexer(nn.Module):
         """Project packed raw index queries and keys without materializing copies."""
 
         qk, _ = self.index_qk_proj(hidden_states)
-        if key_rows is not None:
-            qk = gather_query_rows(qk, key_rows.plan, key_rows.group)
         q, k = qk.split(
             [
                 self.index_n_heads * self.index_head_dim,
@@ -187,6 +185,8 @@ class QSAIndexer(nn.Module):
             ],
             dim=-1,
         )
+        if key_rows is not None:
+            k = gather_query_rows(k, key_rows.plan, key_rows.group)
         k = k.reshape(-1, 1, self.index_head_dim)
         return q, k
 
@@ -274,6 +274,7 @@ class QSAIndexer(nn.Module):
         draft_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         stage_draft: bool,
         query: torch.Tensor | None = None,
+        query_row_ids: torch.Tensor | None = None,
         stage_verify_buffers: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ),
@@ -313,6 +314,7 @@ class QSAIndexer(nn.Module):
             ),
             enable_pdl=pdl,
             query=query,
+            query_row_ids=query_row_ids,
             query_norm_weight=(
                 self.q_layernorm.gemma_weight if query is not None else None
             ),
@@ -536,7 +538,7 @@ class QSAIndexer(nn.Module):
         enter through ``forward`` so its graph break and live-row slicing stay
         outside this shared tail.
         """
-        num_rows = raw_q.shape[0]
+        num_rows = token_k.shape[0]
         pool = ctx.token_to_kv_pool
         if pool.layerwise_load_tracker is not None:
             pool.layerwise_load_tracker.wait_for_layer(self.layer_id)
@@ -602,6 +604,7 @@ class QSAIndexer(nn.Module):
             if verify_tokens > token_k.shape[0]:
                 raise RuntimeError("QSA verify rows exceed the current input")
             verify_scratch = backend.verify_staging_buffers(self.layer_id, verify_bs)
+        plan = ctx.query_shard
         q = self._write_and_compress(
             token_k,
             positions,
@@ -617,6 +620,7 @@ class QSAIndexer(nn.Module):
             # Later MTP iterations reuse step-0 top-k, so their projected Q
             # region is dead; K compression and draft staging still proceed.
             query=None if shared_topk is not None else raw_q,
+            query_row_ids=plan.local_row_ids if plan is not None else None,
             stage_verify_buffers=verify_scratch,
         )
         if shared_topk is not None:
@@ -624,9 +628,7 @@ class QSAIndexer(nn.Module):
         if q is None:
             raise RuntimeError("QSA fused query preparation did not return queries")
         queries_per_request = layout.queries_per_request
-        plan = ctx.query_shard
         if plan is not None:
-            q = q.index_select(0, plan.local_row_ids)
             logical = layout.query_shard.logical_positions
             requests = layout.query_shard.request_indices
             complete_blocks = layout.query_shard.complete_blocks

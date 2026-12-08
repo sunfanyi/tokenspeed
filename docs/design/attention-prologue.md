@@ -41,7 +41,7 @@ through `select_kernel` like any other kernel family, and a helper built on the
 first:
 
 * `gqa_prologue(q, k, v, *, norm, rotary, cache, query_dtype, return_kv,
-  solution, override)` for multi-head and grouped-query attention;
+  solution, override, query_row_ids=None)` for multi-head and grouped-query attention;
 * `mla_prologue(query, q_pe, latent_cache, *, expanded, rotary,
   cache, solution, override)` for multi-head latent attention; `cache=None`
   rotates without storing and returns the latent for `latent_store(latent,
@@ -122,6 +122,11 @@ indexer, not a fixed model width or TP topology. Eager forwards record the
 cross-stream temporary lifetimes; graph capture records fork/join dependencies
 and keeps graph-pool storage. There is no new persistent request or cache state.
 
+In QSA query-sharded prefill, each rank gathers K/V for
+the attention cache and K for the index cache. Both prologues prepare only
+local Q, using its span row IDs to address the full rotary positions. A rank
+with no queries still writes the complete span to both caches.
+
 The model owns the batch/shape performance policy and disables the fork at
 construction for FP8 projections. `QSAIndexer.can_overlap` owns the execution
 constraints: a complete target verify batch, no live-row graph break, and no
@@ -133,7 +138,8 @@ The entries validate each request once, from metadata only, and raise
 `ValueError` when it breaks one of these rules:
 
 * the inputs are fp16 or bf16 and share one dtype and one row count (q, k, and
-  v; or query, `q_pe`, and the latent), except a prepared FP8 NoPE query keeps
+  v; or query, `q_pe`, and the latent), except for GQA queries with explicit span
+  row IDs. A prepared FP8 NoPE query keeps
   `q_pe` and the latent in the activation dtype. A native cache holds rows of that
   dtype, or bf16 rows for fp16 inputs (the fused solutions round them once from
   fp32; the composite casts its fp16 result, as the pool did);

@@ -144,6 +144,7 @@ def check_gqa_request(
     norm: HeadNorm | RelativeHeadNorm | None,
     rotary: Rotary | None,
     cache: HeadKVCache,
+    query_row_ids: torch.Tensor | None,
 ) -> None:
     """Reject a GQA request any solution would misread; metadata only."""
     if isinstance(norm, RelativeHeadNorm):
@@ -174,8 +175,9 @@ def check_gqa_request(
         norm_key,
         _rotary_key(rotary),
         _cache_key(cache),
+        None if query_row_ids is None else _layout(query_row_ids),
     )
-    _once(key, _check_gqa_request, q, k, v, norm, rotary, cache)
+    _once(key, _check_gqa_request, q, k, v, norm, rotary, cache, query_row_ids)
 
 
 def _kv_conv_key(conv: KVShortConv | None) -> tuple | None:
@@ -460,6 +462,7 @@ def _check_gqa_request(
     norm: HeadNorm | RelativeHeadNorm | None,
     rotary: Rotary | None,
     cache: HeadKVCache,
+    query_row_ids: torch.Tensor | None,
 ) -> None:
     """Reject a GQA request any solution would misread; metadata only."""
     if q.dtype not in (torch.float16, torch.bfloat16):
@@ -468,7 +471,6 @@ def _check_gqa_request(
         raise ValueError(
             f"q {tuple(q.shape)} is not [tokens, heads * head_dim] or [tokens, heads, head_dim]"
         )
-    num_tokens = q.shape[0]
     if cache.k_cache.dim() not in (3, 4):
         raise ValueError(
             f"key cache {tuple(cache.k_cache.shape)} is not [slots, heads, head_dim] "
@@ -501,7 +503,18 @@ def _check_gqa_request(
         raise ValueError(
             f"k {tuple(k.shape)} / v {tuple(v.shape)} are not dense rows of the cache heads"
         )
-    if not k.shape[0] == v.shape[0] == num_tokens:
+    num_tokens = k.shape[0]
+    if query_row_ids is not None and (
+        query_row_ids.shape != (q.shape[0],)
+        or query_row_ids.dtype != torch.int64
+        or not query_row_ids.is_contiguous()
+        or query_row_ids.device != q.device
+        or q.shape[0] > num_tokens
+    ):
+        raise ValueError(
+            "sharded queries require one dense int64 span index per local row"
+        )
+    if v.shape[0] != num_tokens or (query_row_ids is None and q.shape[0] != num_tokens):
         raise ValueError("q, k and v must have the same number of rows")
     if not k.dtype == v.dtype == q.dtype:
         raise ValueError("q, k and v must share a dtype")

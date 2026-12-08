@@ -4536,8 +4536,8 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         ctx.attn_backend.sparse_topk.qsa_selection = QSASelection(slots, slots, 4)
         return slots
 
-    def prologue(q, k, v, positions, ctx, *, sparse):
-        assert sparse
+    def prologue(q, k, v, positions, ctx, *, sparse, query_row_ids=None):
+        assert sparse and query_row_ids is None
         cache.copy_((k + v).reshape_as(cache))
         return GQAPrologueOutput(q=q * 2, k=None, v=None)
 

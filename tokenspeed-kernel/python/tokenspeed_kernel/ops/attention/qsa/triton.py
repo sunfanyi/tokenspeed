@@ -266,12 +266,14 @@ def qwen4_exp_qsa_prepare_metadata(
     return outputs
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["span_rows"])
 def _qwen4_exp_qsa_compress_and_store_kernel(
     token_k,
     query,
     query_norm_weight,
     query_output,
+    query_row_ids,
+    span_rows,
     logical_positions,
     request_indices,
     recent_locs,
@@ -348,23 +350,24 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
         tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
     # A second program per row handles the query so its loads do not delay the key's dependent loads.
-    query_program = tl.program_id(1) == 1
+    if query_row_ids is None:
+        query_program = tl.program_id(1) == 1
+    else:
+        query_program = row >= span_rows
+        row = tl.where(query_program, row - span_rows, row)
+    row = row.to(tl.int64)
     half = rotary_dim // 2
     half_offsets = tl.arange(0, BLOCK_HALF)
     half_mask = half_offsets < half
     second_offsets = half + half_offsets
     dim_offsets = tl.arange(0, BLOCK_D)
     pass_mask = (dim_offsets >= rotary_dim) & (dim_offsets < head_dim)
-    position = tl.load(logical_positions + row).to(tl.int64)
-    request = tl.load(request_indices + row).to(tl.int64)
-    recent_loc = tl.load(recent_locs + row).to(tl.int64)
-    page = tl.maximum(recent_loc, 0) // recent_page_size
-
     if HAS_QUERY and query_program:
+        position_row = row if query_row_ids is None else tl.load(query_row_ids + row)
         query_axes = tl.arange(0, 4)
         query_axis_mask = query_axes < 3
         query_positions = tl.load(
-            position_values + row * stride_pv_n + query_axes * stride_pv_a,
+            position_values + position_row * stride_pv_n + query_axes * stride_pv_a,
             mask=query_axis_mask,
             other=0,
         )
@@ -474,6 +477,11 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
 
     if query_program:
         return
+
+    position = tl.load(logical_positions + row).to(tl.int64)
+    request = tl.load(request_indices + row).to(tl.int64)
+    recent_loc = tl.load(recent_locs + row).to(tl.int64)
+    page = tl.maximum(recent_loc, 0) // recent_page_size
 
     # Gather the compression group and average its raw keys. Members still
     # present in the current batch come from the input keys; older members
@@ -767,6 +775,7 @@ def qwen4_exp_qsa_compress_and_store(
     draft_position_cache: torch.Tensor | None = None,
     enable_pdl: bool = False,
     query: torch.Tensor | None = None,
+    query_row_ids: torch.Tensor | None = None,
     query_norm_weight: torch.Tensor | None = None,
     query_norm_epsilon: float | None = None,
     num_query_heads: int | None = None,
@@ -819,6 +828,8 @@ def qwen4_exp_qsa_compress_and_store(
         query: Optional raw projected queries shaped
             ``[rows, num_query_heads * head_dim]``. When present, query
             normalization and RoPE share this compression launch.
+        query_row_ids: Optional span row for each local query. Keys and their
+            positions always cover the full span.
         query_norm_weight: Gemma RMSNorm weight for ``query``.
         query_norm_epsilon: RMSNorm epsilon for ``query``.
         num_query_heads: Query heads packed into each projected row.
@@ -854,15 +865,26 @@ def qwen4_exp_qsa_compress_and_store(
     has_query = any(value is not None for value in query_args)
     if has_query and not all(value is not None for value in query_args):
         raise ValueError("Qwen4-Exp QSA fused query preparation needs all arguments")
+    query_rows = rows if query_row_ids is None else query_row_ids.numel()
+    if query_row_ids is not None and (
+        not has_query
+        or query_row_ids.shape != (query_rows,)
+        or query_row_ids.dtype != torch.int64
+        or not query_row_ids.is_contiguous()
+        or query_row_ids.device != token_k.device
+    ):
+        raise ValueError(
+            "sharded queries require a dense int64 span index per local row"
+        )
     if has_query:
         if (
             query.ndim != 2
-            or query.shape != (rows, int(num_query_heads) * head_dim)
+            or query.shape != (query_rows, int(num_query_heads) * head_dim)
             or query_norm_weight.shape != (head_dim,)
         ):
             raise ValueError("Qwen4-Exp QSA fused query has invalid shapes")
         query_output = torch.empty(
-            (rows, int(num_query_heads), head_dim),
+            (query_rows, int(num_query_heads), head_dim),
             dtype=query.dtype,
             device=query.device,
         )
@@ -939,13 +961,16 @@ def qwen4_exp_qsa_compress_and_store(
     # kernel reads it through its strides directly, and index tensors are
     # cast in-kernel, so no host-side copy/cast kernel is launched.
     use_pdl = _is_nvidia and enable_pdl
-    kernel_launcher(
-        _qwen4_exp_qsa_compress_and_store_kernel, (rows, 2 if has_query else 1)
-    )(
+    grid = (
+        (rows, 2 if has_query else 1) if query_row_ids is None else (rows + query_rows,)
+    )
+    kernel_launcher(_qwen4_exp_qsa_compress_and_store_kernel, grid)(
         token_k,
         query,
         query_norm_weight,
         query_output,
+        query_row_ids,
+        rows,
         logical_positions,
         request_indices,
         recent_locs,

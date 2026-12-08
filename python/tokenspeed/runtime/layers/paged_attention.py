@@ -364,18 +364,19 @@ class PagedAttention(nn.Module):
         ctx: ForwardContext,
         *,
         sparse: bool,
+        query_row_ids: torch.Tensor | None = None,
     ) -> GQAPrologueOutput:
         """Run a GQA layer's prologue alone: prepare ``q`` and write K/V.
 
         :meth:`forward` calls this before core attention; a narrowed draft step
-        calls it and then attends its live rows.
+        calls it and then attends its live rows. Query-sharded prefill passes
+        the span indices of its local Q and writes K/V for the full span.
 
         Returns:
-            The prepared query, and the key/value rows unless the forward
-            decodes (decode attention reads the cache).
+            The prepared query and, for unsharded prefill, the key/value rows.
         """
         norm, rotary = self._steps(positions)
-        cache = self._write_target(q, ctx)
+        cache = self._write_target(k, ctx)
         return gqa_prologue(
             q,
             k,
@@ -386,9 +387,10 @@ class PagedAttention(nn.Module):
             query_dtype=ctx.attn_backend.query_dtype(
                 self, ctx.forward_mode, q.dtype, sparse_cache=cache if sparse else None
             ),
-            return_kv=not ctx.forward_mode.is_decode(),
+            return_kv=query_row_ids is None and not ctx.forward_mode.is_decode(),
             solution=None,
             override=None,
+            query_row_ids=query_row_ids,
         )
 
     def write_kv_at(

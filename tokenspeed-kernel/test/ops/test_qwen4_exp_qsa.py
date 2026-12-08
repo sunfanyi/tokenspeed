@@ -497,14 +497,15 @@ def _check_compress_and_store(
 
 
 @pytest.mark.parametrize(
-    ("heads", "head_dim", "rotary_dim"),
-    [(3, 16, 8), (6, 256, 64)],
+    ("heads", "head_dim", "rotary_dim", "owned"),
+    [(3, 16, 8, None), (6, 256, 64, None), (6, 256, 64, [0, 4, 5]), (3, 16, 8, [])],
 )
 def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
     device: str,
     heads: int,
     head_dim: int,
     rotary_dim: int,
+    owned: list[int] | None,
 ) -> None:
     torch.manual_seed(7)
     rows, ratio = 6, 4
@@ -578,6 +579,12 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         recent_locs.new_empty((1, 4)),
     )
 
+    row_ids = (
+        None if owned is None else torch.tensor(owned, device=device, dtype=torch.int64)
+    )
+    if row_ids is not None:
+        query = query.index_select(0, row_ids)
+        expected_query = expected_query.index_select(0, row_ids)
     actual_query = qwen4_exp_qsa_compress_and_store(
         token_k,
         logical,
@@ -596,6 +603,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         256,
         sections=sections,
         query=query,
+        query_row_ids=row_ids,
         query_norm_weight=q_weight,
         query_norm_epsilon=1e-6,
         num_query_heads=heads,
