@@ -221,6 +221,7 @@ class AttnConfig:
     # True iff server_args.disaggregation_mode != "null"; cache recipes use
     # it to stamp transfer policies onto the cache group specs.
     pd_disaggregation_enabled: bool = False
+    speculative_eagle_topk: int = 1
     speculative_num_steps: int = 0
     speculative_num_draft_tokens: int = 1
     is_draft: bool = False
@@ -446,6 +447,7 @@ def model_wide_kwargs(
     if server_args.speculative_algorithm is not None:
         kwargs.update(
             speculative_num_steps=server_args.speculative_num_steps,
+            speculative_eagle_topk=server_args.speculative_eagle_topk,
             speculative_num_draft_tokens=(
                 speculative_num_draft_tokens
                 if speculative_num_draft_tokens is not None

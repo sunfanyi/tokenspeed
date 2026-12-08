@@ -32,7 +32,11 @@ from tokenspeed_kernel.ops.attention._signature import (
     mxfp8_attention_format_signature,
 )
 from tokenspeed_kernel.ops.attention.prologue.types import QueryRounding
-from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
+from tokenspeed_kernel.ops.attention.qsa.metadata import (
+    PackedQSASlots,
+    QSASparseMetadata,
+    QSAWorkspace,
+)
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
@@ -321,6 +325,7 @@ def qsa_sparse_attention(
     solution: str | None,
     sparse_metadata: QSASparseMetadata | None,
     q_scale: float | None = None,
+    packed_slots: PackedQSASlots | None = None,
 ) -> torch.Tensor:
     """Attend to a per-query list of physical QSA KV-cache slots.
 
@@ -357,6 +362,8 @@ def qsa_sparse_attention(
             grouped attention kernels. Pass ``None`` explicitly for direct-slot
             kernels. FP8 queries require logical metadata for PrimTS.
         q_scale: Positive Python scalar query descale required for E4M3 FP8 Q.
+        packed_slots: Optional compact slot lengths produced alongside the exact
+            selected slot tensor. Supported SAIL kernels consume them directly.
 
     Returns:
         Attention output shaped
@@ -457,7 +464,14 @@ def qsa_sparse_attention(
         scale=scale,
     )
     metadata_kwargs = {}
-    if "qsa_sparse_metadata" in KernelRegistry.get().get_by_name(kernel.name).features:
+    features = KernelRegistry.get().get_by_name(kernel.name).features
+    if (
+        "packed_qsa_slots" in features
+        and packed_slots is not None
+        and packed_slots.slots is selected_slots
+    ):
+        metadata_kwargs["packed_slots"] = packed_slots
+    if "qsa_sparse_metadata" in features:
         metadata_kwargs["sparse_metadata"] = sparse_metadata
         # Grouped attention reads request boundaries from its logical metadata.
         query_width = max_seqlen_q

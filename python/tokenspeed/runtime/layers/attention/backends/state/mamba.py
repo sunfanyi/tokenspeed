@@ -698,7 +698,10 @@ class MambaAttnBackend(AttentionBackend):
                 self.draft_tree
                 and self._tree_node_state_workspace
                 and gdn_tree_verify_needs_node_states(
-                    draft_token_num, state_dtype=ssm.dtype, q_dtype=self.dtype
+                    draft_token_num,
+                    state_dtype=ssm.dtype,
+                    q_dtype=self.dtype,
+                    geometry=(head_k_dim, head_v_dim),
                 )
             ):
                 self._tree_node_states = torch.zeros(
@@ -892,7 +895,13 @@ class MambaAttnBackend(AttentionBackend):
         """Per-node recurrent states a ``nodes``-node tree verify writes, or
         None where its kernel needs none (or the workspace is off)."""
         if self._tree_node_states is None or not gdn_tree_verify_needs_node_states(
-            nodes, state_dtype=self._tree_node_states.dtype, q_dtype=self.dtype
+            nodes,
+            state_dtype=self._tree_node_states.dtype,
+            q_dtype=self.dtype,
+            geometry=(
+                self._tree_node_states.shape[-1],
+                self._tree_node_states.shape[-2],
+            ),
         ):
             return None
         return self._tree_node_states[:bs]

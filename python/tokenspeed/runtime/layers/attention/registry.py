@@ -1255,6 +1255,18 @@ def _prepare_fixed_workspaces(
         actual_bytes += backend.preallocate_verify_workspace(
             config.max_bs, verify_width
         )
+        if (
+            isinstance(draft_backend, Qwen4ExpBackend)
+            and draft_backend.indexer_backend is not None
+            and config.speculative_eagle_topk > 1
+            and backend.spec_num_tokens > 1
+        ):
+            lane_slots = (
+                config.speculative_num_steps - 1
+            ) * config.speculative_eagle_topk
+            actual_bytes += draft_backend.indexer_backend.preallocate_tree_lanes(
+                config.max_bs, lane_slots
+            )
         allocated = True
     elif is_inkling:
         actual_bytes += backend.fixed_workspace_bytes()

@@ -232,6 +232,9 @@ class QSAAttnBackend(MHAAttnBackend):
         )
 
     def tree_support(self) -> TreeSupport:
+        from tokenspeed_kernel.platform import current_platform
+        if current_platform().is_ppu:
+            return TreeSupport(None, None)
         # The sparse layers do not read the tree mask; keep the base blockers
         # instead of the MHA tree cascade.
         return PagedAttentionBackend.tree_support(self)
@@ -409,6 +412,7 @@ class QSAAttnBackend(MHAAttnBackend):
             k_scale = v_scale = None
         if self._fp8_query and sparse_metadata is not None:
             q = q.to(torch.float8_e4m3fn)
+        tree = getattr(share.qsa_metadata, "tree", None)
         output = qsa_sparse_attention(
             q,
             k_cache,
@@ -423,6 +427,7 @@ class QSAAttnBackend(MHAAttnBackend):
             solution=None,
             sparse_metadata=sparse_metadata,
             q_scale=1.0 if q.dtype == torch.float8_e4m3fn else None,
+            packed_slots=tree.packed_slots if tree is not None else None,
         )
         return output.reshape(q.shape[0], -1)
 

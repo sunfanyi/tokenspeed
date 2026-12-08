@@ -550,15 +550,18 @@ class QwenGDNRecipe(CacheRecipe):
         )
 
         nodes = int(self.server_args.speculative_num_draft_tokens)
+        _, _, ssm_shape, ssm_dtype = self._state_shapes
         if (
             not self.draft_tree
             or not linear_attn.tree_node_state_workspace
             or not gdn_tree_verify_needs_node_states(
-                nodes, state_dtype=self._ssm_dtype(), q_dtype=self.attn_config.dtype
+                nodes,
+                state_dtype=self._ssm_dtype(),
+                q_dtype=self.attn_config.dtype,
+                geometry=(ssm_shape[-1], ssm_shape[-2]),
             )
         ):
             return 0
-        _, _, ssm_shape, ssm_dtype = self._state_shapes
         rows = self.attn_config.max_bs * nodes
         return rows * math.prod(ssm_shape) * cache_dtype_bytes(ssm_dtype)
 

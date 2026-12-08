@@ -47,6 +47,7 @@ from tokenspeed_kernel.ops.ple.triton import (
     _ple_host_gather_persistent_kernel,
     _ple_page_gather_pair_kernel,
     _ple_page_scatter_kernel,
+    _ple_tree_history_kernel,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.warmup import kernel_launcher
@@ -56,6 +57,7 @@ __all__ = [
     "ple_gate_norm",
     "ple_host_gather",
     "ple_ngram_ids",
+    "ple_tree_history",
     "prepare_ngram_reciprocals",
     "ple_page_gather_pair",
     "ple_page_scatter",
@@ -176,6 +178,17 @@ def prepare_ngram_reciprocals(
     )
 
 
+def ple_tree_history(parents: torch.Tensor, lookback: int) -> torch.Tensor:
+    """Resolve PLE taps once for every verify node. Negative indices index the carried prefix."""
+    batch, nodes = parents.shape
+    history = parents.new_empty((batch * nodes, lookback + 1))
+    if batch:
+        kernel_launcher(_ple_tree_history_kernel, (batch,))(
+            parents, history, nodes, lookback + 1, _triton.next_power_of_2(nodes)
+        )
+    return history
+
+
 def ple_ngram_ids(
     input_ids: torch.Tensor,
     initial: torch.Tensor,
@@ -195,6 +208,7 @@ def ple_ngram_ids(
     need_tail: bool = False,
     tail_out: torch.Tensor | None = None,
     tail_block_rows: int = 0,
+    tree_history: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Hash one n-gram id per head straight from the flat token stream.
 
@@ -290,6 +304,8 @@ def ple_ngram_ids(
         WRITE_TAIL=need_tail or scatter_tail,
         SCATTER_TAIL=scatter_tail,
         USE_RECIPROCAL=mod_reciprocals is not None,
+        history=tree_history,
+        LAGS=tree_history.shape[1] if tree_history is not None else 0,
         ENABLE_PDL=use_pdl,
         BLOCK=block,
         num_warps=1 if block <= 32 else 4,
@@ -391,6 +407,7 @@ def ple_conv_sequences(
     windows_block_rows: int = 0,
     scatter_windows: bool = False,
     compact_windows: bool,
+    tree_history: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Dilated depthwise conv + SiLU, plus the state carried to the next step.
 
@@ -521,6 +538,8 @@ def ple_conv_sequences(
             BLOCK_C=block_c,
             BLOCK_T=block_t,
             COMPACT_WINDOWS=compact_windows,
+            history=tree_history,
+            LAGS=tree_history.shape[1] if tree_history is not None else 0,
             **pdl_kwargs,
         )
     return conv_output, final_conv, windows

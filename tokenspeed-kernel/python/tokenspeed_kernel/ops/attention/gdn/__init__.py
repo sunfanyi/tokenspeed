@@ -841,7 +841,11 @@ def gdn_tree_verify_chunked_min_nodes(
 
 
 def gdn_tree_verify_needs_node_states(
-    num_nodes: int, *, state_dtype: torch.dtype, q_dtype: torch.dtype
+    num_nodes: int,
+    *,
+    state_dtype: torch.dtype,
+    q_dtype: torch.dtype,
+    geometry: tuple[int, int] | None = None,
 ) -> bool:
     """Whether a ReplaySSM draft-tree ``gdn_decode_mtp`` of ``num_nodes`` nodes
     with ``q_dtype`` q/k over a ``state_dtype`` state takes an
@@ -849,7 +853,17 @@ def gdn_tree_verify_needs_node_states(
     ``gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype)`` to
     ``GDN_TREE_VERIFY_CHUNKED_MAX_NODES`` nodes verify step by step and reload
     their branch points' states from it. GDN only: ``gdn_decode_mtp`` rejects a
-    GDP (``num_householder > 1``) tree without ``output_state_indices``."""
+    GDP (``num_householder > 1``) tree without ``output_state_indices``. With
+    ``geometry=(key_dim, value_dim)``, short BF16 PPU trees can also verify
+    directly from the ancestor paths without staging node states."""
+    if (
+        geometry is not None
+        and 1 < num_nodes < GDN_TREE_VERIFY_CHUNKED_MIN_NODES
+        and q_dtype == state_dtype == torch.bfloat16
+        and gdn_chain_verify_supported(*geometry, state_dtype)
+        and current_platform().is_ppu
+    ):
+        return False
     return not (
         gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype)
         <= num_nodes
@@ -1418,9 +1432,9 @@ def gdn_decode_mtp(
             With ``output_state_indices`` every node's state goes to the pool;
             without it (ReplaySSM verify) the pool is left untouched, which
             needs ``disable_state_update`` and ``num_householder == 1``, and an
-            ``intermediate_states_buffer`` is given exactly when
+            ``intermediate_states_buffer`` is given when
             ``gdn_tree_verify_needs_node_states(T, state_dtype=initial_state.dtype,
-            q_dtype=q.dtype)``.
+            q_dtype=q.dtype, geometry=(K, V))``. Short PPU trees may also use the staged form.
             Kernel selection requires tree support; ``None`` is a chain.
         pending_replay: Pass None for committed-state verify. Every replay descriptor
             requires an output-only chain verify with ``replay_payload=None``.
@@ -1519,8 +1533,16 @@ def gdn_decode_mtp(
                     "a GDP (num_householder > 1) draft tree requires "
                     "output_state_indices; ReplaySSM tree verify is GDN-only"
                 )
+            # Explicitly staged short trees keep the step-by-step path.
             if gdn_tree_verify_needs_node_states(
-                q.shape[1], state_dtype=initial_state.dtype, q_dtype=q.dtype
+                q.shape[1],
+                state_dtype=initial_state.dtype,
+                q_dtype=q.dtype,
+                geometry=(
+                    (q.shape[-1], v.shape[-1])
+                    if intermediate_states_buffer is None
+                    else None
+                ),
             ) != (intermediate_states_buffer is not None):
                 raise ValueError(
                     f"a ReplaySSM tree of {q.shape[1]} nodes takes an "

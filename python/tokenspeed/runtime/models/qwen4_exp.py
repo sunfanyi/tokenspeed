@@ -514,9 +514,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
         if overlap and not capturing:
             selected_slots.record_stream(main_stream)
-            ctx.attn_backend.sparse_topk.qsa_selection.selected_blocks.record_stream(
-                main_stream
-            )
+            selection = ctx.attn_backend.sparse_topk.qsa_selection
+            if selection is not None:
+                selection.selected_blocks.record_stream(main_stream)
         if not hidden_states.shape[0]:
             # The KV and index writes are queued. This rank skips the attention
             # call that normally records the layer's producer step.

@@ -244,7 +244,10 @@ class GdnAttnBackend(CapacityPrefillBackend):
             and not (
                 self.draft_tree
                 and gdn_tree_verify_needs_node_states(
-                    verify_tokens, state_dtype=ssm_dtype, q_dtype=self.dtype
+                    verify_tokens,
+                    state_dtype=ssm_dtype,
+                    q_dtype=self.dtype,
+                    geometry=(self._head_k_dim, self._head_v_dim),
                 )
             ),
         }

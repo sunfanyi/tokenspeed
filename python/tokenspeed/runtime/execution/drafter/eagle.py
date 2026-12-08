@@ -661,20 +661,16 @@ class Eagle(HiddenStateDrafter):
         if self.decode_overlap is not None:
             self.decode_overlap.record_prefix()
 
+        # Step 0 narrows to one row per request. Each later step runs one
+        # forward over all of the active lanes, irrespective of verify width.
+        step_global_num_tokens = global_num_tokens
+        if self.dp_size > 1 or (lanes > 1 and global_num_tokens is not None):
+            rank_bs = global_bs if global_bs is not None else [bs] * self.world_size
+            step_global_num_tokens = (
+                rank_bs if lanes == 1 else [count * lanes for count in rank_bs]
+            )
+
         for i in range(first_step, self.spec_num_steps):
-            # make a ctx every time model runner forward
-            # Multi-step decode is pure DECODE mode: one token per request.
-            # global_num_tokens must reflect each rank's batch size, not the
-            # target model's total tokens (which may be bs * spec_num_tokens).
-            step_global_num_tokens = global_num_tokens
-
-            if self.dp_size > 1:
-                if global_bs is not None:
-                    step_global_num_tokens = global_bs
-                else:
-                    # CUDA graph capture path: uniform batch size across ranks.
-                    step_global_num_tokens = [bs] * self.world_size
-
             ctx = ForwardContext(
                 bs=bs,
                 num_extends=0,
@@ -816,7 +812,8 @@ class Eagle(HiddenStateDrafter):
         if self.tree_spec is None:
             return next_tokens
         tokens, parent = self.draft_tree.finalize(bs, next_tokens[:, 0])
-        tokens[:, 1:] = self._map_hot(tokens[:, 1:].long()).to(torch.int32)
+        if self.hot_token_ids is not None:
+            tokens[:, 1:] = self._map_hot(tokens[:, 1:].long()).to(torch.int32)
         self.tree_spec.draft_parent_buf[:bs].copy_(parent)
         return tokens
 

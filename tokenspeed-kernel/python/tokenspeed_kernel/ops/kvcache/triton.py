@@ -1158,6 +1158,7 @@ def _copy_state_rows_kernel(
     BLOCK_ELEMENTS: tl.constexpr,
     COMPACT_STATE: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    accepted_path=None,
 ):
     """Copy or reconstruct one state row between two slabs of one layer.
 
@@ -1188,10 +1189,17 @@ def _copy_state_rows_kernel(
         accepted = src_row % (verify_width + 1)
         channel = offsets // COMPACT_STATE
         position = accepted + offsets % COMPACT_STATE
+        input_node = position - COMPACT_STATE
+        if accepted_path is not None:
+            input_node = tl.load(
+                accepted_path + request * verify_width + tl.maximum(input_node, 0),
+                mask=src_mask & (input_node >= 0) & (dst_row >= 0),
+                other=0,
+            )
         carried_or_input = tl.where(
             position < COMPACT_STATE,
             channel * COMPACT_STATE + position,
-            (1 + position - COMPACT_STATE) * ROW_ELEMENTS + channel,
+            (1 + input_node) * ROW_ELEMENTS + channel,
         )
         source_offset = request * (verify_width + 1) * ROW_ELEMENTS + carried_or_input
         src_mask &= dst_row >= 0
@@ -1199,6 +1207,15 @@ def _copy_state_rows_kernel(
         src_ptr = tl.cast(src_address, tl.pointer_type(tl.int32))
         dst_ptr = tl.cast(dst_address, tl.pointer_type(tl.int32))
         src_stride = tl.load(src_strides_ptr + layer_index)
+        if accepted_path is not None:
+            request = src_row // (verify_width + 1)
+            accepted = src_row % (verify_width + 1)
+            leaf = tl.load(
+                accepted_path + request * verify_width + accepted - 1,
+                mask=(src_row >= 0) & (accepted > 0),
+                other=-1,
+            )
+            src_row = request * (verify_width + 1) + leaf + 1
         source_offset = src_row * src_stride + offsets.to(tl.int64)
     values = tl.load(
         src_ptr + source_offset,
@@ -1248,6 +1265,7 @@ def copy_state_rows(
     row_bytes: int,
     src_row_strides: torch.Tensor,
     dst_row_strides: torch.Tensor,
+    accepted_path: torch.Tensor | None = None,
 ) -> None:
     """Copy state rows between per-layer slabs with a bounded device grid.
 
@@ -1311,10 +1329,11 @@ def copy_state_rows(
             total // num_layers,
             start,
             None,
-            0,
+            accepted_path.shape[1] if accepted_path is not None else 0,
             ROW_ELEMENTS=row_elements,
             BLOCK_ELEMENTS=block_elements,
             COMPACT_STATE=0,
+            accepted_path=accepted_path,
             ENABLE_PDL=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -1330,6 +1349,7 @@ def copy_state_rows_compact(
     dst_row_strides: torch.Tensor,
     scratch: torch.Tensor,
     verify_width: int,
+    accepted_path: torch.Tensor | None = None,
 ) -> None:
     """Reconstruct accepted state windows from compact verify scratch.
 
@@ -1385,6 +1405,7 @@ def copy_state_rows_compact(
         ROW_ELEMENTS=row_elements,
         BLOCK_ELEMENTS=block_elements,
         COMPACT_STATE=state,
+        accepted_path=accepted_path,
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )

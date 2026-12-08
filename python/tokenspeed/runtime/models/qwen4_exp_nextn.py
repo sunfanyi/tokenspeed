@@ -582,7 +582,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
                 )
         collective_rows, global_rows = (
             (ctx.input_num_tokens, ctx.global_num_tokens)
-            if ctx.query_shard is not None
+            if ctx.query_shard is not None or ctx.output_layout.decode_width > 1
             else (ctx.bs, ctx.global_bs)
         )
         with report_collective_sizing(ctx, collective_rows, global_rows):

@@ -200,67 +200,48 @@ def _solve_window4(values, hk, hq, kk, qk, log_gate, beta):
     )
 
 
-# Gates are projection views: unspecialized, so dense warm gates compile what any layout runs.
-@triton.jit(
-    do_not_specialize=[
-        "T",
-        "stride_a_t",
-        "stride_b_t",
-        "record_slot_stride",
-        "record_slot_count",
-    ],
-    do_not_specialize_on_alignment=["a", "b"],
-)
-def gdn_chain_verify_kernel(
-    q,
-    k,
-    v,
-    a,
-    b,
-    A_log,
-    dt_bias,
-    o,
-    h0,
-    h0_indices,
-    records,
-    record_slots,
-    previous_rows,
-    previous_lengths,
-    record_slot_stride,
-    record_slot_count,
-    scale,
-    T,
-    stride_q_t,
-    stride_k_t,
-    stride_v_t,
-    stride_a_t,
-    stride_b_t,
-    stride_h0,
+@triton.jit
+def _verify_rows(
+    buffers,
+    strides,
+    history,
     h0_desc,
+    scale,
+    i_n,
+    rows,
+    valid,
+    write,
+    BS: tl.constexpr,
+    LOG2_BS: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     BV: tl.constexpr,
-    BS: tl.constexpr,
-    LOG2_BS: tl.constexpr,
     WINDOW_DOT_MIN_K: tl.constexpr,
     BK: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    TREE_BLOCK: tl.constexpr,
+    HAS_REPLAY: tl.constexpr,
     HAS_RETAINED: tl.constexpr,
     USE_TMA_STATE: tl.constexpr,
     MULTI_TILE_HISTORY: tl.constexpr,
 ):
-    """Chain verify of ``T <= BS`` request-major rows per request from the K-last pool ``h0``."""
+    q, k, v, a, b, A_log, dt_bias, o, h0, h0_indices, replay = buffers
+    stride_q_t, stride_k_t, stride_v_t, stride_a_t, stride_b_t, stride_h0 = strides
+    (
+        records,
+        record_slots,
+        previous_rows,
+        previous_lengths,
+        record_slot_stride,
+        record_slot_count,
+    ) = history
     i_v = tl.program_id(0)
-    i_n = tl.program_id(1).to(tl.int64)
     i_hv = tl.program_id(2)
     i_h = i_hv // (HV // H)
     nodes = tl.arange(0, BS)
-    valid = nodes < T
-    # Rows past T alias row 0 of the request (in bounds); zero norms null them.
-    rows = i_n * T + tl.where(valid, nodes, 0)
     o_v = i_v * BV + tl.arange(0, BV)
     mask_v = o_v < V
 
@@ -273,7 +254,7 @@ def gdn_chain_verify_kernel(
     p_o = o + (rows[None, :] * HV + i_hv) * V + o_v[:, None]
     out_mask = mask_v[:, None] & valid[None, :]
     idx = tl.load(h0_indices + i_n).to(tl.int64)
-    if idx < 0:
+    if not TREE_BLOCK and idx < 0:
         tl.store(p_o, tl.zeros([BV, BS], dtype=p_o.dtype.element_ty), mask=out_mask)
         return
 
@@ -296,6 +277,15 @@ def gdn_chain_verify_kernel(
         other=0,
     ).to(tl.float32)
 
+    if HAS_REPLAY:
+        p_replay = replay + rows * (H * K + HV * V + 2 * HV)
+        tl.store(
+            p_replay[None, :] + H * K + i_hv * V + o_v[:, None],
+            b_vT,
+            mask=mask_v[:, None] & write[None, :],
+        )
+        tl.store(p_replay + H * K + HV * V + i_hv, b_a, mask=write & (i_v == 0))
+        tl.store(p_replay + H * K + HV * V + HV + i_hv, b_b, mask=write & (i_v == 0))
     p_q = q + rows[:, None] * stride_q_t + i_h * K
     p_k = k + rows[:, None] * stride_k_t + i_h * K
     r_q = tl.where(valid, scale, 0.0)
@@ -349,6 +339,12 @@ def gdn_chain_verify_kernel(
         # Rows load unmasked (rows past T alias row 0, nulled by their norms).
         raw_q = tl.load(p_q + o_k[None, :]).to(tl.float32)
         raw_k = tl.load(p_k + o_k[None, :]).to(tl.float32)
+        if HAS_REPLAY:
+            tl.store(
+                p_replay[:, None] + i_h * K + o_k[None, :],
+                raw_k,
+                mask=write[:, None] & (i_v == 0) & (i_hv % (HV // H) == 0),
+            )
         c_kf = raw_k * r_k[:, None]
         if HAS_RETAINED:
             store_key = live_slot & (i_v == 0) & (i_hv % (HV // H) == 0)
@@ -362,7 +358,8 @@ def gdn_chain_verify_kernel(
             h_tile = h0_desc.load([idx.to(tl.int32), i_hv * V + i_v * BV, kc])
             c_h = tl.reshape(h_tile, (BV, BK))
         else:
-            c_h = tl.load(p_h0 + o_k[None, :], mask=mask_v[:, None], other=0)
+            live_v = mask_v & (idx >= 0) if TREE_BLOCK else mask_v
+            c_h = tl.load(p_h0 + o_k[None, :], mask=live_v[:, None], other=0)
         if FP32_CHAIN:
             q_rows = raw_q * sq_scale[:, None]
             k_rows = raw_k * sk_scale[:, None]
@@ -561,7 +558,168 @@ def gdn_chain_verify_kernel(
             b_g,
             mask=valid & live_slot & (i_v == 0),
         )
-    tl.store(p_o, b_oT.to(p_o.dtype.element_ty), mask=out_mask)
+    tl.store(p_o, b_oT.to(p_o.dtype.element_ty), mask=mask_v[:, None] & write[None, :])
+
+
+# Gates are projection views: unspecialized, so dense warm gates compile what any layout runs.
+@triton.jit(
+    do_not_specialize=[
+        "T",
+        "stride_a_t",
+        "stride_b_t",
+        "record_slot_stride",
+        "record_slot_count",
+    ],
+    do_not_specialize_on_alignment=["a", "b"],
+)
+def gdn_chain_verify_kernel(
+    q,
+    k,
+    v,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    o,
+    h0,
+    h0_indices,
+    ancestors,
+    replay,
+    records,
+    record_slots,
+    previous_rows,
+    previous_lengths,
+    record_slot_stride,
+    record_slot_count,
+    scale,
+    T,
+    stride_q_t,
+    stride_k_t,
+    stride_v_t,
+    stride_a_t,
+    stride_b_t,
+    stride_h0,
+    h0_desc,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    BS: tl.constexpr,
+    LOG2_BS: tl.constexpr,
+    WINDOW_DOT_MIN_K: tl.constexpr,
+    BK: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+    TREE_BLOCK: tl.constexpr,
+    HAS_REPLAY: tl.constexpr,
+    HAS_RETAINED: tl.constexpr,
+    USE_TMA_STATE: tl.constexpr,
+    MULTI_TILE_HISTORY: tl.constexpr,
+):
+    """Chain verify of ``T <= BS`` request-major rows per request from the K-last pool ``h0``."""
+    buffers = (q, k, v, a, b, A_log, dt_bias, o, h0, h0_indices, replay)
+    strides = (stride_q_t, stride_k_t, stride_v_t, stride_a_t, stride_b_t, stride_h0)
+    history = (
+        records,
+        record_slots,
+        previous_rows,
+        previous_lengths,
+        record_slot_stride,
+        record_slot_count,
+    )
+    if TREE_BLOCK:
+        request_leaf = tl.program_id(1)
+        i_n = (request_leaf // T).to(tl.int64)
+        leaf = request_leaf % T
+        tree_nodes = tl.arange(0, TREE_BLOCK)
+        masks = tl.load(ancestors + i_n * T + tree_nodes, mask=tree_nodes < T, other=0)
+        bit = tl.full([TREE_BLOCK], 1, tl.int64) << tree_nodes.to(tl.int64)
+        paths = (masks[:, None] & bit[None, :]) != 0
+        leaves = tl.sum(paths.to(tl.int32), 0) == 1
+        if tl.sum((leaves & (tree_nodes == leaf)).to(tl.int32), 0) == 0:
+            return
+        # A terminal path uses exactly the row order of a standalone chain.
+        # The first descendant leaf writes a shared ancestor, once.
+        owners = tl.min(
+            tl.where(paths & leaves[:, None], tree_nodes[:, None], TREE_BLOCK), 0
+        )
+        path = tl.sum(tl.where(tree_nodes == leaf, masks, 0), 0)
+        present = (path & bit) != 0
+        depths = tl.cumsum(present.to(tl.int32), 0) - 1
+        length = tl.sum(present.to(tl.int32), 0)
+        # A real shallow branch and a full-width chain can share one graph, even
+        # on the initial verify before the drafter has built its first tree.
+        for tier in tl.static_range(1 + (TREE_BLOCK > BS)):
+            if TREE_BLOCK <= BS or (length > BS) == (tier > 0):
+                nodes = tl.arange(0, BS << tier)
+                by_depth = present[:, None] & (depths[:, None] == nodes[None, :])
+                rows = i_n * T + tl.sum(tl.where(by_depth, tree_nodes[:, None], 0), 0)
+                valid = nodes < length
+                write = (
+                    tl.sum((by_depth & (owners[:, None] == leaf)).to(tl.int32), 0) != 0
+                )
+                _verify_rows(
+                    buffers,
+                    strides,
+                    history,
+                    h0_desc,
+                    scale,
+                    i_n,
+                    rows,
+                    valid,
+                    write,
+                    BS << tier,
+                    LOG2_BS + tier,
+                    H,
+                    HV,
+                    K,
+                    V,
+                    BV,
+                    WINDOW_DOT_MIN_K,
+                    BK,
+                    USE_QK_L2NORM_IN_KERNEL,
+                    ENABLE_PDL,
+                    TREE_BLOCK,
+                    HAS_REPLAY,
+                    HAS_RETAINED,
+                    USE_TMA_STATE,
+                    MULTI_TILE_HISTORY,
+                )
+    else:
+        nodes = tl.arange(0, BS)
+        i_n = tl.program_id(1).to(tl.int64)
+        valid = nodes < T
+        # Padding aliases row 0; its zero norm nulls it.
+        rows = i_n * T + tl.where(valid, nodes, 0)
+        write = valid
+        _verify_rows(
+            buffers,
+            strides,
+            history,
+            h0_desc,
+            scale,
+            i_n,
+            rows,
+            valid,
+            write,
+            BS,
+            LOG2_BS,
+            H,
+            HV,
+            K,
+            V,
+            BV,
+            WINDOW_DOT_MIN_K,
+            BK,
+            USE_QK_L2NORM_IN_KERNEL,
+            ENABLE_PDL,
+            TREE_BLOCK,
+            HAS_REPLAY,
+            HAS_RETAINED,
+            USE_TMA_STATE,
+            MULTI_TILE_HISTORY,
+        )
 
 
 # Row bucket -> (min_request_heads, block_v, key_splits, warps, stages), measured on Blackwell.
@@ -627,6 +785,8 @@ def launch_gdn_chain_verify(
     scale: float | None,
     use_qk_l2norm: bool,
     retained: GdnRetainedReplay | None,
+    tree_ancestors: torch.Tensor | None,
+    replay_payload: torch.Tensor | None,
 ) -> torch.Tensor:
     """Launch the chain verify; see ``gdn_chain_verify`` for the contract."""
     B, T, H, K = q.shape
@@ -696,13 +856,15 @@ def launch_gdn_chain_verify(
     if initial_state.dtype == torch.float32:
         cfg = dict(block_v=64, nk=K // 16, num_warps=1, num_stages=2)
     else:
-        cfg = gdn_chain_verify_launch(B, HV, T)
+        width = min(T, 4) if tree_ancestors is not None else T
+        cfg = gdn_chain_verify_launch(B, HV, width)
     nk = cfg["nk"]
-    BS = _row_bucket(T)
+    BS = _row_bucket(width)
     # Splitting the 128-wide state improves PPU occupancy for short chains.
     # A 256-wide state benefits from the original larger tile.
     max_block_v = 64 if current_platform().is_ppu and V == 128 and BS == 4 else V
     BV = min(cfg["block_v"], max_block_v)
+    programs = B * T if tree_ancestors is not None else B
     o = q.new_empty(B, T, HV, V)
     if B == 0:
         return o
@@ -755,6 +917,8 @@ def launch_gdn_chain_verify(
         o,
         initial_state,
         initial_state_indices,
+        o if tree_ancestors is None else tree_ancestors,
+        o if replay_payload is None else replay_payload,
         None if retained is None else retained.records,
         None if retained is None else retained.slots,
         None if retained is None else retained.previous_rows,
@@ -771,6 +935,8 @@ def launch_gdn_chain_verify(
         initial_state.stride(0),
     )
     common = dict(
+        TREE_BLOCK=0 if tree_ancestors is None else triton.next_power_of_2(T),
+        HAS_REPLAY=replay_payload is not None,
         H=H,
         HV=HV,
         K=K,
@@ -794,8 +960,8 @@ def launch_gdn_chain_verify(
             max(1, triton.cdiv(min_heads, HV))
             for min_heads, *_ in _CHAIN_VERIFY_LAUNCH_TIERS[BS]
         }
-        for batch in gdn_chain_verify_warm_batch_sizes(sorted(batches), HV, T):
-            warm_cfg = gdn_chain_verify_launch(batch, HV, T)
+        for batch in gdn_chain_verify_warm_batch_sizes(sorted(batches), HV, width):
+            warm_cfg = gdn_chain_verify_launch(batch, HV, width)
             warm_bv = min(warm_cfg["block_v"], max_block_v)
             gdn_chain_verify_kernel.warmup(
                 *args,
@@ -805,9 +971,9 @@ def launch_gdn_chain_verify(
                 BK=K // warm_cfg["nk"],
                 num_warps=warm_cfg["num_warps"],
                 num_stages=warm_cfg["num_stages"],
-                grid=(triton.cdiv(V, warm_bv), B, HV),
+                grid=(triton.cdiv(V, warm_bv), programs, HV),
             )
-    gdn_chain_verify_kernel[(triton.cdiv(V, BV), B, HV)](
+    gdn_chain_verify_kernel[(triton.cdiv(V, BV), programs, HV)](
         *args,
         state_descriptor(BV, K // nk),
         **common,

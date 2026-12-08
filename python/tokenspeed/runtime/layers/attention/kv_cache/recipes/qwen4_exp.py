@@ -428,7 +428,21 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         # Each layer also keeps an int64 destination element stride.
         ple_commit_bytes = num_ple_layers * (2 * self.attn_config.max_bs + 1) * 8
         return (
-            verify_bytes + ple_commit_bytes + self._qsa_staging_bytes() + scratch_bytes
+            verify_bytes + ple_commit_bytes + self._qsa_staging_bytes() + self._qsa_tree_lane_bytes() + scratch_bytes
+        )
+
+    def _qsa_tree_lane_bytes(self):
+        k = self.attn_config.speculative_eagle_topk
+        if k <= 1:
+            return 0
+        slots = (
+            self.attn_config.max_bs * (self.attn_config.speculative_num_steps - 1) * k
+        )
+        raw_bytes = torch.empty((), dtype=self.attn_config.dtype).element_size()
+        return slots * sum(
+            dim * (raw_bytes + 2) + 3 * 8
+            for layer, dim in self._qsa_layers
+            if layer >= self.num_target_layers
         )
 
     def _qsa_staging_bytes(self) -> int:
@@ -450,6 +464,11 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         key_bytes = len(layers) * capacity * width * index_dim * dtype_bytes
         shared_bytes = capacity * width * (3 + 1 + 1) * 8
         address_bytes = len(layers) * 2 * 8
+        # Trees keep a private BF16 compressed key per speculative node.
+        if self.attn_config.speculative_eagle_topk > 1:
+            key_bytes += len(layers) * capacity * width * index_dim * 2
+            shared_bytes += capacity * width * 8
+            address_bytes += len(layers) * 8
         return key_bytes + shared_bytes + address_bytes
 
     @override

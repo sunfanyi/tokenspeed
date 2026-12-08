@@ -39,6 +39,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.ops.attention.qsa.metadata import PackedQSASlots
 from tokenspeed_kernel.thirdparty.sail_attention import available, qsa_attention
 
 
@@ -142,7 +143,7 @@ _CAPABILITY = CapabilityRequirement(
     ),
     traits={**_COMMON_TRAITS, "unscaled_kv": frozenset({True})},
     availability=available,
-    features={"cuda_graph"},
+    features={"cuda_graph", "packed_qsa_slots"},
     priority=Priority.PERFORMANT,
 )
 def ppu_flash_attention_qsa(
@@ -157,6 +158,7 @@ def ppu_flash_attention_qsa(
     k_scale: float | None,
     v_scale: float | None,
     q_scale: float | None = None,
+    packed_slots: PackedQSASlots | None = None,
 ) -> torch.Tensor:
     """Run SDK QSA on independent query rows, including compact MTP rows.
 
@@ -172,6 +174,19 @@ def ppu_flash_attention_qsa(
     if rows == 0 or width == 0:
         dtype = torch.bfloat16 if q.dtype is torch.float8_e4m3fn else q.dtype
         return torch.zeros_like(q, dtype=dtype)
+    if packed_slots is not None:
+        return qsa_attention(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            packed_slots.counts,
+            scale=scale,
+            cu_seqlens_q=packed_slots.cu_seqlens_q,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+        )
     slots = torch.empty((rows, width), device=q.device, dtype=torch.int32)
     counts = torch.empty(rows, device=q.device, dtype=torch.int32)
     cu_seqlens_q = torch.empty(rows + 1, device=q.device, dtype=torch.int32)

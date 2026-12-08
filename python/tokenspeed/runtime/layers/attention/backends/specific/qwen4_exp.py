@@ -30,6 +30,7 @@ from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 
 if TYPE_CHECKING:
@@ -170,6 +171,10 @@ class Qwen4ExpBackend(AttentionBackend):
         return self.indexer_backend.decode_graph_replay_variant(
             variant, bs, query_tokens
         )
+
+    def tree_support(self) -> TreeSupport:
+        # Each child declares the capabilities of the cache fields it owns.
+        return TreeSupport(verify_blocker=None, draft_blocker=None)
 
     @property
     def cache_consumer_attn_kinds(self) -> frozenset[str]:
@@ -399,10 +404,12 @@ class Qwen4ExpBackend(AttentionBackend):
             accepted_lengths, num_extends=num_extends, accepted_path=accepted_path
         )
         if num_extends == 0 and self.ple_backend is not None:
-            self.ple_backend.commit_verified_state(accepted_lengths)
+            self.ple_backend.commit_verified_state(
+                accepted_lengths, accepted_path=accepted_path
+            )
         if self.indexer_backend is not None:
             self.indexer_backend.commit_after_mtp_verify(
-                accepted_lengths, num_extends=num_extends
+                accepted_lengths, num_extends=num_extends, accepted_path=accepted_path
             )
 
 

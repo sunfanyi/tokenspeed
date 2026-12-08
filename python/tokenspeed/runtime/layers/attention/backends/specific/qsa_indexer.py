@@ -45,7 +45,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
     GroupTableStacks,
 )
-from tokenspeed.runtime.layers.attention.backends.support import CudaGraphSupport
+from tokenspeed.runtime.layers.attention.backends.support import (
+    CudaGraphSupport,
+    TreeSupport,
+)
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -54,6 +57,9 @@ from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+    qsa_compressed_field,
+    qsa_raw_key_field,
+    qsa_rope_position_field,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     cache_field_layer_id,
@@ -126,6 +132,8 @@ class QSAIndexerBackend(AttentionBackend):
     def __init__(self, config: AttnConfig, full_attn_backend: CacheGroupRouter) -> None:
         super().__init__(config, config.component(SoftmaxAttnConfig))
         self._config = config
+        self.tree_verify = self.tree_draft = None
+        self._tree_lane_buffers = {}
         self.full_attn_backend = full_attn_backend
         self.max_context_len = int(config.context_len)
         self._table_specs: tuple[GroupTableSpec, ...] = ()
@@ -140,6 +148,50 @@ class QSAIndexerBackend(AttentionBackend):
         self._topk_plans: dict[tuple[int, int, int], QSATopKAutoPlan | None] = {}
         self._qsa_config = config.component(QSAConfig)
         self._capture_graph_variant: str | None = None
+
+    def preallocate_tree_lanes(self, max_bs: int, width: int) -> int:
+        """Persistent per-layer state for a drafting round; every lane has its own key."""
+        pool = self.cache_pool
+        for field in pool.arena.plan.fields:
+            if not field.field_id.endswith(".qsa.raw_key"):
+                continue
+            layer = cache_field_layer_id(field.field_id)
+            if layer not in pool.field_layer_range or layer in self._tree_lane_buffers:
+                continue
+            raw = pool.arena.field(qsa_raw_key_field(layer))
+            rope = pool.arena.field(qsa_rope_position_field(layer))
+            comp = pool.arena.field(qsa_compressed_field(layer))
+            slots = max_bs * width
+            self._tree_lane_buffers[layer] = (
+                torch.empty(
+                    (slots, *raw.shape[2:]), device=raw.device, dtype=self._config.dtype
+                ),
+                rope.new_empty((slots, 3)),
+                comp.new_empty((slots, comp.shape[-1])),
+            )
+        return sum(
+            t.nbytes for buffers in self._tree_lane_buffers.values() for t in buffers
+        )
+
+    def tree_lane_buffers(
+        self, layer_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._tree_lane_buffers[self.cache_pool._field_layer_id(layer_id)]
+
+    def tree_support(self) -> TreeSupport:
+        return TreeSupport(None, None)
+
+    def bind_tree_verify(self, inputs):
+        self.tree_verify = inputs
+
+    def bind_tree_draft(self, inputs):
+        self.tree_draft = inputs
+
+    def tree_boundary_keys(self, layer_id: int, bs: int) -> torch.Tensor:
+        return self._verify_state.boundary_keys(layer_id, bs)
+
+    def tree_qsa_locs(self, bs: int) -> torch.Tensor:
+        return self._verify_state.tree_qsa_locs(bs)
 
     def _table_specs_for(self, cache_pool: CachePool) -> tuple[GroupTableSpec, ...]:
         """Validate this view's indexer groups without publishing any state."""
@@ -292,12 +344,12 @@ class QSAIndexerBackend(AttentionBackend):
         return self._verify_state.verify_staging_buffers(layer_id, bs)
 
     def commit_after_mtp_verify(
-        self, accepted_lengths: torch.Tensor, *, num_extends: int
+        self, accepted_lengths: torch.Tensor, *, num_extends: int, accepted_path=None
     ) -> None:
         """Commit accepted decode rows, excluding the leading extend requests."""
         if self._verify_state is not None:
             self._verify_state.commit_after_mtp_verify(
-                accepted_lengths, num_extends=num_extends
+                accepted_lengths, num_extends=num_extends, accepted_path=accepted_path
             )
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
