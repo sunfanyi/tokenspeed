@@ -51,14 +51,21 @@ from tokenspeed_kernel.thirdparty.sail_attention import available, qsa_attention
         "cache_slots",
     ],
 )
-def _compact_slots_kernel(
+def _prepare_qsa_metadata_kernel(
     selected,
     slots,
     counts,
+    cu_seqlens_q,
+    q_descale,
+    k_descale,
+    v_descale,
     width,
     stride_row,
     stride_column,
     cache_slots,
+    k_scale,
+    v_scale,
+    KV_HEADS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -72,6 +79,16 @@ def _compact_slots_kernel(
     destination = tl.cumsum(valid.to(tl.int32)) - 1
     tl.store(slots + row * width + destination, indices.to(tl.int32), valid)
     tl.store(counts + row, tl.sum(valid.to(tl.int32)))
+    tl.store(cu_seqlens_q + row, row)
+    if row == 0:
+        rows = tl.num_programs(0).to(tl.int64)
+        tl.store(cu_seqlens_q + rows, rows)
+    if q_descale is not None:
+        heads = tl.arange(0, triton.next_power_of_2(KV_HEADS))
+        offsets = row * KV_HEADS + heads
+        tl.store(q_descale + offsets, 1.0, heads < KV_HEADS)
+        tl.store(k_descale + offsets, k_scale, heads < KV_HEADS)
+        tl.store(v_descale + offsets, v_scale, heads < KV_HEADS)
 
 
 _COMMON_TRAITS = {
@@ -157,14 +174,29 @@ def ppu_flash_attention_qsa(
         return torch.zeros_like(q, dtype=dtype)
     slots = torch.empty((rows, width), device=q.device, dtype=torch.int32)
     counts = torch.empty(rows, device=q.device, dtype=torch.int32)
-    _compact_slots_kernel[(rows,)](
+    cu_seqlens_q = torch.empty(rows + 1, device=q.device, dtype=torch.int32)
+    kv_heads = k_cache.shape[1]
+    if k_cache.dtype == torch.float8_e4m3fn:
+        q_descale = torch.empty((rows, kv_heads), device=q.device, dtype=torch.float32)
+        k_descale = torch.empty_like(q_descale)
+        v_descale = torch.empty_like(q_descale)
+    else:
+        q_descale = k_descale = v_descale = None
+    _prepare_qsa_metadata_kernel[(rows,)](
         selected_slots,
         slots,
         counts,
+        cu_seqlens_q,
+        q_descale,
+        k_descale,
+        v_descale,
         width,
         selected_slots.stride(0),
         selected_slots.stride(1),
         k_cache.shape[0],
+        1.0 if k_scale is None else k_scale,
+        1.0 if v_scale is None else v_scale,
+        KV_HEADS=kv_heads,
         BLOCK=triton.next_power_of_2(width),
         num_warps=4,
     )
@@ -175,8 +207,10 @@ def ppu_flash_attention_qsa(
         slots,
         counts,
         scale=scale,
-        k_scale=k_scale,
-        v_scale=v_scale,
+        cu_seqlens_q=cu_seqlens_q,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
     )
 
 

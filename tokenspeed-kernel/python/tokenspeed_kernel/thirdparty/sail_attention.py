@@ -38,33 +38,28 @@ def qsa_attention(
     counts: torch.Tensor,
     *,
     scale: float,
-    k_scale: float | None,
-    v_scale: float | None,
+    cu_seqlens_q: torch.Tensor,
+    q_descale: torch.Tensor | None,
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
 ) -> torch.Tensor:
     """Attend each query's compact physical slots with the SDK's QSA extension."""
     from flash_attn_interface import flash_attn_with_kvcache
 
-    rows, kv_heads = q.shape[0], k_cache.shape[1]
+    kv_heads = k_cache.shape[1]
     # Match SAIL's 64-slot pages when possible; page size one also represents
     # a flat cache whose capacity is not page-aligned, without copying it.
     page_size = 64 if k_cache.shape[0] % 64 == 0 else 1
     fp8 = k_cache.dtype == torch.float8_e4m3fn
     # The native FP8 path consumes FP8 Q as well as K/V, matching SAIL QSA.
     query = q.to(torch.float8_e4m3fn).contiguous() if fp8 else q.contiguous()
-    cu = torch.arange(rows + 1, device=q.device, dtype=torch.int32)
-    if fp8:
-        q_descale = torch.ones((rows, kv_heads), device=q.device, dtype=torch.float32)
-        k_descale = torch.full_like(q_descale, 1.0 if k_scale is None else k_scale)
-        v_descale = torch.full_like(q_descale, 1.0 if v_scale is None else v_scale)
-    else:
-        q_descale = k_descale = v_descale = None
     return flash_attn_with_kvcache(
         query,
         k_cache.view(-1, page_size, kv_heads, k_cache.shape[-1]),
         v_cache.view(-1, page_size, kv_heads, v_cache.shape[-1]),
         cache_seqlens=counts,
         page_table=slots.unsqueeze(1),
-        cu_seqlens_q=cu,
+        cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=1,
         max_seqlen_k=slots.shape[1],
         softmax_scale=scale,

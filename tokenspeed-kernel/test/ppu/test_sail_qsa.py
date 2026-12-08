@@ -29,7 +29,7 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_sparse_attention,
     select_qsa_sparse_attention_kernel,
 )
-from tokenspeed_kernel.ops.attention.qsa.ppu import _compact_slots_kernel
+from tokenspeed_kernel.ops.attention.qsa.ppu import _prepare_qsa_metadata_kernel
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
@@ -168,7 +168,7 @@ def test_sail_qsa_dynamic_rows_reuse_and_release():
         ):
             q, k, v, slots = _inputs(dtype, 33, 6, 1, 65, strided)
             _run(q[:1], k, v, slots[:1], 1)
-            with assert_no_triton_compile(_compact_slots_kernel):
+            with assert_no_triton_compile(_prepare_qsa_metadata_kernel):
                 for rows in (2, 7, 16, 17, 33):
                     _run(q[:rows], k, v, slots[:rows], 1)
             graph = torch.cuda.CUDAGraph()
