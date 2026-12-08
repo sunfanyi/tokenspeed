@@ -33,6 +33,7 @@ from tokenspeed_kernel.selection import kernel_override
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.paged.qsa import QSAAttnBackend
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import Qwen4ExpBackend
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
@@ -45,7 +46,9 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 BF16, FP8 = torch.bfloat16, torch.float8_e4m3fn
 
 
-def _backend(backend_type: type[MHAAttnBackend], kv_cache_dtype: torch.dtype):
+def _backend(
+    backend_type: type[MHAAttnBackend], kv_cache_dtype: torch.dtype, *, is_draft=False
+):
     spec = MHAConfig(
         backend_name="mha",
         num_attention_heads=8,
@@ -62,11 +65,14 @@ def _backend(backend_type: type[MHAAttnBackend], kv_cache_dtype: torch.dtype):
         max_bs=4,
         max_resident_requests=4,
         speculative_num_draft_tokens=1,
-        is_draft=False,
+        is_draft=is_draft,
         draft_block_decode=False,
         components=(spec,),
     )
-    return backend_type(config, spec, kernel_page_size=16)
+    backend = backend_type(config, spec, kernel_page_size=16)
+    if isinstance(backend, QSAAttnBackend):
+        return Qwen4ExpBackend(config, backend, None, None)
+    return backend
 
 
 @pytest.mark.parametrize(
@@ -89,13 +95,14 @@ def test_decode_over_an_fp8_cache_reads_fp8_queries(kv_cache_dtype, mode, expect
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
+@pytest.mark.parametrize("is_draft", [False, True])
 @pytest.mark.parametrize(
     "dim,reader",
     [(64, None), (256, None), (256, "triton"), (256, "triton_qsa_sparse_attention")],
 )
-def test_only_the_sail_sparse_prefill_reader_requests_fp8(dim, reader):
+def test_only_the_sail_sparse_reader_requests_fp8(dim, reader, is_draft):
     layer = PagedAttention(8, dim, dim**-0.5, 2, 0, rotary_emb=None, qk_norm=None)
-    backend = _backend(QSAAttnBackend, FP8)
+    backend = _backend(QSAAttnBackend, FP8, is_draft=is_draft)
     cache = torch.empty(8, 2, dim, device="cuda", dtype=FP8)
     target = HeadKVCache(cache, cache, None, torch.arange(2, device=cache.device))
     override = (
@@ -109,12 +116,8 @@ def test_only_the_sail_sparse_prefill_reader_requests_fp8(dim, reader):
             if current_platform().is_ppu and dim == 256 and reader is None
             else BF16
         )
-        assert (
-            backend.query_dtype(layer, ForwardMode.EXTEND, BF16, sparse_cache=target)
-            is expected
-        )
-        assert backend.query_dtype(layer, ForwardMode.EXTEND, BF16) is BF16
-        assert (
-            backend.query_dtype(layer, ForwardMode.DECODE, BF16, sparse_cache=target)
-            is BF16
-        )
+        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE, ForwardMode.MIXED):
+            assert (
+                backend.query_dtype(layer, mode, BF16, sparse_cache=target) is expected
+            )
+            assert backend.query_dtype(layer, mode, BF16) is BF16

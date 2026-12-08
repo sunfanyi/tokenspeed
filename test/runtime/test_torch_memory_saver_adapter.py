@@ -3183,6 +3183,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
@@ -3199,7 +3200,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.memory_saver_adapter = saver
     # The target backend is bound before sampled drafting during real init.
-    executor.attn_backend = make_target_backend(torch.bfloat16)
+    executor.attn_backend = make_target_backend(MHAAttnBackend, torch.bfloat16)
 
     with saver.named_region("runtime_states"):
         executor.runtime_states = RuntimeStates(

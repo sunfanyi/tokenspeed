@@ -32,7 +32,7 @@ from tokenspeed_kernel.ops.attention.prologue import (
     gqa_prologue,
 )
 from tokenspeed_kernel.ops.attention.qsa import (
-    qsa_prefill_query_dtype,
+    qsa_query_dtype,
     qsa_sparse_attention,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
@@ -131,6 +131,9 @@ def test_sail_accepts_prequantized_q(rows, width):
 
 @pytest.mark.parametrize("warming", [False, True])
 @pytest.mark.parametrize(
+    "query_width,narrow", [(None, False), (1, False), (4, False), (1, True)]
+)
+@pytest.mark.parametrize(
     "dim,solution,override,producer,stored",
     [
         (256, None, None, None, torch.float8_e4m3fn),
@@ -141,9 +144,9 @@ def test_sail_accepts_prequantized_q(rows, width):
     ],
 )
 def test_producer_preserves_the_selected_readers_input(
-    dim, solution, override, producer, stored, warming
+    dim, solution, override, producer, stored, warming, query_width, narrow
 ):
-    rows, heads, kv_heads = 5, 4, 2
+    rows, heads, kv_heads = 8, 4, 2
     torch.manual_seed(1127)
     q, k, v = [
         torch.randn(rows, num_heads * dim, device="cuda", dtype=torch.bfloat16)
@@ -155,9 +158,18 @@ def test_producer_preserves_the_selected_readers_input(
     ]
     target = HeadKVCache(keys, values, None, torch.arange(2, 2 + rows, device=q.device))
     slots = torch.randint(1, 64, (rows, 11), device=q.device, dtype=torch.int32)
+    # The first draft step writes the full verify span, then gathers accepted rows.
+    gather = torch.tensor([3, 7], device=q.device) if narrow else None
     with kernel_warmup(enabled=warming):
-        wanted = qsa_prefill_query_dtype(
-            q.dtype, heads, dim, keys, values, solution=solution, override=override
+        wanted = qsa_query_dtype(
+            q.dtype,
+            heads,
+            dim,
+            keys,
+            values,
+            is_decode=query_width is not None,
+            solution=solution,
+            override=override,
         )
 
         def attend(query_dtype):
@@ -169,18 +181,22 @@ def test_producer_preserves_the_selected_readers_input(
                 rotary=None,
                 cache=target,
                 query_dtype=query_dtype,
-                return_kv=True,
+                return_kv=query_width is None,
                 solution=producer,
                 override=None,
             )
             query = result.q.reshape(rows, heads, dim)
+            selected = slots
+            if gather is not None:
+                query = query.index_select(0, gather)
+                selected = slots.index_select(0, gather)
             return query.dtype, qsa_sparse_attention(
                 query,
                 keys,
                 values,
-                slots,
+                selected,
                 scale=dim**-0.5,
-                max_seqlen_q=None,
+                max_seqlen_q=query_width,
                 metadata_capacity_rows=None,
                 q_scale=1.0 if query.dtype == torch.float8_e4m3fn else None,
                 k_scale=1.0,
@@ -192,6 +208,15 @@ def test_producer_preserves_the_selected_readers_input(
 
         query_dtype, actual = attend(wanted)
         _, expected = attend(torch.bfloat16)
+        if query_width is not None and not warming:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                query_dtype, actual = attend(wanted)
+            q.mul_(0.5)
+            if gather is not None:
+                gather.copy_(torch.tensor([1, 4], device=q.device))
+            graph.replay()
+            _, expected = attend(torch.bfloat16)
     assert query_dtype is stored
     assert actual.dtype is expected.dtype is torch.bfloat16
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -238,7 +263,14 @@ def test_ppu_prefill_preserves_explicit_producer_and_reader_errors():
 def test_prefill_misaligned_cache_preserves_bf16_query():
     # Slice within the last axis so the first head starts on an unaligned byte.
     cache = torch.empty((3, 2, 257), dtype=torch.float8_e4m3fn, device="cuda")[:, :, 1:]
-    wanted = qsa_prefill_query_dtype(
-        torch.bfloat16, 4, 256, cache, cache, solution=None, override=None
+    wanted = qsa_query_dtype(
+        torch.bfloat16,
+        4,
+        256,
+        cache,
+        cache,
+        is_decode=False,
+        solution=None,
+        override=None,
     )
     assert wanted is torch.bfloat16

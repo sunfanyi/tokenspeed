@@ -31,7 +31,7 @@ from tokenspeed_kernel.ops.attention.prologue import HeadKVCache, QueryRounding
 from tokenspeed_kernel.ops.attention.qsa import (
     QSASparseMetadata,
     QSAWorkspace,
-    qsa_prefill_query_dtype,
+    qsa_query_dtype,
     qsa_sparse_attention,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -250,19 +250,18 @@ class QSAAttnBackend(MHAAttnBackend):
     ) -> torch.dtype | QueryRounding:
         if (
             sparse_cache is not None
-            and forward_mode.is_extend()
-            and not self.is_draft
             and self.kv_cache_dtype is torch.float8_e4m3fn
             and not self.is_mxfp8
-            and self._bf16_scratch is None
+            and (self._bf16_scratch is None or forward_mode.is_decode())
             and activation is torch.bfloat16
         ):
-            return qsa_prefill_query_dtype(
+            return qsa_query_dtype(
                 activation,
                 layer.tp_q_head_num,
                 layer.head_dim,
                 sparse_cache.k_cache,
                 sparse_cache.v_cache,
+                is_decode=forward_mode.is_decode(),
                 solution=None,
                 override=None,
             )

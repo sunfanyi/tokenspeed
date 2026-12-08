@@ -306,7 +306,7 @@ class Qwen4ExpBackend(AttentionBackend):
         return self.attention_backend.supports_narrowed_draft_decode(forward_mode)
 
     def query_dtype(self, layer, forward_mode, activation, *, sparse_cache=None):
-        if forward_mode.is_extend():
+        if sparse_cache is not None:
             return self.attention_backend.query_dtype(
                 layer, forward_mode, activation, sparse_cache=sparse_cache
             )
