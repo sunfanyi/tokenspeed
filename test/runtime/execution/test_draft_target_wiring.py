@@ -801,6 +801,7 @@ def test_multi_depth_mtp_refuses_draft_trees():
 def test_eagle_tree_drafting_ranks_full_vocab_logits():
     """A fused distributed argmax would leave each TP rank only its vocab shard."""
     from tokenspeed.runtime.execution.tree_spec import TreeSpecConfig
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 
     drafter = mock.MagicMock(spec=Eagle)
     drafter.draft_reads_token_history = False
@@ -821,10 +822,10 @@ def test_eagle_tree_drafting_ranks_full_vocab_logits():
     Eagle.bind_tree(drafter, tree_spec)
 
     assert processor.do_argmax is False
-    full = SimpleNamespace(next_token_logits=torch.randn(2, 50, device="cuda"))
+    full = LogitsProcessorOutput(next_token_logits=torch.randn(2, 50, device="cuda"))
     scores, tokens = Eagle._score_candidates(drafter, full)
     assert scores.shape == tokens.shape == (2, 2)
-    shard = SimpleNamespace(next_token_logits=torch.zeros(2, 25))
+    shard = LogitsProcessorOutput(next_token_logits=torch.zeros(2, 25))
     with pytest.raises(RuntimeError, match="ranks all 50 draft tokens"):
         Eagle._score_candidates(drafter, shard)
 

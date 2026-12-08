@@ -53,6 +53,7 @@ from tokenspeed_kernel.ops.sampling.synthetic import (
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
 )
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -76,6 +77,10 @@ __all__ = [
     "blockwise_logprobs",
     "chain_verify_coins",
     "FullVocabTopK",
+    "logprob_topk",
+    "logprob_topk_partials",
+    "logprob_topk_shard_supports",
+    "merge_logprob_topk",
     "prepare_sampling_offsets",
     "sample_synthetic_targets",
     "VOCAB_SHARD_DRAFT_BLOCK",
@@ -361,6 +366,14 @@ def eagle4_candidate_tail(
     kernel(
         cand_logits, cand_tokens, top_k, logits_out, tokens_out, topk_probs, topk_tokens
     )
+
+
+def logprob_topk_shard_supports(dtype: _torch.dtype, columns: int, ranks: int) -> bool:
+    """Whether to merge log-probability summaries for these vocabulary shards.
+
+    The packed reduction accepts any valid shard width and rank count.
+    """
+    return current_platform().is_ppu and dtype in _SUPPORTED_DTYPES
 
 
 # A column rides in the low 15 bits of a selection key next to its value key
@@ -1055,3 +1068,8 @@ import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_shard_draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_topk  # noqa: E402,F401
+from tokenspeed_kernel.ops.sampling.triton.logprob_topk import (  # noqa: E402
+    logprob_topk,
+    logprob_topk_partials,
+    merge_logprob_topk,
+)
