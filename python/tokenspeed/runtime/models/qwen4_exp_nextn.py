@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
 from tokenspeed_kernel.ops.model.qwen4_exp.monokernel.triton import (
     MTP_FUSE_INPUTS_MAX_ROWS,
 )
+from tokenspeed_kernel.ops.sampling import logprob_topk_shard_supports
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
@@ -419,6 +420,14 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
             attn_tp_size=mapping.attn.tp_size,
             dp_lm_head_tp=mapping.attn.has_dp and mapping.lm_head.has_tp,
         )
+
+    def enable_sharded_tree_scoring(self) -> None:
+        """Score raw LM head shards only when no logit transform is needed."""
+        processor = self.logits_processor
+        if processor.logit_scale is None and not processor.final_logit_softcapping:
+            processor.keep_sampled_logits_vocab_sharded(
+                self.lm_head, supports=logprob_topk_shard_supports
+            )
 
     def get_hot_token_id(self):
         return None

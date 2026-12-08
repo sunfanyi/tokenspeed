@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
 from tokenspeed_kernel.ops.metadata import advance_draft_chain_step
-from tokenspeed_kernel.ops.sampling.triton import logprob_topk
+from tokenspeed_kernel.ops.sampling import logprob_topk
 from typing_extensions import override
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
@@ -166,6 +166,13 @@ class PrefillBoundaryDraft(Protocol):
     """A draft with row counts that its extend forward alone does not warm."""
 
     def warmup_prefill_boundaries(self, num_tokens: int) -> None: ...
+
+
+@runtime_checkable
+class ShardedTreeDraft(Protocol):
+    """A draft that can score tree candidates without gathering full logits."""
+
+    def enable_sharded_tree_scoring(self) -> None: ...
 
 
 @runtime_checkable
@@ -341,9 +348,12 @@ class Eagle(HiddenStateDrafter):
             )
         config = tree_spec.config
         max_bs = self.input_buffers.max_bs
-        logits_processor = self.draft_model_runner.model.logits_processor
-        # The fused distributed argmax leaves each TP rank only its vocab shard of the logits.
+        model = self.draft_model_runner.model
+        logits_processor = model.logits_processor
+        # Tree scores need the full distribution, even when computed across shards.
         logits_processor.do_argmax = False
+        if isinstance(model, ShardedTreeDraft):
+            model.enable_sharded_tree_scoring()
         self.tree_vocab_size = (
             self.hot_token_ids.numel()
             if self.hot_token_ids is not None
@@ -827,6 +837,8 @@ class Eagle(HiddenStateDrafter):
         """Each draft row's best K candidates: ``[rows, K]`` log-probabilities
         (best first) and tokens. The one place a drafter decides how the tree
         scores candidates; DraftTree only records and selects."""
+        if logits_output.vocab_shard is not None:
+            return logits_output.vocab_shard.tree_logprob_topk(self.draft_tree.topk)
         logits = logits_output.next_token_logits
         if logits.shape[-1] != self.tree_vocab_size:
             raise RuntimeError(

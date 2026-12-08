@@ -235,7 +235,9 @@ EAGLE-Harness does, for one request where its rounds do not chain on the GPU
 ### The drafter scores, the tree selects
 
 `Eagle._score_candidates` is the one place a drafter decides how to score
-candidates (today `logprob_topk` over the full draft vocabulary). `DraftTree`
+candidates. A draft can rank full rows or exchange each vocabulary shard's
+top candidates and softmax statistics. Both paths normalize over the full
+vocabulary. `DraftTree`
 only records `(scores, tokens)` and selects. A child's score is at most its
 parent's (`draft_tree_expand` clamps child log-probabilities at 0). A new
 drafter changes the scorer, not the tree machinery.

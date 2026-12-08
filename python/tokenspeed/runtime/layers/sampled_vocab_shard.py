@@ -27,6 +27,8 @@ from collections.abc import Callable
 
 import torch
 from tokenspeed_kernel.ops.sampling import (
+    logprob_topk_partials,
+    merge_logprob_topk,
     vocab_shard_logprob_blocks,
     vocab_shard_logprob_layout,
     vocab_shard_logprobs,
@@ -126,6 +128,16 @@ class SampledVocabShard:
         instead of :meth:`top_k`, not after it.
         """
         return self.gather_full(self.logits)
+
+    def tree_logprob_topk(self, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Merge the per-block candidates and denominators from every vocab shard."""
+        staged = logprob_topk_partials(
+            self.logits, k, columns=self.columns, vocab_start=self.vocab_start
+        )
+        rows, width = staged.shape
+        landing = staged.new_empty((self.tp_size * rows, width))
+        gathered = gather_topk_pairs(staged, landing, self.tp_size, self.tp_group)
+        return merge_logprob_topk(gathered, k)
 
     def top_k(
         self,
