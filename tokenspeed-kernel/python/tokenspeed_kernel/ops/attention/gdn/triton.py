@@ -2155,6 +2155,17 @@ def triton_gdn_retained_conv_writeback(
     )
 
 
+@gluon.jit
+def _replay_nodes(path, request, offsets, length, row_stride, col_stride):
+    if path is not None:
+        offsets = gl.load(
+            path + request.to(gl.int64) * row_stride + offsets * col_stride,
+            mask=offsets < length,
+            other=0,
+        )
+    return offsets.to(gl.int64)
+
+
 @gluon.jit(
     do_not_specialize=[
         "B",
@@ -2174,6 +2185,9 @@ def _gdn_replay_commit_kernel(
     accepted_length,
     selected_requests,
     decay_lower_bound,
+    accepted_path,
+    path_stride_b,
+    path_stride_t,
     B,
     T,
     PAYLOAD_LAYER_STRIDE,
@@ -2358,11 +2372,15 @@ def _gdn_replay_commit_kernel(
         )
         for start in range(0, steps, TOKENS_PER_CHUNK):
             key_tokens = start + key_nodes
-            key_rows = payload + request_base + key_tokens.to(gl.int64) * payload_width
-            value_tokens = start + value_nodes
-            value_rows = (
-                payload + request_base + value_tokens.to(gl.int64) * payload_width
+            key_ids = _replay_nodes(
+                accepted_path, i_n, key_tokens, steps, path_stride_b, path_stride_t
             )
+            key_rows = payload + request_base + key_ids * payload_width
+            value_tokens = start + value_nodes
+            value_ids = _replay_nodes(
+                accepted_path, i_n, value_tokens, steps, path_stride_b, path_stride_t
+            )
+            value_rows = payload + request_base + value_ids * payload_width
             raw_a = gl.load(
                 key_rows + key_width + value_width + i_hv,
                 mask=key_tokens < steps,
@@ -2559,6 +2577,9 @@ def _gdn_replay_commit_ring_kernel(
     write_indices,
     accepted_length,
     selected_requests,
+    accepted_path,
+    path_stride_b,
+    path_stride_t,
     B,
     T,
     PAYLOAD_LAYER_STRIDE,
@@ -2649,10 +2670,13 @@ def _gdn_replay_commit_ring_kernel(
         p_rows = gl.multiple_of(payload + request_base, 16)
         t_v = gl.arange(0, TOKENS_PER_CHUNK, layout=gl.SliceLayout(1, vcopy_layout))
         c_vv = gl.arange(0, BV, layout=gl.SliceLayout(0, vcopy_layout))
+        value_ids = _replay_nodes(
+            accepted_path, i_n, t_v, steps, path_stride_b, path_stride_t
+        )
         for jt in gl.static_range(TILES):
             src = (
                 p_rows
-                + t_v.to(gl.int64)[:, None] * payload_width
+                + value_ids[:, None] * payload_width
                 + key_width
                 + (first_hv + jt // NV) * V
                 + (jt % NV) * BV
@@ -2677,7 +2701,7 @@ def _gdn_replay_commit_ring_kernel(
                 )
             gl.nvidia.ampere.async_copy.commit_group()
 
-        if not IS_PPU:
+        if not IS_PPU and accepted_path is None:
             # Warm L1 with the gate rows the per-tile loads below read.
             pf_layout: gl.constexpr = gl.BlockedLayout(
                 [1], [WARP_SIZE], [gl.num_warps()], [0]
@@ -2713,7 +2737,10 @@ def _gdn_replay_commit_ring_kernel(
         key_nodes = gl.arange(0, TOKENS_PER_CHUNK, layout=gl.SliceLayout(1, key_layout))
         keys = gl.arange(0, BK, layout=gl.SliceLayout(0, key_layout))
         key_tokens = key_nodes
-        key_rows = payload + request_base + key_tokens.to(gl.int64) * payload_width
+        key_ids = _replay_nodes(
+            accepted_path, i_n, key_tokens, steps, path_stride_b, path_stride_t
+        )
+        key_rows = payload + request_base + key_ids * payload_width
         keys_raw = gl.load(
             key_rows[:, None] + i_h * K + keys[None, :],
             mask=(key_tokens < steps)[:, None] & (keys < K)[None, :],
@@ -2867,6 +2894,7 @@ def triton_gdn_replay_commit(
     read_indices: torch.Tensor,
     write_indices: torch.Tensor,
     accepted_length: torch.Tensor,
+    accepted_path: torch.Tensor | None = None,
     request_mask: torch.Tensor | None,
     request_workspace: torch.Tensor | None,
     selected_requests: torch.Tensor | None,
@@ -2894,6 +2922,7 @@ def triton_gdn_replay_commit(
         write_indices: Accepted-state destination pages shaped ``[L, B]``.
         accepted_length: Number of verified tokens to replay per request,
             shaped ``[B]`` and bounded by ``T``.
+        accepted_path: Optional accepted node indices in replay order.
         request_mask: Device bool [B] selection, or None for every request.
         request_workspace: Optional device int32 [B+1] compaction scratch.
         selected_requests: Optional precompacted row indices, followed by
@@ -2927,6 +2956,7 @@ def triton_gdn_replay_commit(
             BLOCK=128,
             num_warps=4,
         )
+    path_strides = (0, 0) if accepted_path is None else accepted_path.stride()
     if (
         num_householder == 1
         and decay_lower_bound is None
@@ -2963,6 +2993,8 @@ def triton_gdn_replay_commit(
             write_indices,
             accepted_length,
             selected_requests,
+            accepted_path,
+            *path_strides,
             accepted_length.numel(),
             draft_token_num,
             payload.stride(0),
@@ -3028,6 +3060,9 @@ def triton_gdn_replay_commit(
         decay_lower_bound=(
             0.0 if decay_lower_bound is None else float(decay_lower_bound)
         ),
+        accepted_path=accepted_path,
+        path_stride_b=path_strides[0],
+        path_stride_t=path_strides[1],
         B=batch_size,
         T=draft_token_num,
         PAYLOAD_LAYER_STRIDE=payload.stride(0),

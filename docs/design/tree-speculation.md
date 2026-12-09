@@ -140,6 +140,10 @@ the chunked form of the delta rule, every node at once with the ancestor mask
 in place of the causal one, and keeps no node states; it also writes each
 node's replay payload row (`[k | v | a | b]`) as it reads them, so that verify
 skips the q/k/v split.
+On PPU, supported short BF16 trees (2–7 nodes) verify each terminal path
+against the committed state. Bitwise unions of the ancestor masks identify
+terminal paths and assign each shared node's output and replay row to its
+first descendant leaf. GDN keeps the same per-path accumulation order.
 
 On supported NVIDIA geometry, the kernel registry prefers the CuTe DSL WY leaf
 for short chains and 8–16-node output-only trees. Head dimensions, token count,
@@ -167,11 +171,10 @@ the next node) goes to one workspace shared by all layers
 (`gdn_decode_mtp(intermediate_states_buffer=...)`, one layer's worth per node),
 and a branch reloads its parent from there. Mamba2 has no such workspace: its
 elementwise update lets a branch replay the parent's ancestors over the read
-state, cheaper than storing and reloading a 4 MiB state. The commit packs the
-accepted path's replay payload rows to the window's front (`compact_window_rows`)
-and replays them like a chain (`gdn_replay_commit`, or `mamba2_replay_commit` for
-Mamba2). With `--disable-replay-ssm`, or where the replay kernel is
-unsupported, the per-node staged path remains.
+state, cheaper than storing and reloading a 4 MiB state. GDN passes the accepted
+node IDs to `gdn_replay_commit`, which reads the original payload in path order.
+Mamba2 packs those rows with `compact_window_rows` before `mamba2_replay_commit`. With `--disable-replay-ssm`,
+or where the replay kernel is unsupported, the per-node staged path above remains.
 
 KV compaction covers the attention layers only (`history_group_by_layer`, read
 by the router from its bound pool) and moves each physical region once per

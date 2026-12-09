@@ -75,7 +75,6 @@ from tokenspeed_kernel.ops.conv import (
     causal_conv1d_update,
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
-    compact_window_rows,
     copy_state_rows,
     state_verify_commit_rows,
     store_state_rows,
@@ -351,6 +350,7 @@ class MambaAttnBackend(AttentionBackend):
     _decode_packed_qkv_views: bool = False
     # Whether the family's chunked tree verify scan fills the ReplaySSM payload.
     _verify_scan_writes_replay: bool = False
+    _replay_needs_compact_payload: bool = False
     # Whether the family's prefill scan stores in-forward State checkpoints
     # (SchedulerConfig::state_checkpoint_in_forward).
     _stores_in_forward_state_checkpoints: bool = False
@@ -709,7 +709,7 @@ class MambaAttnBackend(AttentionBackend):
                     dtype=ssm.dtype,
                     device=ssm.device,
                 )
-            if self.draft_tree:
+            if self.draft_tree and self._replay_needs_compact_payload:
                 payload = self._gdn_replay.payload
                 self._replay_payload_addresses = torch.tensor(
                     [payload[i].data_ptr() for i in range(payload.shape[0])],
@@ -1060,14 +1060,6 @@ class MambaAttnBackend(AttentionBackend):
         )
         if self.replay_ssm:
             replay = self._gdn_replay
-            if accepted_path is not None:
-                # Replay reads the accepted tokens' payload rows in order from the window's front.
-                compact_window_rows(
-                    self._replay_payload_addresses,
-                    self._replay_payload_rows[: bs * draft_token_num],
-                    accepted_path,
-                    row_bytes=replay.payload.shape[-1] * replay.payload.element_size(),
-                )
             self._replay_commit(
                 replay.payload,
                 replay.parameters,
@@ -1080,6 +1072,7 @@ class MambaAttnBackend(AttentionBackend):
                 .to(torch.int32),
                 write_indices=dst_rows.view(copy_tables["num_layers"], bs),
                 accepted_length=steps,
+                accepted_path=accepted_path,
                 draft_token_num=draft_token_num,
                 geometry=replay.geometry,
                 state_dtype=replay.state_dtype,

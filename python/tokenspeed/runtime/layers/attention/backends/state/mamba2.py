@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.attention.mamba2 import (
     mamba2_state_update,
     mamba2_verify_scan,
 )
+from tokenspeed_kernel.ops.kvcache.triton import compact_window_rows
 
 from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
     CapacityPrefillBackend,
@@ -93,6 +94,7 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
 
     # The conv update and the state update both read the projection view by stride.
     _decode_packed_qkv_views = True
+    _replay_needs_compact_payload = True
     # Chunk plans need only live bounds, so packing would add work to eager forwards.
     _capacity_layout_when_uncaptured = False
 
@@ -324,9 +326,21 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         return out.view(1, seq_len, heads, head_dim)
 
     def _replay_commit(
-        self, payload: torch.Tensor, parameters: torch.Tensor, **tables: Any
+        self,
+        payload: torch.Tensor,
+        parameters: torch.Tensor,
+        *,
+        accepted_path: torch.Tensor | None,
+        **tables: Any,
     ) -> None:
         """Replay the SSD recurrence instead of the gated delta rule."""
+        if accepted_path is not None:
+            compact_window_rows(
+                self._replay_payload_addresses,
+                self._replay_payload_rows[: accepted_path.numel()],
+                accepted_path,
+                row_bytes=payload.shape[-1] * payload.element_size(),
+            )
         mamba2_replay_commit(payload, parameters, **tables)
 
     def _decode_scan(

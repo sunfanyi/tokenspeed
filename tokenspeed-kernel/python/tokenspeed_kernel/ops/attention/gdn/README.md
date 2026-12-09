@@ -400,6 +400,8 @@ must call `clear_chunk_plan_cache()` (`gdn/triton.py`) first;
 `triton_gdn_replay_commit` commits accepted prefixes for all layers in one
 portable Gluon launch. Each CTA owns a layer, request, value head, and V tile.
 Keys and gates are prepared in fixed chunks, with K/V staged in shared memory.
+For a tree the commit reads the original payload rows in accepted-path order.
+For a chain it reads consecutive rows. Both use the same recurrence.
 
 State updates stay in FP32 until the final write, and rejected tokens are
 masked during loading. Aligned state accesses are vectorized, with fallbacks

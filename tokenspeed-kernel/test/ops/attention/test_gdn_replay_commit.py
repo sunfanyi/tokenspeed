@@ -774,6 +774,7 @@ def _replay(
     accepted: torch.Tensor,
     *,
     rows_aligned: bool,
+    accepted_path: torch.Tensor | None = None,
 ) -> None:
     """Pack one layer into the same layer-major API used by the runtime."""
     batch, draft_tokens, num_k_heads, head_k_dim = k.shape
@@ -799,6 +800,7 @@ def _replay(
         read_indices=read.unsqueeze(0),
         write_indices=write.unsqueeze(0),
         accepted_length=accepted,
+        accepted_path=accepted_path,
         draft_token_num=draft_tokens,
         geometry=(num_k_heads, num_v_heads, head_k_dim, head_v_dim),
         state_dtype=pool.dtype,
@@ -809,6 +811,39 @@ def _replay(
         num_householder=1,
         decay_lower_bound=None,
     )
+
+
+@pytest.mark.parametrize("rows_aligned", [True, False])
+def test_replay_reads_tree_nodes_by_path(device, require, rows_aligned):
+    require("attention", "gdn_replay_commit", "triton", torch.bfloat16, "q")
+    k, v, a, b, A, bias, state, read, write, _ = _inputs(
+        device, torch.bfloat16, head_k_dim=128, head_v_dim=128
+    )
+    lengths = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int32)
+    # Noncontiguous path views also occur when slicing a wider verify buffer.
+    path = torch.full((4, 8), -1, device=device, dtype=torch.int32)[:, ::2]
+    path[1, 0] = 0
+    path[2, :2] = torch.tensor([0, 3], device=device)
+    path[3, :3] = torch.tensor([0, 2, 3], device=device)
+    batch = torch.arange(4, device=device)[:, None]
+    packed = [value[batch, path.clamp(min=0).long()] for value in (k, v, a, b)]
+    expected = state.clone()
+    _replay(*packed, A, bias, expected, read, write, lengths, rows_aligned=rows_aligned)
+    _replay(
+        k,
+        v,
+        a,
+        b,
+        A,
+        bias,
+        state,
+        read,
+        write,
+        lengths,
+        rows_aligned=rows_aligned,
+        accepted_path=path,
+    )
+    assert torch.equal(state, expected)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16, torch.float32])

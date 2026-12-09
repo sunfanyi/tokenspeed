@@ -2480,6 +2480,7 @@ def gdn_replay_commit(
     accepted_length: torch.Tensor,
     request_mask: torch.Tensor | None,
     selected_requests: torch.Tensor | None,
+    accepted_path: torch.Tensor | None = None,
     request_workspace: torch.Tensor | None = None,
     draft_token_num: int,
     geometry: tuple[int, int, int, int],
@@ -2515,6 +2516,7 @@ def gdn_replay_commit(
         selected_requests: Optional precompacted device int32 [B+1] selection.
             The first count entries contain unique row indices and the last
             entry contains the count. Specify at most one selection.
+        accepted_path: Optional device integer [B, T] with the accepted node IDs in order.
         request_workspace: Optional device int32 [B+1] compaction scratch.
             Omission allocates scratch for this call. Requires request_mask.
         draft_token_num: Number of verify positions per request (``T``).
@@ -2543,6 +2545,12 @@ def gdn_replay_commit(
         state_dtype=state_dtype,
     ):
         return
+    if accepted_path is not None and (
+        accepted_path.shape != (accepted_length.numel(), draft_token_num)
+        or accepted_path.dtype not in (torch.int32, torch.int64)
+        or accepted_path.device != payload.device
+    ):
+        raise ValueError("accepted_path must be a device integer [B, T] tensor")
     if request_mask is not None and (
         request_mask.shape != accepted_length.shape
         or request_mask.dtype != torch.bool
@@ -2607,6 +2615,7 @@ def gdn_replay_commit(
             read_indices=read_indices,
             write_indices=write_indices,
             accepted_length=accepted_length,
+            accepted_path=accepted_path,
             request_mask=request_mask,
             request_workspace=request_workspace,
             selected_requests=selected_requests,

@@ -561,6 +561,11 @@ def _verify_rows(
     tl.store(p_o, b_oT.to(p_o.dtype.element_ty), mask=mask_v[:, None] & write[None, :])
 
 
+@triton.jit
+def _bit_or(a, b):
+    return a | b
+
+
 # Gates are projection views: unspecialized, so dense warm gates compile what any layout runs.
 @triton.jit(
     do_not_specialize=[
@@ -634,31 +639,28 @@ def gdn_chain_verify_kernel(
         leaf = request_leaf % T
         tree_nodes = tl.arange(0, TREE_BLOCK)
         masks = tl.load(ancestors + i_n * T + tree_nodes, mask=tree_nodes < T, other=0)
-        bit = tl.full([TREE_BLOCK], 1, tl.int64) << tree_nodes.to(tl.int64)
-        paths = (masks[:, None] & bit[None, :]) != 0
-        leaves = tl.sum(paths.to(tl.int32), 0) == 1
-        if tl.sum((leaves & (tree_nodes == leaf)).to(tl.int32), 0) == 0:
+        bits = 1 << tree_nodes
+        # A node is terminal if it never occurs in another node's ancestry.
+        non_leaves = tl.reduce(masks.to(tl.int32) & ~bits, 0, _bit_or)
+        if (non_leaves >> leaf) & 1:
             return
-        # A terminal path uses exactly the row order of a standalone chain.
-        # The first descendant leaf writes a shared ancestor, once.
-        owners = tl.min(
-            tl.where(paths & leaves[:, None], tree_nodes[:, None], TREE_BLOCK), 0
-        )
-        path = tl.sum(tl.where(tree_nodes == leaf, masks, 0), 0)
-        present = (path & bit) != 0
-        depths = tl.cumsum(present.to(tl.int32), 0) - 1
+        path = tl.load(ancestors + i_n * T + leaf).to(tl.int32)
+        previous_leaves = (tree_nodes < leaf) & ((bits & non_leaves) == 0)
+        # The earliest terminal path owns each shared output and replay row.
+        seen = tl.reduce(tl.where(previous_leaves, masks.to(tl.int32), 0), 0, _bit_or)
+        present = (path & bits) != 0
+        depth = tl.cumsum(present.to(tl.int32), 0) - 1
         length = tl.sum(present.to(tl.int32), 0)
         # A real shallow branch and a full-width chain can share one graph, even
         # on the initial verify before the drafter has built its first tree.
         for tier in tl.static_range(1 + (TREE_BLOCK > BS)):
             if TREE_BLOCK <= BS or (length > BS) == (tier > 0):
                 nodes = tl.arange(0, BS << tier)
-                by_depth = present[:, None] & (depths[:, None] == nodes[None, :])
-                rows = i_n * T + tl.sum(tl.where(by_depth, tree_nodes[:, None], 0), 0)
+                by_depth = present[:, None] & (depth[:, None] == nodes[None, :])
+                row_ids = tl.sum(tl.where(by_depth, tree_nodes[:, None], 0), 0)
+                rows = i_n * T + row_ids
                 valid = nodes < length
-                write = (
-                    tl.sum((by_depth & (owners[:, None] == leaf)).to(tl.int32), 0) != 0
-                )
+                write = valid & (((seen >> row_ids) & 1) == 0)
                 _verify_rows(
                     buffers,
                     strides,
@@ -863,7 +865,9 @@ def launch_gdn_chain_verify(
     # Splitting the 128-wide state improves PPU occupancy for short chains.
     # A 256-wide state benefits from the original larger tile.
     max_block_v = 64 if current_platform().is_ppu and V == 128 and BS == 4 else V
-    BV = min(cfg["block_v"], max_block_v)
+    # Each terminal path supplies an independent head tile. A 64-column V
+    # tile amortizes the common path metadata and Q/K reductions.
+    BV = min(64, V) if tree_ancestors is not None else min(cfg["block_v"], max_block_v)
     programs = B * T if tree_ancestors is not None else B
     o = q.new_empty(B, T, HV, V)
     if B == 0:
@@ -962,7 +966,11 @@ def launch_gdn_chain_verify(
         }
         for batch in gdn_chain_verify_warm_batch_sizes(sorted(batches), HV, width):
             warm_cfg = gdn_chain_verify_launch(batch, HV, width)
-            warm_bv = min(warm_cfg["block_v"], max_block_v)
+            warm_bv = (
+                BV
+                if tree_ancestors is not None
+                else min(warm_cfg["block_v"], max_block_v)
+            )
             gdn_chain_verify_kernel.warmup(
                 *args,
                 state_descriptor(warm_bv, K // warm_cfg["nk"]),

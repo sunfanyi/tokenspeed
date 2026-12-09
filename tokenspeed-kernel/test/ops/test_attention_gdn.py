@@ -2019,6 +2019,56 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
     )
 
 
+def test_gdn_short_tree_shared_ancestors_match_independent_paths(device: str, require):
+    if not current_platform().is_ppu:
+        pytest.skip("PPU short-tree verify")
+    require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
+    # Unequal depths exercise both path buckets. Three leaves share the root.
+    parents = [-1, 0, 0, 1, 1, 3, 5]
+    paths = [[0, 2], [0, 1, 4], [0, 1, 3, 5, 6]]
+    q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+        device=device, dtype=torch.bfloat16, T=len(parents), batch=1
+    )
+    a, b = a.bfloat16(), b.bfloat16()
+    common = dict(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale=q.shape[-1] ** -0.5,
+        initial_state=pool,
+        initial_state_indices=torch.zeros(1, device=device, dtype=torch.int32),
+        use_qk_l2norm=True,
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    expected_payload = torch.cat([t.flatten(2) for t in (k, v, a, b)], -1).squeeze(0)
+    payload = torch.full_like(expected_payload, float("nan"))
+    out = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        a=a,
+        b=b,
+        **common,
+        disable_state_update=True,
+        tree_ancestors=_tree_ancestors([parents], device),
+        replay_payload=payload,
+        pending_replay=None,
+        solution="triton",
+    )
+    assert torch.equal(payload, expected_payload)
+    for path in paths:
+        chain = gdn_chain_verify(
+            q[:, path],
+            k[:, path],
+            v[:, path],
+            a=a[:, path],
+            b=b[:, path],
+            **common,
+            solution="triton",
+        )
+        assert torch.equal(out[:, path], chain)
+
+
 @pytest.mark.parametrize("T", [3, 5, 8, 16, 17, 33, 64])
 @pytest.mark.parametrize(
     ("dtype", "state_dtype"),
