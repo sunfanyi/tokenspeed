@@ -112,6 +112,11 @@ def _kv_producer_options(
             and args.draft_all2all_backend not in (None, args.all2all_backend)
             else {}
         ),
+        **(
+            {"qsa_indexer_dtype": args.qsa_indexer_dtype}
+            if args.qsa_indexer_dtype == "fp8_e4m3"
+            else {}
+        ),
         "deepep_mode": args.deepep_mode,
         "attn_head_tp_size": mapping.attn.head_tp_size,
         "attn_kvp_size": mapping.attn.kvp_size,

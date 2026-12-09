@@ -147,6 +147,7 @@ def _recipe(
             enable_replay_ssm=True,
             mamba_ssm_dtype="float32",
             enable_qsa_prefill_bf16_scratch=False,
+            qsa_indexer_dtype="bfloat16",
         ),
         model_config=model_config,
         attn_config=config,
@@ -255,6 +256,30 @@ def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(speculative, width) 
         assert setup.fixed_workspace_bytes == ple_bytes + qsa_bytes
     else:
         assert setup.fixed_workspace_bytes == 0
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_fp8_indexer_only_halves_target_and_draft_compressed_key_fields(flat):
+    def plan(dtype):
+        recipe = _recipe(
+            layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=True, width=3
+        )
+        recipe.server_args.mapping = Mapping(rank=0, world_size=1)
+        recipe.server_args.qwen4_exp_flat_kv = flat
+        recipe.server_args.qsa_indexer_dtype = dtype
+        return recipe.setup().spec.memory_plan
+
+    before, after = plan("bfloat16"), plan("fp8_e4m3")
+    index_keys = {qsa_compressed_field(i) for i in range(3)}
+    assert index_keys <= {f.field_id for f in after.fields}
+    for field in after.fields:
+        base = before.field(field.field_id)
+        assert field.shape == base.shape
+        if field.field_id in index_keys:
+            assert field.element_size == 1 and base.element_size == 2
+            assert field.payload_bytes * 2 == base.payload_bytes
+        else:
+            assert field.dtype == base.dtype
 
 
 @pytest.mark.parametrize(

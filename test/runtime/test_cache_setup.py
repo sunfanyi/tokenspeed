@@ -843,6 +843,7 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
         disaggregation_mode=role,
         mamba_ssm_dtype="float32",
         enable_qsa_prefill_bf16_scratch=False,
+        qsa_indexer_dtype="bfloat16",
     )
     setup = make_qwen4_exp_recipe(
         flat_kv=False,
@@ -982,6 +983,7 @@ def _qwen4_exp_fp8_kv_recipe(
             enable_qsa_prefill_bf16_scratch=False,
             decode_monokernel=False,
             numerics=None,
+            qsa_indexer_dtype="bfloat16",
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(text_config=text_config),

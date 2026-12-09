@@ -529,6 +529,7 @@ class ServerArgs:
     trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
+    qsa_indexer_dtype: str = "bfloat16"
     kv_cache_quant_method: str = "none"
     quantization: str | None = None
     quantization_param_path: nullable_str = None
@@ -3508,6 +3509,10 @@ class ServerArgs:
         import math
         import mmap
 
+        if self.qsa_indexer_dtype == "fp8_e4m3" and not current_platform().is_ppu:
+            raise ValueError(
+                "--qsa-indexer-dtype fp8_e4m3 requires the PPU QSA backend"
+            )
         chunk_gib = self.kvstore_host_register_chunk_size
         if self.release_snapshot_on_sleep and (
             not self.retracting_role
@@ -4720,6 +4725,12 @@ class ServerArgs:
             '"nvfp4" stores packed E2M1 payloads with one E4M3 scale per 16 '
             "head_dim elements and requires Qwen4-Exp QSA attention. FlatKV "
             "stores the scales inline. The plane-based layout uses separate scales.",
+        )
+        parser.add_argument(
+            "--qsa-indexer-dtype",
+            choices=["bfloat16", "fp8_e4m3"],
+            default=ServerArgs.qsa_indexer_dtype,
+            help="QSA block-index query and compressed-key precision, independent of attention KV.",
         )
         parser.add_argument(
             "--kv-cache-quant-method",

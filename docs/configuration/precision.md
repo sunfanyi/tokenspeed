@@ -6,6 +6,7 @@ Use the following table to select weight, activation, and KV-cache precision and
 | --- | --- |
 | `--dtype` | Model weight and activation dtype. `auto` follows model metadata. |
 | `--kv-cache-dtype` | Storage format for attention K/V. Defaults to `auto`. See [KV cache formats](#kv-cache-formats). |
+| `--qsa-indexer-dtype` | PPU QSA index queries and compressed keys use `bfloat16` (default) or `fp8_e4m3`. FP8 halves index-key storage and can change block selection. Scores accumulate in FP32. Use the same setting on prefill and decode workers. Attention KV and GDN state have independent dtype settings. |
 | `--kv-cache-quant-method` | KV cache quantization method. |
 | `--mamba-ssm-dtype` | Stored linear-attention recurrent state dtype (GDN and KDA): `float32` (default) or `bfloat16`. Scans still accumulate in FP32; `bfloat16` halves state memory. |
 | `--gdn-verify-backend` | Retained GDN chain verification backend. Defaults to `triton`. On Rubin, `flashinfer` requires `--mamba-ssm-dtype bfloat16` and BF16 activations (`--dtype bfloat16` or `auto` resolving to BF16). Experimental `flashinfer_paged` has the same requirements and stores the FP16 base in the exclusive live State page. Both publish BF16 checkpoints. |
@@ -30,8 +31,8 @@ Format availability depends on the model and attention backend.
 | `mxfp8` | Block-scaled FP8 E4M3 with one UE8M0 scale per 32 channels. |
 | `nvfp4` | Packed FP4 E2M1 with one E4M3 scale per 16 channels. Requires Qwen4-Exp QSA and `--kv-cache-quant-method none`. `--decode-monokernel` is incompatible. |
 
-Qwen4-Exp QSA reads BF16, FP8 E4M3, and NVFP4 K/V. Its compressed index keys use
-BF16. FlatKV stores NVFP4 scales inline. Qwen4-Exp's plane-based layout stores
+Qwen4-Exp QSA reads BF16, FP8 E4M3, and NVFP4 K/V. Its compressed index keys
+default to BF16. FlatKV stores NVFP4 scales inline. Qwen4-Exp's plane-based layout stores
 them in separate planes.
 
 For dense Qwen MHA/GQA, FlatKV stores MXFP8 scales on a separate plane with the

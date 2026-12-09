@@ -65,7 +65,7 @@ __device__ __forceinline__ void scan_tile(Inputs d, const float* thresh, int cap
   if (first >= d.rows) return;
   int t = threadIdx.x, lane = t % 32, start = part * tile, n = min(tile, d.columns - start);
   struct Buffer {
-    __align__(128) uint16_t stage[2 * H * 64];
+    __align__(128) uint16_t stage[H * qsa_score::kWords];
     float pivots[R];
     int kind[R];
   };

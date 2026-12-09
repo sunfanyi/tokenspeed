@@ -239,6 +239,7 @@ def _recipe(
             mamba_ssm_dtype="float32",
             disaggregation_mode=role,
             enable_qsa_prefill_bf16_scratch=enabled,
+            qsa_indexer_dtype="bfloat16",
             chunked_prefill_size=chunk,
         ),
         model_config=SimpleNamespace(
@@ -397,12 +398,14 @@ def _reference_attention(
     k_scale,
     v_scale,
     out=None,
+    packed_slots=None,
 ):
     """Stand-in for the GPU kernels: FP32 attention over the selected slots.
 
     Query heads form contiguous groups per KV head; non-positive slots are
     masked and a row without slots is zero, as in the kernels.
     """
+    assert packed_slots is None  # These scratch cases use ordinary selected slot IDs.
     del max_seqlen_q, metadata_capacity_rows
     k_scale = 1.0 if k_scale is None else k_scale
     v_scale = 1.0 if v_scale is None else v_scale

@@ -24,6 +24,17 @@
 #include <cstdint>
 
 namespace qsa_score {
+// Address both layouts in 16-bit words. Each TC02 fragment covers 16 BF16
+// or 32 E4M3 channels; the AIU copy and ldmatrix consume the same 128-byte swizzle.
+#ifdef QSA_INDEX_FP8
+constexpr int kPacked = 2;
+#define QSA_TC02_MMA "ppu.tc02.mma.sync.aligned.m16n16k32.row.col.f32.e4m3.e4m3.f32 "
+#else
+constexpr int kPacked = 1;
+#define QSA_TC02_MMA "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 "
+#endif
+constexpr int kWords = 128 / kPacked, kSteps = kWords / 16;
+
 struct Inputs {
   const uint16_t *q, *key;
   const int32_t *pages, *requests, *lengths;
@@ -80,8 +91,8 @@ __device__ __forceinline__ unsigned pair(const uint16_t* p) {
   return *reinterpret_cast<const unsigned*>(p);
 }
 
-// Each lane supplies two BF16 pairs from each of two query rows to TC02.
-__device__ __forceinline__ void load_query(const Inputs& d, int row0, int row1, uint4 (&q)[8]) {
+// Each lane supplies two packed 32-bit fragments from each of two query rows to TC02.
+__device__ __forceinline__ void load_query(const Inputs& d, int row0, int row1, uint4 (&q)[kSteps]) {
   const int lane = threadIdx.x % 32;
   const int64_t head_offset = int64_t(lane / 4 % 4) * d.query_head_stride + (lane % 4) * 2;
   auto address = [&](int row) {
@@ -90,7 +101,7 @@ __device__ __forceinline__ void load_query(const Inputs& d, int row0, int row1, 
   const auto* a = address(row0);
   const auto* b = address(row1);
 #pragma unroll
-  for (int s = 0; s < 8; ++s) {
+  for (int s = 0; s < kSteps; ++s) {
     const int k = s * 16;
     q[s] = make_uint4(a ? pair(a + k) : 0, b ? pair(b + k) : 0,
                       a ? pair(a + k + 8) : 0, b ? pair(b + k + 8) : 0);
@@ -98,7 +109,7 @@ __device__ __forceinline__ void load_query(const Inputs& d, int row0, int row1, 
 }
 __device__ __forceinline__ void mma(float (&v)[8], uint4 a, uint4 b) {
   asm volatile(
-      "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 "
+      QSA_TC02_MMA
       "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, {%12,%13,%14,%15}, "
       "{%16,%17,%18,%19,%20,%21,%22,%23};"
       : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]),
@@ -110,7 +121,7 @@ struct MixedOwnerQueryTile {
   static constexpr int Rows = 4;
   Inputs d;
   int row, owners[Rows], frontiers[Rows];
-  uint4 q[8];
+  uint4 q[kSteps];
 
   __device__ __forceinline__ void init(Inputs input, int first, int count, const int* row_ids) {
     d = input;
@@ -169,7 +180,7 @@ __device__ __forceinline__ void score_tile(const MixedOwnerQueryTile& st, int st
       auto b0 = keyaddr(c0), b1 = keyaddr(c1);
       float acc[8] = {};
 #pragma unroll
-      for (int s = 0; s < 8; ++s) {
+      for (int s = 0; s < kSteps; ++s) {
         int k = 16 * s;
         auto b = make_uint4(b0 ? pair(b0 + k) : 0, b0 ? pair(b0 + k + 8) : 0,
                             b1 ? pair(b1 + k) : 0, b1 ? pair(b1 + k + 8) : 0);
@@ -203,17 +214,17 @@ __device__ __forceinline__ void read_page(uint16_t* dst, const uint16_t* src, in
   asm volatile(
       "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
       "[%0],[%1],{%2,%3,%4},{%5,%6,%7},{%8,%9},{%10,%11,%12},%13;" ::"r"(smem_addr(dst)),
-      "l"(src), "r"(128), "r"(rows), "r"(1), "r"(64), "r"(Height), "r"(1), "l"(pitch),
+      "l"(src), "r"(kWords), "r"(rows), "r"(1), "r"(64), "r"(Height), "r"(1), "l"(pitch),
       "l"(pitch * Height), "r"(k), "r"(0), "r"(0), "r"(0)
       : "memory");
 }
-// A 128-channel key tile occupies two 64-channel planes in shared memory.
+// Stage one 128-byte plane for E4M3 or two for BF16.
 template <int Height, bool WholePowerOfTwo>
 __device__ __forceinline__ void stage_keys(const Inputs& d, int owner, int col, uint16_t* dst) {
   const int64_t slot = physical_slot<WholePowerOfTwo>(d, owner, col);
   const auto* key = d.key + slot * d.key_slot_stride;
 #pragma unroll
-  for (int half = 0; half < 2; ++half)
+  for (int half = 0; half < kWords / 64; ++half)
     read_page<Height, WholePowerOfTwo>(dst + half * Height * 64, key, d.key_slot_stride,
                                        half * 64, d.key_slots - slot);
 }
@@ -234,12 +245,12 @@ struct QueryTile {
   static constexpr int MParts = Rows / (4 * MWarps), NWarps = Warps / MWarps;
   int first, max_frontier, request, frontiers[MParts * 4];
 
-  uint4 q[MParts][8];
+  uint4 q[MParts][kSteps];
   Inputs d;
   __device__ __forceinline__ void init(Inputs desc, int row) {
     d = desc;
     first = row;
-    // TC02 M16 holds four 4-head queries. Each lane contributes packed BF16 pairs.
+    // TC02 M16 holds four 4-head queries. Each lane contributes packed query fragments.
     int lane = threadIdx.x % 32, mid = threadIdx.x / 32 / NWarps;
     request = d.requests[int64_t(row) * d.owner_stride];
     max_frontier = 0;
@@ -271,7 +282,7 @@ __device__ __forceinline__ void fast_tile(const QueryTile<Rows, Warps, MWarps>& 
                                           uint16_t* stage) {
   constexpr int N = Warps / MWarps, Ms = Rows / (MWarps * 4);
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32, mw = warp / N, nw = warp % N;
-  auto staging = stage + nw * 2 * 16 * 64;
+  auto staging = stage + nw * 16 * kWords;
   unsigned sm = smem_addr(staging) / 16;
   int cutoff = min(count, max(0, s.max_frontier - start));
   for (int t = 0; t < cutoff; t += 16 * N) {
@@ -283,7 +294,7 @@ __device__ __forceinline__ void fast_tile(const QueryTile<Rows, Warps, MWarps>& 
     if (col < s.max_frontier && off < count) {
       float acc[Ms][8] = {};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
+      for (int k = 0; k < kSteps; ++k) {
         uint4 b = load_key<false>(sm + (k / 4) * (16 * 64 / 8), k % 4);
 #pragma unroll
         for (int mt = 0; mt < Ms; ++mt) mma(acc[mt], s.q[mt][k], b);
@@ -314,7 +325,7 @@ __device__ __forceinline__ void score_and_collect(const QueryTile<R, 8, MW>& s, 
       stop = min(start + count, s.max_frontier);
   auto sm = smem_addr(stage) / 16;
 
-  constexpr int tile_elements = Height * 128;
+  constexpr int tile_elements = Height * kWords;
   if constexpr (DoubleBuffered) {
     if (start < stop && threadIdx.x < 32)
       stage_keys<Height, WholePowerOfTwo>(s.d, s.request, start, stage);
@@ -340,7 +351,7 @@ __device__ __forceinline__ void score_and_collect(const QueryTile<R, 8, MW>& s, 
       unsigned addr = current + (jn * N + nw) * 16 * 8;
       float acc[8] = {};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
+      for (int k = 0; k < kSteps; ++k) {
         uint4 b = load_key<true>(addr + (k / 4) * Height * 8, k % 4);
         auto z = s.q[0][k];
         mma(acc, b, make_uint4(z.x, z.z, z.y, z.w));

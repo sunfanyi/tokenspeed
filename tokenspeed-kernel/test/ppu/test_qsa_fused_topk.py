@@ -347,7 +347,9 @@ def test_streamed_topk_across_request_and_tile_boundaries(uniform, dtype):
     check(result)
 
 
-@pytest.mark.parametrize("dtype,heads", [(torch.bfloat16, 4), (torch.float16, 3)])
+@pytest.mark.parametrize(
+    "dtype,heads", [(torch.bfloat16, 4), (torch.float16, 3), (torch.float8_e4m3fn, 4)]
+)
 def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
     page_size, pages, dim = 16, 257, 128
     cols = page_size * pages
@@ -380,7 +382,7 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
     slots = (
         table.cpu()[:, columns // page_size].long() * page_size + columns % page_size
     )
-    reference_keys = keys.cpu()[slots, 0].float().transpose(1, 2)
+    reference_keys = keys.cpu().float()[slots, 0].transpose(1, 2)
     reference_queries = q.cpu().float()
     frontiers = lengths.cpu()
     with assert_no_triton_compile(_qwen4_exp_qsa_score_blocks_kernel):
@@ -395,7 +397,8 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
 
 @pytest.mark.parametrize("tile_rows", [37, 105])
 @pytest.mark.parametrize("overflow", [False, True])
-def test_native_prefill_ragged_groups_and_repair(tile_rows, overflow):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_native_prefill_ragged_groups_and_repair(tile_rows, overflow, dtype):
     torch.manual_seed(913)
     rows, cols, page_size = 105, 8192, 64
     q = torch.randint(-2, 3, (rows, 4, 128), device="cuda").to(torch.bfloat16)
@@ -404,6 +407,7 @@ def test_native_prefill_ragged_groups_and_repair(tile_rows, overflow):
         # All columns tie above the sampled cutoff, overflowing every long row.
         q.fill_(1)
         keys.fill_(1)
+    q, keys = q.to(dtype), keys.to(dtype)
     table = torch.randperm(4 * cols // page_size, device="cuda", dtype=torch.int32)
     table = table.view(4, -1)
     owners = torch.repeat_interleave(

@@ -281,12 +281,19 @@ def _select_blocks_into(
 _CANDIDATES = 4096
 
 
-@cache
-def _build_prefill_topk():
+_prefill_modules = {}
+
+
+def _build_prefill_topk(dtype):
     directory = Path(__file__).with_name("_ppu")
     headers = tuple(sorted(directory.glob("qsa_*.cuh")))
     try:
-        return load_hgcc(directory / "fused_qsa_prefill.cu", "tokenspeed_qsa_", headers)
+        return load_hgcc(
+            directory / "fused_qsa_prefill.cu",
+            "tokenspeed_qsa_",
+            headers,
+            defines=("QSA_INDEX_FP8",) if dtype is torch.float8_e4m3fn else (),
+        )
     except (ImportError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         logging.getLogger(__name__).warning(
             "PPU QSA prefill build/load failed: %s", exc
@@ -294,14 +301,15 @@ def _build_prefill_topk():
         return exc.with_traceback(None)
 
 
-def _load_prefill_topk(device=None, *, required: bool = True):
-    if not _build_prefill_topk.cache_info().currsize:
+def _load_prefill_topk(device, dtype, *, required: bool = True):
+    if dtype not in _prefill_modules:
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing():
                 if required:
                     raise RuntimeError("Warm up PPU QSA prefill before graph capture")
                 return None
-    module = _build_prefill_topk()
+        _prefill_modules[dtype] = _build_prefill_topk(dtype)
+    module = _prefill_modules[dtype]
     if isinstance(module, Exception):
         if required:
             raise RuntimeError("Could not load PPU QSA prefill") from module
@@ -328,12 +336,15 @@ def can_use_ppu_prefill_topk(
         and block_topk == 512
         and query.shape[1:] == (4, 128)
         and keys.shape[1:] == (1, 128)
-        and query.dtype == keys.dtype == torch.bfloat16
+        and query.dtype == keys.dtype
+        and query.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and table.dtype == owners.dtype == lengths.dtype == torch.int32
         and all(t.device == query.device for t in (keys, table, owners, lengths))
         and query.stride(-1) == keys.stride(-1) == 1
-        and query.stride(0) % 2 == query.stride(1) % 2 == 0
-        and keys.stride(0) % 8 == 0
+        and query.stride(0) * query.element_size() % 4
+        == query.stride(1) * query.element_size() % 4
+        == 0
+        and keys.stride(0) * keys.element_size() % 16 == 0
         and query.data_ptr() % 4 == 0
         and keys.data_ptr() % 16 == 0
         and page_size > 0
@@ -390,7 +401,9 @@ def auto_ppu_prefill_topk(
     ):
         return False
     # A short, eligible warmup prepares all tiles while still returning its usual path.
-    available = _load_prefill_topk(query.device, required=False) is not None
+    available = (
+        _load_prefill_topk(query.device, query.dtype, required=False) is not None
+    )
     return preferred and available
 
 
@@ -434,7 +447,7 @@ def _fused_prefill_into(
     values = query.new_empty((tile_rows, capacity), dtype=torch.float32)
     ids = query.new_empty((tile_rows, capacity), dtype=torch.int32)
     with torch.cuda.device(query.device):
-        op = _load_prefill_topk().fused_prefill_topk
+        op = _load_prefill_topk(query.device, query.dtype).fused_prefill_topk
         start = 0
         while start < rows:
             count = min(rows - start, tile_rows)
@@ -474,7 +487,7 @@ def _fused_prefill_into(
             format_signature(
                 query=dense_tensor_format(dtype), key_cache=dense_tensor_format(dtype)
             )
-            for dtype in (torch.bfloat16, torch.float16)
+            for dtype in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
         }
     ),
     traits={"block_topk": frozenset({512}), "ppu_stream_fits": frozenset({True})},

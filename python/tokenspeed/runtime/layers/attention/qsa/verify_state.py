@@ -175,7 +175,7 @@ class QSAVerifyState:
                 device=self.device,
             ),
             boundary_keys=(
-                raw.new_empty((len(fields), *shape, raw.shape[-1]))
+                compressed_fields[0].new_empty((len(fields), *shape, raw.shape[-1]))
                 if self.tree
                 else None
             ),

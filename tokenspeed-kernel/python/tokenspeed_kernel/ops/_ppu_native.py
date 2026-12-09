@@ -29,7 +29,13 @@ from pathlib import Path
 
 
 @cache
-def load_hgcc(source: Path, namespace: str, headers: tuple[Path, ...] = ()):
+def load_hgcc(
+    source: Path,
+    namespace: str,
+    headers: tuple[Path, ...] = (),
+    *,
+    defines: tuple[str, ...] = (),
+):
     import torch
     import tvm_ffi
     from filelock import FileLock
@@ -49,6 +55,7 @@ def load_hgcc(source: Path, namespace: str, headers: tuple[Path, ...] = ()):
         "hg",
         "-arch=ppu_15",
         "-O3",
+        *(f"-D{name}" for name in defines),
         "-std=c++17",
         "-Xcompiler=-fPIC",
         "-shared",

@@ -23,7 +23,6 @@
 from dataclasses import dataclass, replace
 
 import torch
-
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.qsa.metadata import PackedQSASlots
 
@@ -509,11 +508,12 @@ def _commit_tree_keys(
                 )
         if (pos + 1) % RATIO == 0 and qloc > 0 and rloc > 0:
             cptr = tl.cast(
-                tl.load(compressed_ptrs + layer), tl.pointer_type(tl.bfloat16)
+                tl.load(compressed_ptrs + layer),
+                tl.pointer_type(compressed.dtype.element_ty),
             )
             slot = qloc // RATIO
             vec = tl.load(
-                compressed + layer * c_layer + row * D + d, mask=d < D, other=0
+                compressed + layer * c_layer + row * D + d, mask=d < D, other=0.0
             )
             tl.store(
                 cptr + slot // QROWS * c_page + slot % QROWS * c_row + d * c_dim,

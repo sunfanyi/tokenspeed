@@ -281,6 +281,15 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
     def _qsa_layer_ids(self) -> frozenset[int]:
         return frozenset(layer_id for layer_id, _ in self._qsa_layers)
 
+    @property
+    def _qsa_index_dtype(self) -> torch.dtype:
+        return (
+            torch.float8_e4m3fn
+            if self.server_args.qsa_indexer_dtype == "fp8_e4m3"
+            or envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX.get()
+            else torch.bfloat16
+        )
+
     def _qsa_fields(
         self,
     ) -> tuple[tuple[CacheFieldSpec, ...], tuple[CacheFieldSpec, ...]]:
@@ -302,7 +311,6 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             raise ValueError(
                 "FP8 QSA indexing requires FlatKV, ordinary decode and non-bitwise numerics"
             )
-        compressed_dtype = torch.float8_e4m3fn if fp8_index else torch.bfloat16
         compressed_fields = []
         recent_fields = []
         for unit, (layer_id, index_dim) in enumerate(self._qsa_layers):
@@ -332,7 +340,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                     qsa_compressed_field(layer_id),
                     f"unit.{2 * unit}",
                     (QWEN4_EXP_QSA_COMPRESSED_ROWS_PER_PAGE, 1, index_dim),
-                    cache_dtype_name(compressed_dtype),
+                    cache_dtype_name(self._qsa_index_dtype),
                 )
             )
         return tuple(compressed_fields), tuple(recent_fields)
@@ -428,7 +436,11 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         # Each layer also keeps an int64 destination element stride.
         ple_commit_bytes = num_ple_layers * (2 * self.attn_config.max_bs + 1) * 8
         return (
-            verify_bytes + ple_commit_bytes + self._qsa_staging_bytes() + self._qsa_tree_lane_bytes() + scratch_bytes
+            verify_bytes
+            + ple_commit_bytes
+            + self._qsa_staging_bytes()
+            + self._qsa_tree_lane_bytes()
+            + scratch_bytes
         )
 
     def _qsa_tree_lane_bytes(self):
@@ -440,7 +452,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         )
         raw_bytes = torch.empty((), dtype=self.attn_config.dtype).element_size()
         return slots * sum(
-            dim * (raw_bytes + 2) + 3 * 8
+            dim * (raw_bytes + self._qsa_index_dtype.itemsize) + 3 * 8
             for layer, dim in self._qsa_layers
             if layer >= self.num_target_layers
         )
@@ -464,9 +476,15 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         key_bytes = len(layers) * capacity * width * index_dim * dtype_bytes
         shared_bytes = capacity * width * (3 + 1 + 1) * 8
         address_bytes = len(layers) * 2 * 8
-        # Trees keep a private BF16 compressed key per speculative node.
+        # Trees keep a private compressed index key per speculative node.
         if self.attn_config.speculative_eagle_topk > 1:
-            key_bytes += len(layers) * capacity * width * index_dim * 2
+            key_bytes += (
+                len(layers)
+                * capacity
+                * width
+                * index_dim
+                * self._qsa_index_dtype.itemsize
+            )
             shared_bytes += capacity * width * 8
             address_bytes += len(layers) * 8
         return key_bytes + shared_bytes + address_bytes

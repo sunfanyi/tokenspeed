@@ -57,7 +57,7 @@ __global__ void sample_scores(Inputs d, int slice, int width, int parts, float* 
   if (row >= d.rows) return;
   qsa_score::QueryTile<R, W, MW> s;
   s.init(d, row);
-  __shared__ __align__(128) uint16_t stage[(W / MW) * 2 * 16 * 64];
+  __shared__ __align__(128) uint16_t stage[(W / MW) * 16 * qsa_score::kWords];
   // Reuse the register-resident queries across consecutive sample intervals.
   const int first = blockIdx.x * kSamplePartsPerBlock;
   const int end = min(parts, first + kSamplePartsPerBlock);
@@ -291,7 +291,7 @@ __global__ void collect(Inputs d, const float* thresholds, int cap, int* counts,
   st.init(d, first);
   if (start >= st.max_frontier) return;
   struct Buf {
-    __align__(128) uint16_t stage[2 * H * 128];
+    __align__(128) uint16_t stage[2 * H * qsa_score::kWords];
     int qs[32 * Keep];
     float vs[32 * Keep];
   };
@@ -328,13 +328,15 @@ void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table
   TVM_FFI_ICHECK(owners.size(0) == rows && frontiers.size(0) == rows);
   TVM_FFI_ICHECK(page_size > 0 && page_size % 32 == 0 && queries_per_request >= 0 &&
                  queries_per_request <= max(int64_t(1), rows));
-  TVM_FFI_ICHECK(query.dtype().code == kDLBfloat && query.dtype().bits == 16 &&
+  TVM_FFI_ICHECK(query.dtype().code == (qsa_score::kPacked == 2 ? kDLFloat8_e4m3fn : kDLBfloat) &&
+                 query.dtype().bits == 16 / qsa_score::kPacked &&
                  query.dtype().lanes == 1 && keys.dtype() == query.dtype());
   TVM_FFI_ICHECK(page_table.dtype().code == kDLInt && page_table.dtype().bits == 32 &&
                  page_table.dtype().lanes == 1 && owners.dtype() == page_table.dtype() &&
                  frontiers.dtype() == page_table.dtype());
   TVM_FFI_ICHECK(query.stride(2) == 1 && keys.stride(2) == 1 && page_table.stride(1) == 1 &&
-                 query.stride(0) % 2 == 0 && query.stride(1) % 2 == 0 && keys.stride(0) % 8 == 0 &&
+                 query.stride(0) % (2 * qsa_score::kPacked) == 0 &&
+                 query.stride(1) % (2 * qsa_score::kPacked) == 0 && keys.stride(0) % (8 * qsa_score::kPacked) == 0 &&
                  uintptr_t(query.data_ptr()) % 4 == 0 && uintptr_t(keys.data_ptr()) % 16 == 0);
   TVM_FFI_ICHECK(rows <= INT32_MAX - 512 && page_table.size(1) <= (INT32_MAX - 512) / page_size);
   for (const TensorView& tensor : {keys, page_table, owners, frontiers, sampled_scores, thresholds,
@@ -361,9 +363,9 @@ void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table
                 int(page_table.size(1)) * page_size,
                 page_size,
                 (page_size & (page_size - 1)) == 0 ? __builtin_ctz(unsigned(page_size)) : -1,
-                query.stride(0),
-                query.stride(1),
-                keys.stride(0),
+                query.stride(0) / qsa_score::kPacked,
+                query.stride(1) / qsa_score::kPacked,
+                keys.stride(0) / qsa_score::kPacked,
                 page_table.stride(0),
                 owners.stride(0),
                 frontiers.stride(0),

@@ -276,6 +276,17 @@ def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
     assert with_scratch.deployment_id != without.deployment_id
 
 
+def test_settings_separate_fp8_qsa_index_keys(construction):
+    args, model, _, kwargs = construction
+    assert "qsa_indexer_dtype" not in _kv_producer_options(
+        args, draft_dtype="", plugin_runtime_config=False
+    )
+    bf16 = l3_settings(args, model, None, **kwargs)
+    args.qsa_indexer_dtype = "fp8_e4m3"
+    fp8 = l3_settings(args, model, None, **kwargs)
+    assert fp8.deployment_id != bf16.deployment_id
+
+
 @pytest.mark.parametrize("for_peer", [False, True], ids=["l3", "peer"])
 def test_cache_identity_rejects_model_override_of_numerics(construction, for_peer):
     class ConflictingConfig(Qwen3Config):

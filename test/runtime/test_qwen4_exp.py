@@ -2430,6 +2430,7 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         kv_offload_config=None,
         mamba_ssm_dtype="float32",
         enable_qsa_prefill_bf16_scratch=False,
+        qsa_indexer_dtype="bfloat16",
     )
 
     setup = make_qwen4_exp_recipe(
@@ -2601,6 +2602,7 @@ def _fp8_kv_qwen4_exp_cache_setup(*, with_ple: bool):
         mamba_ssm_dtype="float32",
         mapping=Mapping(rank=0, world_size=1),
         enable_qsa_prefill_bf16_scratch=False,
+        qsa_indexer_dtype="bfloat16",
     )
     return make_qwen4_exp_recipe(
         flat_kv=False,

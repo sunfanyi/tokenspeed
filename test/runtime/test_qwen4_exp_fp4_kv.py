@@ -150,6 +150,7 @@ def _fp4_recipe(
             enable_replay_ssm=True,
             mamba_ssm_dtype="float32",
             enable_qsa_prefill_bf16_scratch=False,
+            qsa_indexer_dtype="bfloat16",
             decode_monokernel=False,
             mapping=Mapping(rank=0, world_size=1),
         ),

@@ -500,13 +500,17 @@ def _check_compress_and_store(
     ("heads", "head_dim", "rotary_dim", "owned"),
     [(3, 16, 8, None), (6, 256, 64, None), (6, 256, 64, [0, 4, 5]), (3, 16, 8, [])],
 )
+@pytest.mark.parametrize("index_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
     device: str,
+    index_dtype: torch.dtype,
     heads: int,
     head_dim: int,
     rotary_dim: int,
     owned: list[int] | None,
 ) -> None:
+    if index_dtype is torch.float8_e4m3fn and not qsa_ops.current_platform().is_ppu:
+        pytest.skip("FP8 QSA indexer is enabled on PPU")
     torch.manual_seed(7)
     rows, ratio = 6, 4
     section = rotary_dim // 6
@@ -535,7 +539,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
     k_weight = torch.rand(head_dim, device=device) + 0.5
     cos_sin_cache = torch.randn(64, rotary_dim, device=device)
     expected_compressed = torch.zeros(
-        4, 64, 1, head_dim, device=device, dtype=torch.bfloat16
+        4, 64, 1, head_dim, device=device, dtype=index_dtype
     )
     actual_compressed = torch.zeros_like(expected_compressed)
 
@@ -551,7 +555,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         cos_sin_cache,
         rotary_dim,
         sections,
-    ).to(query.dtype)
+    )
     qwen4_exp_qsa_compress_and_store(
         token_k,
         logical,
@@ -611,9 +615,16 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         stage_draft=False,
     )
 
-    torch.testing.assert_close(actual_query, expected_query, rtol=2e-2, atol=2e-2)
+    assert actual_query.dtype == index_dtype
+    # E4M3 rounds to the nearest 3-bit mantissa after normalization and RoPE.
+    rtol = 0.0625 if index_dtype is torch.float8_e4m3fn else 0.02
+    torch.testing.assert_close(
+        actual_query.float(), expected_query.float(), rtol=rtol, atol=2e-2
+    )
     # The query's own program must leave the compressed keys' bits unchanged.
-    torch.testing.assert_close(actual_compressed, expected_compressed, rtol=0, atol=0)
+    assert torch.equal(
+        actual_compressed.view(torch.uint8), expected_compressed.view(torch.uint8)
+    )
     torch.testing.assert_close(staged[0], token_k[-4:].reshape_as(staged[0]))
     torch.testing.assert_close(staged[1], position_values[-4:].reshape_as(staged[1]))
     torch.testing.assert_close(staged[2], logical[-4:].reshape_as(staged[2]))

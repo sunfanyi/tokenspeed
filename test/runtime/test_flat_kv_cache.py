@@ -794,7 +794,9 @@ def test_flat_kv_non_qsa_draft_keeps_int64_write_capacity():
         draft.atom_pages_per_block(FULL_ATTENTION, 256, write_slot_dtype=torch.int32)
 
 
-def _qwen4_exp_pool(*, flat, device, kv_dtype, draft_num_kv_heads):
+def _qwen4_exp_pool(*, flat, device, kv_dtype, draft_num_kv_heads, qsa_tree_dtype=None):
+    from dataclasses import replace
+
     from tokenspeed.runtime.layers.attention.kv_cache.factory import (
         create_cache_arena,
         create_cache_pool,
@@ -807,6 +809,9 @@ def _qwen4_exp_pool(*, flat, device, kv_dtype, draft_num_kv_heads):
         state_layers=7,
         draft_num_kv_heads=draft_num_kv_heads,
     )
+    if qsa_tree_dtype is not None:
+        recipe.server_args.qsa_indexer_dtype = qsa_tree_dtype
+        recipe.attn_config = replace(recipe.attn_config, speculative_eagle_topk=2)
     setup = recipe.setup()
     arena = create_cache_arena(setup.spec, device=device, enable_memory_saver=False)
     pools = tuple(
@@ -1247,6 +1252,81 @@ def test_shared_plane_copy_and_zero():
                 arena.buffer[source_offset : source_offset + field.payload_bytes]
                 == index + 1
             )
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "dtype_name,dtype",
+    [("bfloat16", torch.bfloat16), ("fp8_e4m3", torch.float8_e4m3fn)],
+)
+def test_tree_commit_keeps_only_the_accepted_compressed_key(dtype_name, dtype):
+    from tokenspeed_kernel.ops.attention.qsa.tree import (
+        QSATreeRows,
+        score_tree_boundaries,
+    )
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        qsa_compressed_field,
+    )
+    from tokenspeed.runtime.layers.attention.qsa.verify_state import QSAVerifyState
+
+    if not current_platform().is_ppu:
+        pytest.skip("PPU QSA tree")
+    recipe, arena, (pool, _) = _qwen4_exp_pool(
+        flat=True,
+        device="cuda",
+        kv_dtype=torch.bfloat16,
+        draft_num_kv_heads=1,
+        qsa_tree_dtype=dtype_name,
+    )
+    state = QSAVerifyState(recipe.attn_config, pool)
+    assert state.preallocate_verify_workspace(2, 4) == recipe._qsa_staging_bytes()
+    path = torch.tensor(
+        [[0, 0, 0, 0], [0, 1, 0, 0], [0, 2, 0, 0], [0, 2, 3, 0]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    owners = torch.zeros(4, dtype=torch.int32, device="cuda")
+    complete = torch.tensor([0, 1, 1, 1], dtype=torch.int32, device="cuda")
+    tree = QSATreeRows(
+        path,
+        complete.new_tensor([2]),
+        torch.arange(4, device="cuda"),
+        owners,
+        complete,
+        4,
+    )
+    for layer in (7, 8):
+        raw, rope, logical, recent = state.verify_staging_buffers(layer, 1)
+        raw.fill_(layer)
+        rope.zero_()
+        logical.copy_(logical.new_tensor([[2, 3, 3, 4]]))
+        recent.copy_(64 + logical)
+        state.tree_qsa_locs(1).copy_(256 + logical.flatten())
+        keys = state.boundary_keys(layer, 1)
+        assert keys.dtype == dtype
+        values = torch.arange(1, 5, device="cuda", dtype=torch.float32) + layer
+        keys.copy_(values[:, None].expand_as(keys).to(dtype))
+        query = torch.ones(
+            (4, 4, keys.shape[-1]), device="cuda", dtype=torch.bfloat16
+        ).to(dtype)
+        scores = torch.zeros((4, 1), device="cuda")
+        score_tree_boundaries(query, keys, owners, complete, tree, 4, scores)
+        torch.testing.assert_close(
+            scores[:, 0],
+            scores.new_tensor([0, layer + 2, layer + 3, layer + 3])
+            * 4
+            * keys.shape[-1],
+        )
+        arena.field(qsa_compressed_field(layer)).zero_()
+    state.commit_after_mtp_verify(
+        complete.new_tensor([2]), num_extends=0, accepted_path=path[2:3]
+    )
+    for layer in (7, 8):
+        cache = arena.field(qsa_compressed_field(layer))
+        assert torch.all(cache[1, 0].float() == layer + 3)
+        assert torch.count_nonzero(cache[1, 1].float()) == 0
 
 
 @requires_cuda
