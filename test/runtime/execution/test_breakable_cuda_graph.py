@@ -1158,15 +1158,9 @@ class TestPrefillGraphMaxTokensResolution:
 
     @staticmethod
     def _args(**overrides):
-        base = dict(
-            disaggregation_mode="null",
-            prefill_graph_max_tokens=None,
-            chunked_prefill_size=8192,
-            max_total_tokens=None,
-            all2all_backend="none",
-        )
-        base.update(overrides)
-        return SimpleNamespace(**base)
+        from tokenspeed.runtime.utils.server_args import ServerArgs
+
+        return ServerArgs(model="x", chunked_prefill_size=8192, **overrides)
 
     def test_default_ceiling(self):
         from tokenspeed.runtime.execution.model_executor import (
@@ -1199,19 +1193,24 @@ class TestPrefillGraphMaxTokensResolution:
                     )
                 ) == (1024)
 
-    def test_deepep_disables_the_graph(self):
+    @pytest.mark.parametrize(
+        "transport",
+        [
+            {"all2all_backend": "deepep"},
+            {"speculative_algorithm": "MTP", "draft_all2all_backend": "deepep"},
+        ],
+    )
+    def test_deepep_disables_the_graph(self, transport):
         from tokenspeed.runtime.execution.model_executor import (
             _resolve_prefill_graph_max_tokens,
         )
 
         # DeepEP's normal dispatch reports per-expert receive counts to the host,
         # and a host sync cannot be captured -- even when asked for explicitly.
-        assert (
-            _resolve_prefill_graph_max_tokens(self._args(all2all_backend="deepep"))
-        ) == (0)
+        assert (_resolve_prefill_graph_max_tokens(self._args(**transport))) == (0)
         assert (
             _resolve_prefill_graph_max_tokens(
-                self._args(all2all_backend="deepep", prefill_graph_max_tokens=2048)
+                self._args(**transport, prefill_graph_max_tokens=2048)
             )
         ) == (0)
 

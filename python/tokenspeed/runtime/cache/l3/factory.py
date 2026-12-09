@@ -106,6 +106,12 @@ def _kv_producer_options(
         ),
         "moe_mxfp4_fp8_activation": args.moe_mxfp4_fp8_activation,
         "all2all_backend": args.all2all_backend,
+        **(
+            {"draft_all2all_backend": args.draft_all2all_backend}
+            if draft_dtype
+            and args.draft_all2all_backend not in (None, args.all2all_backend)
+            else {}
+        ),
         "deepep_mode": args.deepep_mode,
         "attn_head_tp_size": mapping.attn.head_tp_size,
         "attn_kvp_size": mapping.attn.kvp_size,

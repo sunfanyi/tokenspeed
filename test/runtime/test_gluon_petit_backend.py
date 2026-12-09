@@ -98,6 +98,7 @@ def _validation_args(
         moe_backend=moe_backend,
         draft_moe_backend=draft_moe_backend,
         all2all_backend=all2all_backend,
+        draft_all2all_backend=None,
         mapping=_mapping(),
         enable_eplb=False,
         ep_num_redundant_experts=0,

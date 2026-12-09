@@ -219,6 +219,7 @@ def _checkpoint_architectures(
     return list(architectures) if isinstance(architectures, list) else []
 
 
+_ALL2ALL_BACKENDS = ("none", "agrs", "deepep", "flashinfer", "gluon_petit")
 _MEGA_MOE_BACKENDS = ("mega_moe", "deep_gemm_mega_moe")
 
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
@@ -737,6 +738,7 @@ class ServerArgs:
     # W4A8 on Hopper). Off keeps the checkpoint's BF16 activation contract.
     moe_mxfp4_fp8_activation: bool = False
     all2all_backend: str = "none"
+    draft_all2all_backend: str | None = None
     deepep_mode: Literal["auto", "normal", "low_latency"] = "auto"
     disable_flashinfer_cutlass_moe_fp4_allgather: bool = False
 
@@ -2851,6 +2853,12 @@ class ServerArgs:
                 f"{self.sampling_backend} has no recursive tree rejection sampler"
             )
 
+    def uses_deepep(self) -> bool:
+        return self.all2all_backend == "deepep" or (
+            self.speculative_algorithm is not None
+            and self.draft_all2all_backend == "deepep"
+        )
+
     def resolve_communication(self):
         from tokenspeed_kernel.ops.communication.iris_support import (
             iris_kernels_supported,
@@ -2888,7 +2896,7 @@ class ServerArgs:
             )
 
         if (
-            self.all2all_backend == "deepep"
+            self.uses_deepep()
             and self.deepep_mode == "normal"
             and not self.enforce_eager
         ):
@@ -3746,7 +3754,7 @@ class ServerArgs:
             raise ValueError("--enable-memory-saver requires --weight-memory-policy")
         if self.enable_memory_saver and current_platform().is_ppu:
             if (
-                self.all2all_backend == "deepep"
+                self.uses_deepep()
                 or self.moe_backend in _MEGA_MOE_BACKENDS
                 or (
                     self.speculative_algorithm is not None
@@ -3935,33 +3943,32 @@ class ServerArgs:
 
         MoELayer owns hardware, MoE topology, and expert compatibility checks.
         """
-        active_moe_backends = [("target", self.moe_backend)]
+        roles = [("target", self.moe_backend, self.all2all_backend)]
         if self.speculative_algorithm is not None:
-            active_moe_backends.append(
-                ("draft", self.draft_moe_backend or self.moe_backend)
-            )
-        gluon_petit_roles = [
-            role for role, backend in active_moe_backends if backend == "gluon_petit"
-        ]
-        if self.all2all_backend == "gluon_petit":
-            mismatched_roles = [
-                f"{role}={backend}"
-                for role, backend in active_moe_backends
-                if backend != "gluon_petit"
-            ]
-            if mismatched_roles:
-                raise ValueError(
-                    "Gluon Petit MegaMoE requires every active MoE backend to "
-                    "match --all2all-backend gluon_petit; incompatible "
-                    + ", ".join(mismatched_roles)
+            roles.append(
+                (
+                    "draft",
+                    self.draft_moe_backend or self.moe_backend,
+                    self.draft_all2all_backend or self.all2all_backend,
                 )
-        elif gluon_petit_roles:
-            raise ValueError(
-                "Gluon Petit MegaMoE requires --all2all-backend gluon_petit "
-                f"for the active {', '.join(gluon_petit_roles)} MoE backend"
             )
+        for role, backend, transport in roles:
+            if backend == "gluon_petit" and transport != "gluon_petit":
+                option = (
+                    "--all2all-backend"
+                    if role == "target"
+                    else "--draft-all2all-backend"
+                )
+                raise ValueError(
+                    f"Gluon Petit MegaMoE requires {option} gluon_petit for {role}"
+                )
+            if transport == "gluon_petit" and backend != "gluon_petit":
+                raise ValueError(
+                    "Gluon Petit MegaMoE requires matching compute and transport; "
+                    f"incompatible {role}={backend}"
+                )
 
-        if gluon_petit_roles:
+        if any(backend == "gluon_petit" for _, backend, _ in roles):
             if self.dtype != "bfloat16":
                 raise ValueError(
                     "Gluon Petit MegaMoE requires --dtype bfloat16; "
@@ -4009,6 +4016,11 @@ class ServerArgs:
             unsupported.append(f"--disaggregation-mode {self.disaggregation_mode}")
         if self.all2all_backend != "none":
             unsupported.append(f"--all2all-backend {self.all2all_backend}")
+        if self.speculative_algorithm and self.draft_all2all_backend not in (
+            None,
+            "none",
+        ):
+            unsupported.append(f"--draft-all2all-backend {self.draft_all2all_backend}")
         if self.enable_allreduce_fusion:
             unsupported.append("--enable-allreduce-fusion")
         if self.enable_eplb:
@@ -5803,10 +5815,16 @@ class ServerArgs:
             metavar="ALL2ALL_BACKEND",
             type=str,
             default=ServerArgs.all2all_backend,
-            choices=["none", "agrs", "deepep", "flashinfer", "gluon_petit"],
+            choices=_ALL2ALL_BACKENDS,
             help="MoE communication backend. agrs and flashinfer explicitly select "
             "the Kimi-K3 attention-DP transport; gluon_petit selects the fused "
             "Petit MegaMoE transport; none preserves existing behavior.",
+        )
+        parser.add_argument(
+            "--draft-all2all-backend",
+            choices=_ALL2ALL_BACKENDS,
+            default=ServerArgs.draft_all2all_backend,
+            help="MoE communication backend for the draft model. Defaults to --all2all-backend.",
         )
         parser.add_argument(
             "--deepep-mode",

@@ -27,6 +27,35 @@ from tokenspeed.runtime.utils.env import (
 from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
 
 
+@pytest.mark.parametrize(
+    "spec_flags,mode,eager",
+    [
+        ([], "normal", False),
+        (["--speculative-algorithm", "MTP"], "normal", True),
+        (["--speculative-algorithm", "MTP"], "low_latency", False),
+    ],
+)
+def test_only_active_draft_deepep_normal_disables_decode_graphs(
+    spec_flags, mode, eager
+):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--all2all-backend",
+            "none",
+            "--draft-all2all-backend",
+            "deepep",
+            "--deepep-mode",
+            mode,
+            *spec_flags,
+        ]
+    )
+    assert args.all2all_backend == "none"
+    assert args.draft_all2all_backend == "deepep"
+    assert args.enforce_eager is eager
+
+
 def test_head_tp_exchange_max_rows_reaches_model_initialization():
     original = global_server_args_dict.copy()
     try:

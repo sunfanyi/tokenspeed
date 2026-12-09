@@ -274,14 +274,11 @@ def _resolve_prefill_graph_max_tokens(server_args) -> int:
     """Largest prefill-graph bucket: explicit value, or min(8192, chunk, kv budget).
 
     Returns 0 on a disaggregated Decode worker, which never executes Prefill,
-    or when the MoE all-to-all backend is DeepEP: an extend-shaped forward
+    or when either model uses DeepEP: an extend-shaped forward
     takes DeepEP's normal dispatch, whose per-expert receive counts come back
     to the host, and a host sync cannot be captured.
     """
-    if (
-        server_args.disaggregation_mode == "decode"
-        or server_args.all2all_backend == "deepep"
-    ):
+    if server_args.disaggregation_mode == "decode" or server_args.uses_deepep():
         return 0
     if server_args.prefill_graph_max_tokens is not None:
         return int(server_args.prefill_graph_max_tokens)

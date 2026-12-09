@@ -406,7 +406,7 @@ def test_the_boot_floor_reads_both_knobs(
 ) -> None:
     server_args = SimpleNamespace(
         disaggregation_mode="null",
-        all2all_backend="none",
+        uses_deepep=lambda: False,
         prefill_graph_max_tokens=ceiling,
         chunked_prefill_size=8192,
         max_total_tokens=None,

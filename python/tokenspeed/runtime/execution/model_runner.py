@@ -199,15 +199,6 @@ class ModelRunner:
             hf_config=model_config.hf_config,
         )
 
-        draft_moe_override = (
-            self.is_draft_worker
-            and server_args.draft_moe_backend is not None
-            and server_args.draft_moe_backend != server_args.moe_backend
-        )
-        if draft_moe_override:
-            saved_moe_backend = server_args.moe_backend
-            server_args.moe_backend = server_args.draft_moe_backend
-
         # Auto-detect FP8 KV cache from checkpoint quant config (e.g. NVFP4 models
         # with kv_cache_quant_algo: "FP8" in hf_quant_config.json).
         if server_args.kv_cache_dtype == "auto":
@@ -221,22 +212,32 @@ class ModelRunner:
                         f"quant config (kv_cache_quant_algo={kv_algo!s})",
                     )
 
-        global_server_args_dict_update(server_args)
-        initialize_moe_config(server_args)
-
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=server_args.enable_memory_saver, device=self.device
         )
-        # Layers and checkpoint loaders capture their model's placement at construction.
-        # Restore the target global after building a draft; the two banks have different ids.
+        # Layers capture their runner's transport and expert placement at construction.
         target_placement = get_global_expert_location_metadata()
-        with self.memory_saver_adapter.named_region("runtime_states"):
-            self.expert_placement = build_expert_placement(
-                server_args, model_config, draft=self.is_draft_worker
+        override_moe = self.is_draft_worker and (
+            server_args.draft_moe_backend is not None
+            or server_args.draft_all2all_backend is not None
+        )
+        if override_moe:
+            target_backends = server_args.moe_backend, server_args.all2all_backend
+            server_args.moe_backend = (
+                server_args.draft_moe_backend or server_args.moe_backend
             )
-        self.expert_location_updater: ExpertLocationUpdater | None = None
-        set_global_expert_location_metadata(self.expert_placement)
+            server_args.all2all_backend = (
+                server_args.draft_all2all_backend or server_args.all2all_backend
+            )
         try:
+            global_server_args_dict_update(server_args)
+            initialize_moe_config(server_args)
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self.expert_placement = build_expert_placement(
+                    server_args, model_config, draft=self.is_draft_worker
+                )
+            self.expert_location_updater: ExpertLocationUpdater | None = None
+            set_global_expert_location_metadata(self.expert_placement)
             self.load_model()
             if (
                 server_args.enable_eplb
@@ -252,10 +253,10 @@ class ModelRunner:
         finally:
             if self.is_draft_worker:
                 set_global_expert_location_metadata(target_placement)
-        if draft_moe_override:
-            server_args.moe_backend = saved_moe_backend
-            global_server_args_dict_update(server_args)
-            initialize_moe_config(server_args)
+            if override_moe:
+                server_args.moe_backend, server_args.all2all_backend = target_backends
+                global_server_args_dict_update(server_args)
+                initialize_moe_config(server_args)
 
     def load_model(self):
         loaded = WeightLoader.load_model_with_metadata(
