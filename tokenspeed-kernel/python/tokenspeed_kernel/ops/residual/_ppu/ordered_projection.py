@@ -127,7 +127,9 @@ def ordered_projection(
         num_warps=4,
         num_stages=2,
     )
-    _ordered_hc_epilogue[(rows, triton.cdiv(projection_rows, 32))](
+    # Give each lane of this four-warp CTA a column in the ordered reduction.
+    block = 128
+    _ordered_hc_epilogue[(rows, triton.cdiv(projection_rows, block))](
         partial,
         activated,
         inject if inject is not None else activated,
@@ -138,7 +140,7 @@ def ordered_projection(
         hc_count,
         inject is not None,
         splits,
-        32,
+        block,
         num_warps=4,
     )
     return activated, inject
