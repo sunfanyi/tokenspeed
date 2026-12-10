@@ -2845,6 +2845,11 @@ class ServerArgs:
 
     def _validate_speculative_sampling(self):
         """Check capabilities that are known before loading the draft model."""
+        if self.sampling_backend == "sonic" and not self.eagle_harness:
+            from tokenspeed.runtime.sampling.registry import sonic_tree_supported
+
+            if sonic_tree_supported():
+                return
         if self.speculative_draft_tree and self.sampling_backend not in (
             "flashinfer",
             "triton",

@@ -269,8 +269,12 @@ is a point proposal. Greedy requests follow the canonical argmax path.
 Triton uses the same recursive rule for top-p-only and mixed batches.
 
 The tree's topology and per-parent proposal tables are local to a request
-slot. A linear PD frame cannot represent them. Sonic exposes sampled node
-IDs without the target distributions needed for recursive rejection.
+slot. A linear PD frame cannot represent them.
+
+On PPU, Sonic draws from the target distribution at each node, using
+the node's depth for the random key and its ancestor path for penalties.
+The walk accepts the child matching its parent's draw. A sharded head
+gathers candidates before drawing, just as it does for a chain.
 
 Backends that can do none of these keep `supports_tree_verify = False` and the
 executor refuses tree drafting with them at startup.

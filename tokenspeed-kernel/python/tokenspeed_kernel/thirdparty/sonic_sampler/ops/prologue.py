@@ -191,7 +191,9 @@ def decode_counts(
             step_mask = timesteps < lookahead
 
             drafted = tl.load(
-                t_ptr + (margin * stride_t) + timesteps, mask=step_mask, other=-1
+                t_ptr + (margin.to(tl.int64) * stride_t) + timesteps,
+                mask=step_mask,
+                other=-1,
             )
 
             decode += tl.sum((drafted[:, None] == cols[None, :]).to(tl.int32), axis=0)

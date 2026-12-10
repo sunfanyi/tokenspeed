@@ -481,3 +481,11 @@ runtime-state memory region.
 The canonical softmax groups rows only within its original dispatch recipe:
 steps whose serial batch uses the split-vocabulary reduction never become a
 single-CTA reduction merely because several steps are sampled together.
+
+## Sonic tree vocabulary shards
+
+Each vocabulary shard returns its best candidates and their global token
+IDs. The merge uses the same per-depth random key and ancestor penalties
+as a full-vocabulary draw. FP32 score reads follow the node's ancestor
+path. Ancestor offsets use 64-bit arithmetic before multiplication by the
+row stride. Consumers that need full logits still receive complete rows.

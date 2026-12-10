@@ -48,8 +48,11 @@ from tokenspeed_kernel.thirdparty.sonic_sampler.ops.base import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and current_platform().is_nvidia),
-    reason="sonic's kernels run on NVIDIA GPUs",
+    not (
+        torch.cuda.is_available()
+        and (current_platform().is_nvidia or current_platform().is_ppu)
+    ),
+    reason="Sonic kernels require NVIDIA or PPU",
 )
 
 VOCAB = 32768

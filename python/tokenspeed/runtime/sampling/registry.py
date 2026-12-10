@@ -54,7 +54,7 @@ _BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
         ("triton_full", "TritonFullSamplingBackend"),
     )
 }
-if current_platform().is_nvidia:
+if current_platform().is_nvidia or current_platform().is_ppu:
     _BACKEND_REGISTRY["sonic"] = ImportRef(
         "tokenspeed.runtime.sampling.backends.sonic", "SonicSamplingBackend"
     )
@@ -62,6 +62,11 @@ if current_platform().is_npu:
     _BACKEND_REGISTRY["ascend_full"] = ImportRef(
         "tokenspeed.runtime.sampling.backends.ascend_full", "AscendFullSamplingBackend"
     )
+
+
+def sonic_tree_supported() -> bool:
+    """PPU supports target draws on fixed trees without recursive rejection."""
+    return current_platform().is_ppu
 
 
 def _resolve_backend_name(name: str | None) -> str:
@@ -105,7 +110,7 @@ def _is_sampling_backend_available(backend_name: str) -> bool:
     if backend_name == "triton_full":
         return True
     if backend_name == "sonic":
-        return platform.is_nvidia
+        return platform.is_nvidia or platform.is_ppu
     if backend_name == "ascend_full":
         if not platform.is_npu:
             return False

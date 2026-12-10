@@ -17,3 +17,8 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+from pkgutil import extend_path
+
+# Joint collection must also find the repository's test.runtime and test.ci_system.
+__path__ = extend_path(__path__, __name__)
