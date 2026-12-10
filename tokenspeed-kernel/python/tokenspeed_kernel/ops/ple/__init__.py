@@ -487,12 +487,22 @@ def ple_conv_sequences(
         ):
             raise ValueError("windows is smaller than the requested block layout")
         write_windows = True
+    platform = current_platform()
     tiled = (
         total_tokens >= 1024
         and channels >= 1024
         and not write_windows
+        and tree_history is None
         and values.dtype == torch.bfloat16
-        and current_platform().is_blackwell
+        and (
+            platform.is_blackwell
+            or (
+                platform.is_ppu
+                and channels % 16 == 0
+                and total_tokens * channels >= 4 * 1024 * 1024
+                and total_tokens > 12 * batch_size
+            )
+        )
     )
     block_t, block_c = (8, 128) if tiled else (1, 256)
     use_pdl = pdl_enabled()

@@ -48,7 +48,11 @@ sequence and doesn't depend on the convolution output.
 
 On NVIDIA SM100 and SM103, BF16 convolution uses tiles of 8 tokens by 128
 channels when both dimensions are at least 1,024 and no per-token state windows
-are requested. A CTA loads the channel's weights once and broadcasts them over
+are requested. PPU uses the same tile for linear history when BF16 rows have a
+multiple of 16 channels and the batch covers at least 4 million (4 × 1024²)
+elements with over 12 tokens per request on average. Smaller launches and
+state-heavy batches favor the single-token tile on PPU.
+A CTA loads the channel's weights once and broadcasts them over
 the tile. Tokens resolve their own request and position, so a tile can span a
 request boundary. Short batches and batches that write verify windows use one
 token per CTA.

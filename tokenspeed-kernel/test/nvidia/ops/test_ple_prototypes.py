@@ -317,8 +317,9 @@ def test_conv_runtime_bounds(lengths, write_final, windows, pdl):
 
 
 def test_conv_token_tiles_across_request_boundaries():
-    if not current_platform().is_blackwell:
-        pytest.skip("token-tiled convolution requires NVIDIA SM100 or SM103")
+    platform = current_platform()
+    if not (platform.is_blackwell or platform.is_ppu):
+        pytest.skip("requires token-tiled PLE convolution")
 
     lengths, channels, state = (521, 0, 510), 10240, 9
     opts = {"device": "cuda", "dtype": torch.bfloat16}
