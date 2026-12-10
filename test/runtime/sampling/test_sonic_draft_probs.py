@@ -67,8 +67,13 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and current_platform().is_nvidia),
-    reason="sonic's kernels run on NVIDIA GPUs",
+    not torch.cuda.is_available()
+    or not (current_platform().is_nvidia or current_platform().is_ppu),
+    reason="Sonic requires NVIDIA or PPU",
+)
+requires_nvidia = pytest.mark.skipif(
+    not current_platform().is_nvidia,
+    reason="requires the NVIDIA DSpark backend",
 )
 
 VOCAB = 1024
@@ -287,6 +292,7 @@ def _reference_dspark_markov_probs(
 
 
 @pytest.mark.parametrize("vocab", [512, 1024, 129280])
+@requires_nvidia
 def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
     from tokenspeed_kernel.ops.sampling.triton import dspark_markov
 
@@ -454,6 +460,7 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
         graph.reset()
 
 
+@requires_nvidia
 def test_sonic_dspark_markov_verify_matches_target_distribution():
     from tokenspeed.runtime.layers.vocab_parallel_embedding import (
         ParallelLMHead,
@@ -575,6 +582,7 @@ def test_sonic_dspark_markov_verify_matches_target_distribution():
     )
 
 
+@requires_nvidia
 def test_torch_small_vocab_topk_topp_renorm_matches_fused_extension():
     from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_renorm
 
