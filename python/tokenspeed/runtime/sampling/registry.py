@@ -64,6 +64,11 @@ if current_platform().is_npu:
     )
 
 
+def sonic_tree_supported() -> bool:
+    """PPU supports target draws on fixed trees without recursive rejection."""
+    return current_platform().is_ppu
+
+
 def _resolve_backend_name(name: str | None) -> str:
     if name is not None:
         return name

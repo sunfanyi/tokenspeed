@@ -165,6 +165,8 @@ def shard_candidates_kernel(
     d_ptr=None,  # Draft Probabilities -> [ P, γ, V_s ] over this rank's columns.
     stride_d=None,  # Slot Stride of Draft Probabilities.
     stride_dg: tl.constexpr = None,  # Step Stride of Draft Probabilities.
+    path_width: tl.constexpr = None,  # Fixed tree-path width; absent for chains.
+    path_stride=None,  # Runtime row stride of the ancestor-token table.
     whole: tl.constexpr = False,  # Whole-Vocabulary Rows Flag (``whole_block``).
     q_ptr=None,  # Cumulative Lengths -> [ B + 1 ].
     batch_size: tl.int32 = 0,  # Total Sequences -> B.
@@ -321,14 +323,14 @@ def shard_candidates_kernel(
                     timesteps,
                     vocab_size,
                     shard_offset,
-                    lookahead,
+                    lookahead if path_width is None else path_width,
                     False,
-                    lookahead > 0,
+                    lookahead > 0 or path_width is not None,
                     lookahead == 0,
                     stride_x,
                     stride_gr,
                     stride_cr,
-                    None,
+                    path_stride,
                     block_t,
                     max_k,
                     logit_scale,
