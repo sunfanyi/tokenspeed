@@ -43,16 +43,19 @@ _warmed_buffers: WeakSet = WeakSet()
 
 
 @triton.jit(
-    do_not_specialize=["rows"],
-    do_not_specialize_on_alignment=["rows"],
+    do_not_specialize=["rows", "row_start", "batch_rows"],
+    do_not_specialize_on_alignment=["rows", "row_start", "batch_rows"],
 )
-def _mask_routes_kernel(ids, output, live_requests, rows, TOPK: tl.constexpr):
+def _mask_routes_kernel(
+    ids, output, live_requests, rows, row_start, batch_rows, TOPK: tl.constexpr
+):
     offsets = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256)
     rows = rows.to(tl.int64)
     live = tl.load(live_requests).to(tl.int64)
     padded = tl.load(live_requests + 1).to(tl.int64)
     mask = offsets < rows * TOPK
-    valid = (offsets // TOPK + 1) * padded <= rows * live
+    batch_row = row_start.to(tl.int64) + offsets // TOPK
+    valid = (batch_row + 1) * padded <= batch_rows.to(tl.int64) * live
     value = tl.load(ids + offsets, mask=mask, other=-1)
     tl.store(output + offsets, tl.where(valid, value, -1), mask=mask)
 
@@ -143,11 +146,13 @@ def ppu_mxfp4_mega_moe_apply(
     max_num_tokens_per_gpu: int | None = None,
     do_finalize: bool = True,
     enable_pdl: bool = False,
+    routing_prepared: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """Collectively dispatch local rows and return fully combined BF16 rows.
 
     All EP ranks participate, including ranks with zero input rows. The
-    existing runner's live/padded request pair masks graph filler routes.
+    runner's live/padded request pair masks graph filler routes. For a slice
+    of a replicated batch, routing_prepared carries (first row, batch rows).
     """
     if not do_finalize or enable_pdl:
         raise ValueError("PPU MegaMoE requires full finalization without PDL")
@@ -165,11 +170,16 @@ def ppu_mxfp4_mega_moe_apply(
     buffer = _buffer(plan, w)
     ids = torch.empty(shape, device=x.device, dtype=torch.int64)
     if x.shape[0]:
+        row_start, batch_rows = (
+            (0, x.shape[0]) if routing_prepared is None else routing_prepared
+        )
         _mask_routes_kernel[(triton.cdiv(ids.numel(), 256),)](
             topk_ids.contiguous(),
             ids,
             mega_moe_live_requests(x.device),
             x.shape[0],
+            row_start,
+            batch_rows,
             w.top_k,
         )
     output = torch.empty_like(x)

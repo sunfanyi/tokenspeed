@@ -91,6 +91,7 @@ def test_qwen4_exp_prefetch_starts_at_preceding_layer(
     model.hyper_connection_mixer = _RecordingMixer()
     model.monokernel_state = None
     model.layers_to_capture = set()
+    model.use_mega_moe = False
     capture = _RecordingCapture() if capturing else None
     monkeypatch.setattr(
         qwen4_exp_module.BreakableCapture,

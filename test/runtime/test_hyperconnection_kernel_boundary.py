@@ -576,6 +576,7 @@ def _tail_fusion_model(
     model = Qwen4ExpModel.__new__(Qwen4ExpModel)
     torch.nn.Module.__init__(model)
     model.init_aux_capture()
+    model.use_mega_moe = False
     model.config = config
     model.hidden_size = config.hidden_size
     model.embed_tokens = torch.nn.Embedding(32, config.hidden_size)

@@ -320,6 +320,8 @@ class Qwen4ExpMonokernelDraftAttentionDecoderLayer(
 
 
 class Qwen4ExpDraftModel(Qwen4ExpModel):
+    # The draft layer returns all live rows, including after step-zero narrowing.
+    SUPPORTS_SHARDED_HC = False
     ATTENTION_LAYER_CLS = Qwen4ExpDraftAttentionDecoderLayer
     MONOKERNEL_ATTENTION_LAYER_CLS = Qwen4ExpMonokernelDraftAttentionDecoderLayer
 

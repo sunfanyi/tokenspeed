@@ -37,7 +37,11 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (
     Qwen4ExpTextConfig,
 )
 from tokenspeed.runtime.distributed.comm_manager import CommManager, gather_query_rows
-from tokenspeed.runtime.distributed.comm_ops import all_reduce
+from tokenspeed.runtime.distributed.comm_ops import (
+    all_gather,
+    all_reduce,
+    reduce_scatter,
+)
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
@@ -80,7 +84,10 @@ from tokenspeed.runtime.models.qwen3_5 import (
     _gdn_in_proj_stacked_mapping,
     build_qwen3_5_mlp,
 )
-from tokenspeed.runtime.models.qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
+from tokenspeed.runtime.models.qwen3_5_moe import (
+    Qwen3_5MoeSparseMoeBlock,
+    _uses_tep_row_sharding,
+)
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
@@ -151,6 +158,36 @@ class _Qwen4ExpRMSNormGated(nn.Module):
         return (value * self.weight.float()).flatten(-2).to(input_dtype)
 
 
+class _MegaMoERows:
+    """The contiguous token rows owned by one member of a shared TP/EP group."""
+
+    def __init__(self, mapping: Mapping, rows: int):
+        self.group = mapping.attn.tp_group
+        self.rows = rows
+        self.count = rows // mapping.attn.tp_size
+        self.start = self.count * mapping.attn.tp_rank
+
+    @classmethod
+    def for_decode(cls, mapping: Mapping, rows: int) -> _MegaMoERows | None:
+        # Reduce-scatter requires the same number of rows on every rank.
+        if (
+            not _uses_tep_row_sharding(mapping)
+            or rows == 0
+            or rows % mapping.attn.tp_size
+        ):
+            return None
+        return cls(mapping, rows)
+
+    def reduce(self, partial: torch.Tensor) -> torch.Tensor:
+        return reduce_scatter(partial.contiguous(), self.group)
+
+    def gather(self, local: torch.Tensor) -> torch.Tensor:
+        return all_gather(local, self.group, dim=0)
+
+    def local_residuals(self, residuals):
+        return tuple(v[self.start : self.start + self.count] for v in residuals)
+
+
 class _Qwen4ExpDecoderMixin:
     """Hyper-connection and PLE behavior shared by both decoder layer kinds."""
 
@@ -211,13 +248,21 @@ class _Qwen4ExpDecoderMixin:
         residuals,
         input_ids: torch.Tensor,
         ctx: ForwardContext,
+        shard: _MegaMoERows | None = None,
     ):
         if residuals is not None:
             if self.can_combine_before_attention():
-                return self.attn_hyper_connection.combine_mix(
+                mixed, residuals = self.attn_hyper_connection.combine_mix(
                     hidden_states, residuals, ctx
                 )
+                # Attention needs the mixed rows. The residuals stay local.
+                if shard is not None:
+                    mixed = shard.gather(mixed)
+                return mixed, residuals
             hidden_states = self.attn_hyper_connection.combine(hidden_states, residuals)
+            if shard is not None:
+                # PLE needs chronological rows from every HC branch.
+                hidden_states = shard.gather(hidden_states)
         expected = self.hc_count * self.hidden_size
         if hidden_states.shape[-1] == self.hidden_size:
             hidden_states = hidden_states.repeat(1, self.hc_count)
@@ -237,15 +282,23 @@ class _Qwen4ExpDecoderMixin:
             hidden_states = self.ple(hidden_states, input_ids, ctx)
             if plan is not None:
                 hidden_states = hidden_states.index_select(0, plan.local_row_ids)
-        return self.attn_hyper_connection.mix(hidden_states, normalized=None)
+        mixed, residuals = self.attn_hyper_connection.mix(
+            hidden_states, normalized=None
+        )
+        if shard is not None:
+            residuals = shard.local_residuals(residuals)
+        return mixed, residuals
 
     def _finish_attention(
         self,
         attention_output: torch.Tensor,
         residuals,
         ctx: ForwardContext,
+        shard: _MegaMoERows | None = None,
     ):
-        if not ctx.forward_mode.is_idle():
+        if shard is not None:
+            attention_output = shard.reduce(attention_output)
+        elif not ctx.forward_mode.is_idle():
             residual = residuals[0]
             if self.comm_manager.needs_pre_attn_all_gather():
                 # mix() ran on the gathered rows, but post_attn_comm expects
@@ -259,9 +312,19 @@ class _Qwen4ExpDecoderMixin:
         # attention output in the MLP's grouped norm before its mix projection.
         return self.mlp_hyper_connection.combine_mix(attention_output, residuals, ctx)
 
-    def _run_mlp(self, mixed: torch.Tensor, residuals, ctx: ForwardContext):
+    def _run_mlp(
+        self,
+        mixed: torch.Tensor,
+        residuals,
+        ctx: ForwardContext,
+        shard: _MegaMoERows | None = None,
+    ):
         num_global_tokens, max_tokens_per_gpu = self.comm_manager.get_num_tokens(ctx)
-        if self.is_moe:
+        if shard is not None:
+            output = self.mlp.forward_mega_moe_shard(
+                mixed, num_global_tokens, max_tokens_per_gpu, (shard.start, shard.rows)
+            )
+        elif self.is_moe:
             deferred_reduce = (
                 not self.mlp.use_deepep
                 and not self.mlp.use_mega_moe
@@ -356,11 +419,12 @@ class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLaye
         ctx: ForwardContext,
         input_ids: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None = None,
+        shard: _MegaMoERows | None = None,
         **kwargs,
     ):
         del kwargs
         mixed, residuals = self._prepare_attention(
-            hidden_states, residual, input_ids, ctx
+            hidden_states, residual, input_ids, ctx, shard
         )
         _capture_attention_input(mixed, aux_hidden_states)
         attention_output = mixed
@@ -377,8 +441,10 @@ class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLaye
                     attention_output = attention_output.index_select(
                         0, plan.local_row_ids
                     )
-        mixed, residuals = self._finish_attention(attention_output, residuals, ctx)
-        return self._run_mlp(mixed, residuals, ctx)
+        mixed, residuals = self._finish_attention(
+            attention_output, residuals, ctx, shard
+        )
+        return self._run_mlp(mixed, residuals, ctx, shard)
 
 
 class Qwen4ExpAttentionDecoderLayer(
@@ -546,11 +612,12 @@ class Qwen4ExpAttentionDecoderLayer(
         ctx: ForwardContext,
         input_ids: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None = None,
+        shard: _MegaMoERows | None = None,
         **kwargs,
     ):
         del kwargs
         mixed, residuals = self._prepare_attention(
-            hidden_states, residual, input_ids, ctx
+            hidden_states, residual, input_ids, ctx, shard
         )
         _capture_attention_input(mixed, aux_hidden_states)
         attention_output = (
@@ -558,8 +625,10 @@ class Qwen4ExpAttentionDecoderLayer(
             if ctx.forward_mode.is_idle()
             else self.self_attention(positions, mixed, ctx)
         )
-        mixed, residuals = self._finish_attention(attention_output, residuals, ctx)
-        return self._run_mlp(mixed, residuals, ctx)
+        mixed, residuals = self._finish_attention(
+            attention_output, residuals, ctx, shard
+        )
+        return self._run_mlp(mixed, residuals, ctx, shard)
 
 
 class Qwen4ExpMonokernelLinearDecoderLayer(
@@ -577,6 +646,7 @@ class Qwen4ExpMonokernelAttentionDecoderLayer(
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     """Qwen4-Exp decoder backbone returning logits-width and HC-width states."""
 
+    SUPPORTS_SHARDED_HC = True
     ATTENTION_LAYER_CLS = Qwen4ExpAttentionDecoderLayer
     LINEAR_LAYER_CLS = Qwen4ExpLinearDecoderLayer
     # The layer classes with --decode-monokernel.
@@ -627,6 +697,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         # The state that the monokernel layers share, set after loading by
         # enable_decode_monokernels. None with the regular layers.
         self.monokernel_state: MonokernelState | None = None
+        self.use_mega_moe = bool(self.layers) and all(
+            isinstance(layer.mlp, Qwen3_5MoeSparseMoeBlock) and layer.mlp.use_mega_moe
+            for layer in self.layers
+        )
         self.qsa_indexers = tuple(
             layer.indexer
             for layer in self.layers
@@ -686,6 +760,16 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 .clone(memory_format=torch.contiguous_format)
             )
         rows = input_ids.shape[0]
+        shard = None
+        if (
+            self.SUPPORTS_SHARDED_HC
+            and self.use_mega_moe
+            and ctx.forward_mode.is_decode()
+            and self.monokernel_state is None
+            and input_deepstack_embeds is None
+        ):
+            shard = _MegaMoERows.for_decode(self.mapping, rows)
+        shard_kwargs = {"shard": shard} if shard is not None else {}
         if self.monokernel_state is not None:
             self.monokernel_state.start_step()
         if self.layers and self.layers[0].prefetches_ple(rows, ctx):
@@ -706,6 +790,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 ctx=ctx,
                 input_ids=input_ids,
                 aux_hidden_states=aux_hidden_states if capture else None,
+                **shard_kwargs,
             )
             if capture and ctx.target_capture_sink is not None:
                 notify_target_capture(
@@ -735,7 +820,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if lm_head_input is not None:
                 # The last layer's launch also ran the final mixer.
                 return lm_head_input, [hidden_states]
-        if self.layers and self.layers[-1].comm_manager.needs_final_all_gather():
+        if shard is not None:
+            # MTP needs all HC streams at the target output.
+            hidden_states = shard.gather(
+                self.layers[-1].mlp_hyper_connection.combine(hidden_states, residual)
+            )
+            residual = None
+        elif self.layers and self.layers[-1].comm_manager.needs_final_all_gather():
             if residual is not None:
                 hidden_states = self.layers[-1].mlp_hyper_connection.combine(
                     hidden_states, residual

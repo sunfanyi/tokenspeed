@@ -37,6 +37,7 @@ from torch import nn
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig
 from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
 from tokenspeed.runtime.distributed.comm_manager import CommManager
+from tokenspeed.runtime.distributed.comm_ops import all_gather
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_step import (
@@ -62,7 +63,7 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
 from tokenspeed.runtime.layers.quantization.utils import should_exclude_quant_module
-from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils import add_prefix, ceil_div
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -195,6 +196,24 @@ class Qwen3_5MoeMLP(GatedMLP):
         )
 
 
+def _uses_tep_row_sharding(mapping: Mapping) -> bool:
+    attn = mapping.attn
+    return (
+        attn.tp_size > 1
+        and not attn.has_qcp
+        and mapping.moe.tp_size == 1
+        and attn.tp_group == mapping.moe.ep_group
+    )
+
+
+def _mxfp4_mega_moe_capacity(mapping: Mapping) -> int:
+    """All ranks reserve enough input rows for the largest local shard."""
+    rows = mega_moe_capacity(mapping.attn.dp_size)
+    if _uses_tep_row_sharding(mapping):
+        return ceil_div(rows, mapping.attn.tp_size)
+    return rows
+
+
 class Qwen3_5MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -236,7 +255,6 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                     isinstance(config, Qwen4ExpTextConfig)
                     and isinstance(quant_config, Mxfp4Config)
                     and current_platform().is_ppu
-                    and mapping.attn.has_qcp
                     and mapping.moe.tp_size == 1
                     and mapping.attn.tp_group == mapping.moe.ep_group
                 ):
@@ -285,7 +303,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             },
             routing_mode="precomputed_topk" if self.use_mega_moe else None,
             persistent_max_num_tokens_per_gpu=(
-                mega_moe_capacity(mapping.attn.dp_size)
+                _mxfp4_mega_moe_capacity(mapping)
                 if self.use_mega_moe and isinstance(quant_config, Mxfp4Config)
                 else None
             ),
@@ -325,12 +343,12 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         """Warm the selected MoE backend before capture, including route kernels."""
         plan = self.experts.plan
         if plan.get("warmup") is not None:
+            # The warmup API takes global rows. MegaMoE uses the plan's local capacity.
+            batch_rows = mega_moe_capacity(self.mapping.attn.dp_size)
             moe_warmup(
                 plan,
                 self.experts,
-                max_num_tokens=(
-                    _mxfp4_mega_moe_capacity(self.mapping) * self.mapping.attn.dp_size
-                ),
+                max_num_tokens=batch_rows * self.mapping.attn.dp_size,
             )
 
     def nvfp4_global_scale(self) -> torch.Tensor | None:
@@ -372,9 +390,38 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         ctx: ForwardContext,
     ) -> torch.Tensor:
         """Route each token once and return the row layout of the caller."""
-        scatter_decode = self.mapping.attn.has_qcp and ctx.query_shard is None
-        if scatter_decode:
+        attn = self.mapping.attn
+        scatter_rows = (
+            attn.has_qcp or self.comm_manager.use_all_reduce(is_moe=True)
+        ) and ctx.query_shard is None
+        batch_rows = hidden_states.shape[0]
+        row_shard = None
+        if scatter_rows:
+            if not attn.has_qcp:
+                # Replicated TEP rows share one live prefix across all ranks.
+                counts = self.comm_manager.attn_tp_group_scattered_num_tokens(ctx)
+                row_shard = (sum(counts[: attn.tp_rank]), batch_rows)
             hidden_states = self.comm_manager.slice_scattered_rows(hidden_states, ctx)
+        output = self.forward_mega_moe_shard(
+            hidden_states, num_global_tokens, max_num_tokens_per_gpu, row_shard
+        )
+        if row_shard is not None and 0 < batch_rows < attn.tp_size:
+            # Only trailing ranks are empty, so one slice drops all padding.
+            if output.shape[0] == 0:
+                output = output.new_zeros((1, output.shape[1]))
+            return all_gather(output, attn.tp_group, dim=0)[:batch_rows]
+        if scatter_rows:
+            return self.comm_manager.gather_scattered_rows(output, ctx)
+        return output
+
+    def forward_mega_moe_shard(
+        self,
+        hidden_states: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+        row_shard: tuple[int, int] | None,
+    ) -> torch.Tensor:
+        """Run local shared and routed experts, preserving global padding offsets."""
         num_tokens = hidden_states.shape[0]
         if num_tokens > 0:
             router_logits, _ = self.gate(hidden_states)
@@ -410,6 +457,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=True,
+                routing_prepared=row_shard,
                 routing_staged=False,
             )
         if shared_output is not None:
@@ -419,8 +467,6 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 shared_output,
                 output,
             )
-        if scatter_decode:
-            return self.comm_manager.gather_scattered_rows(output, ctx)
         return output
 
     def _try_router_quantization(self, hidden_states, ctx):

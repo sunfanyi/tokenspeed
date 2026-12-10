@@ -41,7 +41,7 @@ from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeSparseMoeBlock,
 )
-from tokenspeed.runtime.models.qwen4_exp import load_qwen4_exp_weights
+from tokenspeed.runtime.models.qwen4_exp import _MegaMoERows, load_qwen4_exp_weights
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -72,6 +72,40 @@ def test_capacity_includes_prefill_and_verify(
     }.items():
         monkeypatch.setitem(global_server_args_dict, key, value)
     assert mega_moe_capacity(mapping.attn.dp_size) == expected
+
+
+@pytest.mark.parametrize(
+    "tp,ep,qcp,prefill,graph,verify,expected",
+    [
+        (8, 8, 1, 32768, 0, 1, 4096),
+        (8, 8, 1, 32769, 0, 1, 4097),
+        (8, 8, 1, 16, 129, 1, 17),
+        (8, 8, 1, 16, 0, 4, 9),
+        (8, 8, 8, 32768, 0, 1, 32768),
+        (4, 8, 1, 32768, 0, 1, 32768),
+    ],
+)
+def test_mega_moe_capacity_per_rank(
+    monkeypatch, tp, ep, qcp, prefill, graph, verify, expected
+):
+    for key, value in {
+        "chunked_prefill_size": prefill,
+        "prefill_graph_max_tokens": graph,
+        "max_num_seqs": 16,
+        "max_cudagraph_capture_size": 17,
+        "speculative_num_draft_tokens": verify,
+    }.items():
+        monkeypatch.setitem(global_server_args_dict, key, value)
+    for rank in range(tp):
+        mapping = Mapping(
+            rank=rank,
+            world_size=8,
+            attn_tp_size=tp,
+            attn_qcp_size=qcp,
+            moe_tp_size=1,
+            moe_ep_size=ep,
+        )
+        assert _mxfp4_mega_moe_capacity(mapping) == expected
 
 
 @pytest.mark.parametrize("max_model_len", [None, 0])
@@ -286,4 +320,160 @@ def test_distributed_qwen4_shared_expert_forward(monkeypatch):
             torch.cuda.synchronize()
             torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
     finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("tp,rows", [(2, 2), (4, 16), (8, 16), (8, 32)])
+def test_tep_hc_token_ownership(tp, rows):
+    residual = torch.arange(rows * 32).reshape(rows, 32)
+    residuals = (residual, residual + 1, residual[:, :4])
+    for rank in range(tp):
+        mapping = Mapping(
+            rank=rank, world_size=tp, attn_tp_size=tp, moe_tp_size=1, moe_ep_size=tp
+        )
+        shard = _MegaMoERows.for_decode(mapping, rows)
+        assert shard is not None
+        assert shard.start == rank * (rows // tp)
+        assert shard.rows == rows
+        local = shard.local_residuals(residuals)
+        for part, full in zip(local, residuals, strict=True):
+            torch.testing.assert_close(part, full.chunk(tp)[rank])
+
+
+@pytest.mark.parametrize(
+    "tp,ep,qcp,rows",
+    [
+        (8, 8, 1, 0),
+        (8, 8, 1, 4),
+        (8, 8, 1, 12),
+        (4, 8, 1, 16),
+        (8, 8, 8, 16),
+        (1, 1, 1, 8),
+    ],
+)
+def test_tep_preserves_other_row_layouts(tp, ep, qcp, rows):
+    mapping = Mapping(
+        rank=0,
+        world_size=8,
+        attn_tp_size=tp,
+        attn_qcp_size=qcp,
+        moe_tp_size=1,
+        moe_ep_size=ep,
+    )
+    assert _MegaMoERows.for_decode(mapping, rows) is None
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) != 4,
+    reason="Run with torchrun --nproc-per-node=4 on PPUs",
+)
+@torch.no_grad()
+def test_tep_draft_returns_live_rows(monkeypatch):
+    import torch.distributed as dist
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.thirdparty.sail_mega_moe import destroy_buffers
+
+    from tokenspeed.runtime.distributed import comm_ops
+    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.linear import LinearBase
+    from tokenspeed.runtime.models.qwen4_exp_nextn import Qwen4ExpDraftModel
+
+    if not current_platform().is_ppu:
+        pytest.skip("PPU MegaMoE required")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    previous = torch.get_default_dtype()
+    dist.init_process_group("nccl", device_id=device)
+    try:
+        mapping = Mapping(
+            rank=dist.get_rank(),
+            world_size=4,
+            attn_tp_size=4,
+            moe_tp_size=1,
+            moe_ep_size=4,
+        )
+        backend = NcclBackend()
+        monkeypatch.setattr(comm_ops, "get_global_backend", lambda: backend)
+        monkeypatch.setattr(
+            process_group_manager,
+            "get_process_group",
+            lambda *args, **kwargs: dist.group.WORLD,
+        )
+        monkeypatch.setattr(moe_utils, "MOE_BACKEND", MoeBackend.MEGA_MOE)
+        monkeypatch.setattr(moe_utils, "ALL2ALL_BACKEND", All2AllBackend.NONE)
+        for key, value in {
+            "mapping": mapping,
+            "chunked_prefill_size": 64,
+            "prefill_graph_max_tokens": 0,
+            "max_num_seqs": 8,
+            "max_cudagraph_capture_size": 8,
+            "speculative_num_draft_tokens": 4,
+        }.items():
+            monkeypatch.setitem(global_server_args_dict, key, value)
+        config = Qwen4ExpTextConfig(
+            hidden_size=1024,
+            hc_lowrank=128,
+            vocab_size=512,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            num_attention_heads=8,
+            num_key_value_heads=4,
+            head_dim=128,
+            max_position_embeddings=128,
+            num_experts=16,
+            num_experts_per_tok=4,
+            moe_intermediate_size=128,
+            shared_expert_intermediate_size=0,
+        )
+        config.dtype = torch.bfloat16
+        torch.set_default_dtype(torch.bfloat16)
+        quant = Mxfp4Config.from_config(
+            {"quant_method": "mxfp4", "fp8_channelwise_layers": []}
+        )
+        with torch.device(device):
+            draft = Qwen4ExpDraftModel(config, mapping, quant, prefix="mtp")
+        layer = draft.layers[0]
+        for name, param in draft.named_parameters():
+            param.fill_(127 if "scale" in name and param.dtype == torch.uint8 else 0)
+        for module in layer.mlp.modules():
+            if isinstance(module, LinearBase):
+                module.quant_method.process_weights_after_loading(module)
+        experts = layer.mlp.experts
+        experts.process_weights_after_loading(experts)
+        assert experts.plan["persistent_max_num_tokens_per_gpu"] == 16
+
+        # Replace the KV cache lookup while preserving step-zero row selection.
+        def attention(positions, mixed, ctx):
+            return (
+                mixed
+                if ctx.gather_ids is None
+                else mixed.index_select(0, ctx.gather_ids)
+            )
+
+        monkeypatch.setattr(layer, "self_attention", attention)
+        ids = torch.arange(8, device=device)
+        inputs = torch.zeros(8, config.hc_count * config.hidden_size, device=device)
+        for live_rows in (8, 2):
+            ctx = ForwardContext(
+                attn_backend=None,
+                token_to_kv_pool=None,
+                bs=live_rows,
+                num_extends=0,
+                input_num_tokens=8,
+                forward_mode=ForwardMode.DECODE,
+                output_layout=ForwardOutputLayout(0, 0, live_rows, 1),
+                collective_num_tokens=live_rows,
+            )
+            if live_rows == 2:
+                ctx.draft_narrowing = object()
+                ctx.gather_ids = torch.tensor([3, 7], device=device)
+            output, (residual,) = draft(ids, ids, ctx, input_embeds=inputs)
+            assert output.shape == (live_rows, config.hidden_size)
+            assert residual.shape == (live_rows, inputs.shape[1])
+    finally:
+        torch.set_default_dtype(previous)
+        destroy_buffers()
         dist.destroy_process_group()

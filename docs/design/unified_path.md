@@ -20,6 +20,17 @@ path nothing exercised routinely.
 
 ## Invariants
 
+When Qwen4-Exp attention TP and MegaMoE EP share a group without QCP,
+each rank reserves space for the largest token shard, rounding up for
+uneven batches. Target decode can reduce-scatter the attention output
+and keep residuals local through MegaMoE and the next hyper-connection
+mix. Attention gathers the mixed rows. PLE and the MTP target output
+need all residual streams.
+
+Uneven batches and MTP draft layers use all-reduce and split rows at
+MegaMoE. The draft layer returns all live rows. Both layouts mask graph
+padding using each shard's offset in the full batch.
+
 For models with reduce-scattered MoE input, the scheduler already supplies the
 live token count for every attention DP group. Before decode graph replay the
 runner intersects each fixed TP shard with its group's live prefix and copies
