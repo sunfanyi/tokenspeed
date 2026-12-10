@@ -28,6 +28,7 @@ import re
 import pytest
 import torch
 
+from tokenspeed.runtime.distributed import comm_manager
 from tokenspeed.runtime.distributed.comm_manager import CommManager, gather_query_rows
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.query_shard import (
@@ -678,3 +679,61 @@ def test_gather_query_rows_restores_chronological_payloads(monkeypatch, lengths,
         )
         actual = gather_query_rows(shard, plan, tuple(range(4)))
         torch.testing.assert_close(actual, span, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize(
+    "size,lengths,route",
+    [
+        (8, [], None),
+        (8, [1] * 32, "reduce_scatter"),
+        (8, [3, 4], "all_reduce"),
+        (8, [3, 5], "all_reduce"),  # identical modeled wire volume
+        (8, [4, 5], "reduce_scatter"),
+        (3, [4, 7, 11], "reduce_scatter"),
+    ],
+)
+def test_reduce_query_rows_uses_compact_transport_on_every_rank(
+    monkeypatch, size, lengths, route, batch_invariant
+):
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(
+        global_server_args_dict, "batch_invariant_collectives", batch_invariant
+    )
+    if batch_invariant and route is not None:
+        route = "reduce_scatter"
+    total = sum(lengths)
+    payload = torch.arange(total * 6).reshape(total, 2, 3).to(torch.bfloat16)
+    # Non-contiguous projection outputs and distinct per-rank contributions.
+    parts = [(payload + rank).transpose(1, 2) for rank in range(size)]
+    expected = torch.stack(parts).float().sum(0).bfloat16()
+    group = tuple(range(size))
+    owners = _zigzag_rows(lengths, size)
+    for plan in _plans(total, lengths, size):
+        calls = []
+        own = torch.tensor(owners[plan.rank], dtype=torch.int64)
+        before = parts[plan.rank].clone()
+
+        def all_reduce(x, peers):
+            assert peers == group and x.is_contiguous()
+            assert torch.equal(x, before)
+            calls.append("all_reduce")
+            return x.copy_(expected)
+
+        def reduce_scatter(x, peers):
+            assert peers == group and x.is_contiguous()
+            width = max(plan.row_counts)
+            start = plan.rank * width
+            assert torch.equal(x[start : start + own.numel()], before[own])
+            calls.append("reduce_scatter")
+            local = x.new_empty((width, *x.shape[1:]))
+            local[: own.numel()].copy_(expected[own])
+            return local
+
+        monkeypatch.setattr(comm_manager, "all_reduce", all_reduce)
+        monkeypatch.setattr(comm_manager, "reduce_scatter", reduce_scatter)
+        actual = comm_manager.reduce_query_rows(parts[plan.rank], plan, group)
+        assert calls == ([] if route is None else [route])
+        assert torch.equal(actual, expected[own])
+        assert torch.equal(parts[plan.rank], before)

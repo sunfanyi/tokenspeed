@@ -65,6 +65,10 @@ def test_row_payloads_survive_sharding_and_selected_row_gathers(size, lengths):
     for p, split in zip(plans, splits):
         assert torch.equal(p.to_span_order(gathered), span)
         assert torch.equal(p.to_gather_order(span), gathered)
+        padded = p.to_gather_order(span, pad_to_equal_rows=True).reshape(
+            size, max(p.row_counts), 3
+        )
+        assert torch.equal(padded[p.rank, : p.local_rows], local[p.rank])
         assert torch.equal(selected_gather[split.to_rows_order], span[selected])
         assert torch.equal(sampled_gather[p.sampled_to_request], span[sampled])
         assert split.rows_per_rank == splits[0].rows_per_rank

@@ -30,13 +30,18 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen4_exp_config import (
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
 )
-from tokenspeed.runtime.distributed.comm_manager import CommManager, gather_query_rows
+from tokenspeed.runtime.distributed.comm_manager import (
+    CommManager,
+    gather_query_rows,
+    reduce_query_rows,
+)
 from tokenspeed.runtime.distributed.comm_ops import (
     all_gather,
     all_reduce,
@@ -434,8 +439,9 @@ class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLaye
             if plan is not None:
                 mixed = gather_query_rows(mixed, plan, group)
             attention_output = self.linear_attn(mixed, None, ctx)
-            # Use the same TP reduction as unsharded GDN before selecting owner rows.
-            if self.mapping.attn.has_qcp:
+            if plan is not None and current_platform().is_ppu:
+                attention_output = reduce_query_rows(attention_output, plan, group)
+            elif self.mapping.attn.has_qcp:
                 attention_output = all_reduce(attention_output, group)
                 if plan is not None:
                     attention_output = attention_output.index_select(

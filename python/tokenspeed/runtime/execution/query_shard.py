@@ -51,6 +51,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
 
 import torch
 
@@ -402,13 +403,32 @@ class QueryShardPlan:
             )
         return gathered.index_select(0, self.gather_to_span)
 
-    def to_gather_order(self, span: torch.Tensor) -> torch.Tensor:
-        """Span-order rows in gather order, the layout a reduce-scatter takes."""
+    @cached_property
+    def _padded_span_to_gather(self) -> torch.Tensor:
+        """One reusable gather index with equally many rows for each rank."""
+        width = max(self.row_counts)
+        if min(self.row_counts) == width:
+            return self.span_to_gather
+        parts = []
+        for rows in self.span_to_gather.split(self.row_counts):
+            parts.append(rows)
+            if rows.numel() < width:
+                # Any live row can fill a lane discarded after the reduction.
+                parts.append(self.span_to_gather[:1].expand(width - rows.numel()))
+        return torch.cat(parts)
+
+    def to_gather_order(
+        self, span: torch.Tensor, *, pad_to_equal_rows: bool = False
+    ) -> torch.Tensor:
+        """Gather rank-major rows, optionally padding every rank to the same size."""
         if span.shape[0] != self.total_rows:
             raise ValueError(
                 f"query shard: {span.shape[0]} rows for a span of {self.total_rows}"
             )
-        return span.index_select(0, self.span_to_gather)
+        index = (
+            self._padded_span_to_gather if pad_to_equal_rows else self.span_to_gather
+        )
+        return span.index_select(0, index)
 
     def rows_for_collective(self, num_tokens: int | None) -> tuple[int, ...]:
         """Per-rank row counts of the rows a collective moves.

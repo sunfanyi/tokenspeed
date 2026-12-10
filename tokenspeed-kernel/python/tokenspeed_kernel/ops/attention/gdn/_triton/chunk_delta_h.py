@@ -29,11 +29,13 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    hinted_max_seqlen,
     prepare_chunk_indices,
     prepare_chunk_offsets,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.op import exp
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.ops.tuning import is_warming_up
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 CHUNK_SIZE = 64
 
@@ -400,10 +402,25 @@ def chunk_gated_delta_rule_fwd_h(
             "[rows, H, V, K] buffer"
         )
 
-    def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+    # Each program scans one sequence serially. For ragged batches, total
+    # chunks / longest scan estimates how many sequences are active together.
+    platform = current_platform()
+    programs_per_seq = H * triton.cdiv(V, 32)
+    can_narrow = platform.is_ppu and programs_per_seq < platform.sm_count
+    bv = 32
+    if can_narrow:
+        longest = (
+            hinted_max_seqlen(cu_seqlens) if cu_seqlens is not None and N > 1 else None
+        )
+        underfilled = (
+            programs_per_seq * N < platform.sm_count
+            if longest is None
+            else programs_per_seq * NT < platform.sm_count * triton.cdiv(longest, BT)
+        )
+        if underfilled:
+            bv = 16
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+    args = dict(
         k=k,
         v=u,
         w=w,
@@ -432,10 +449,33 @@ def chunk_gated_delta_rule_fwd_h(
         K=K,
         V=V,
         BT=BT,
-        BV=32,
         num_warps=4,
         num_stages=2,
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
+    kernel = chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+    if platform.is_ppu and is_warming_up():
+        # The dummy forward can omit radix checkpoints. Compile the opposite
+        # pointer signature and load its device handles without launching it.
+        checkpoint_ptr = (
+            k.new_empty(1, dtype=torch.float32) if state_checkpoints is None else None
+        )
+        opposite = dict(
+            checkpoint_states=checkpoint_ptr,
+            checkpoint_cu_starts=(
+                checkpoint_ptr.view(torch.int32) if checkpoint_ptr is not None else None
+            ),
+        )
+        for tile in (16, 32) if can_narrow else (32,):
+            for signature in (opposite,) if tile == bv else ({}, opposite):
+                compiled = kernel.run(
+                    grid=(triton.cdiv(V, tile), N * H),
+                    warmup=True,
+                    BV=tile,
+                    **(args | signature),
+                )
+                if compiled is not None:
+                    compiled._init_handles()
+    kernel[(triton.cdiv(V, bv), N * H)](BV=bv, **args)
     return h, v_new, final_state

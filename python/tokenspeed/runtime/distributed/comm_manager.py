@@ -27,6 +27,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce,
     all_to_all_transpose,
     quantized_allreduce_selected,
+    reduce_scatter,
     token_all_gather,
     token_all_gather_rows,
     token_reduce_scatter,
@@ -59,6 +60,37 @@ def gather_query_rows(
     rows = x.reshape(plan.local_rows, width)
     gathered = token_all_gather_rows(rows, group, list(plan.row_counts))
     return plan.to_span_order(gathered).reshape(shape)
+
+
+def reduce_query_rows(
+    partial: torch.Tensor, plan: QueryShardPlan, group: Group
+) -> torch.Tensor:
+    """Sum TP partials and return each query owner's rows in local order."""
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    total = plan.total_rows
+    if not total:
+        return partial[:0]
+    # Ring all-reduce moves two unpadded spans, reduce-scatter one padded span.
+    # With a fixed rank-order fold, all-gather sends every row to every peer;
+    # the equal all-to-all sends only max(row_counts) rows to each peer.
+    if plan.size * max(plan.row_counts) >= 2 * total and not global_server_args_dict.get(
+        "batch_invariant_collectives", False
+    ):
+        if partial.shape[0] != total:
+            raise ValueError(
+                f"query shard: {partial.shape[0]} rows for a span of {total}"
+            )
+        # All-reduce may overwrite its input and requires a dense payload.
+        reduced = all_reduce(
+            partial.clone(memory_format=torch.contiguous_format), group
+        )
+        return reduced.index_select(0, plan.local_row_ids)
+    ordered = plan.to_gather_order(partial, pad_to_equal_rows=True)
+    reduced = reduce_scatter(ordered, group)
+    return (
+        reduced if reduced.shape[0] == plan.local_rows else reduced[: plan.local_rows]
+    )
 
 
 def gather_sampled_rows(
