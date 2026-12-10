@@ -105,6 +105,31 @@ _CAPABILITY = CapabilityRequirement(
 )
 
 
+def _sparse_decode_splits(q: torch.Tensor, k_cache: torch.Tensor, width: int) -> int:
+    """Give small BF16 sparse gathers more independent key partitions.
+
+    The SDK's contiguous-cache occupancy heuristic leaves long sparse rows
+    serial at small head counts. Cap each partition near 128 slots while
+    retaining SDK selection for larger batches and other data types.
+    """
+    kv_heads = k_cache.shape[1]
+    multiprocessors = torch.cuda.get_device_properties(q.device).multi_processor_count
+    if (
+        k_cache.dtype == torch.bfloat16
+        and q.dtype == torch.bfloat16
+        and q.shape[1] // kv_heads <= 4
+        and 4 <= q.shape[0]
+        and q.shape[0] * kv_heads <= multiprocessors
+        and width >= 1024
+    ):
+        # More than roughly sixteen partition CTAs per SM increases the
+        # merge/workspace cost. Keep one-row drafting on the SDK heuristic.
+        partition_budget = 16 * multiprocessors // (q.shape[0] * kv_heads)
+        partition_cap = 1 << (partition_budget.bit_length() - 1)
+        return min(64, partition_cap, triton.next_power_of_2((width + 127) // 128))
+    return 0
+
+
 @register_kernel(
     "attention",
     "qsa_sparse_attention",
@@ -174,6 +199,7 @@ def ppu_flash_attention_qsa(
     if rows == 0 or width == 0:
         dtype = torch.bfloat16 if q.dtype is torch.float8_e4m3fn else q.dtype
         return torch.zeros_like(q, dtype=dtype)
+    num_splits = _sparse_decode_splits(q, k_cache, width)
     if packed_slots is not None:
         return qsa_attention(
             q,
@@ -186,6 +212,7 @@ def ppu_flash_attention_qsa(
             q_descale=None,
             k_descale=None,
             v_descale=None,
+            num_splits=num_splits,
         )
     slots = torch.empty((rows, width), device=q.device, dtype=torch.int32)
     counts = torch.empty(rows, device=q.device, dtype=torch.int32)
@@ -197,24 +224,36 @@ def ppu_flash_attention_qsa(
         v_descale = torch.empty_like(q_descale)
     else:
         q_descale = k_descale = v_descale = None
-    _prepare_qsa_metadata_kernel[(rows,)](
-        selected_slots,
-        slots,
-        counts,
-        cu_seqlens_q,
-        q_descale,
-        k_descale,
-        v_descale,
-        width,
-        selected_slots.stride(0),
-        selected_slots.stride(1),
-        k_cache.shape[0],
-        1.0 if k_scale is None else k_scale,
-        1.0 if v_scale is None else v_scale,
-        KV_HEADS=kv_heads,
-        BLOCK=triton.next_power_of_2(width),
-        num_warps=4,
-    )
+    block = triton.next_power_of_2(width)
+    if 4096 <= block <= 16384:
+        # A long prefix scan needs more cooperating threads. With multiple
+        # row waves, eight warps preserve occupancy better than sixteen.
+        multiprocessors = torch.cuda.get_device_properties(
+            q.device
+        ).multi_processor_count
+        warps = 16 if rows <= multiprocessors else 8
+        variants = (8, 16) if is_warming_up() else (warps,)
+    else:
+        variants = (4,)
+    for warps in variants:
+        _prepare_qsa_metadata_kernel[(rows,)](
+            selected_slots,
+            slots,
+            counts,
+            cu_seqlens_q,
+            q_descale,
+            k_descale,
+            v_descale,
+            width,
+            selected_slots.stride(0),
+            selected_slots.stride(1),
+            k_cache.shape[0],
+            1.0 if k_scale is None else k_scale,
+            1.0 if v_scale is None else v_scale,
+            KV_HEADS=kv_heads,
+            BLOCK=block,
+            num_warps=warps,
+        )
     return qsa_attention(
         q,
         k_cache,
@@ -226,6 +265,7 @@ def ppu_flash_attention_qsa(
         q_descale=q_descale,
         k_descale=k_descale,
         v_descale=v_descale,
+        num_splits=num_splits,
     )
 
 

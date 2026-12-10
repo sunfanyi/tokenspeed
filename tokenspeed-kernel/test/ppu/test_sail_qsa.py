@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.attention.qsa import (
     select_qsa_sparse_attention_kernel,
 )
 from tokenspeed_kernel.ops.attention.qsa.ppu import _prepare_qsa_metadata_kernel
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
@@ -98,6 +99,11 @@ def _run(q, k, v, slots, query_width):
     [
         (torch.bfloat16, 3, 6, 1, 65, False, 1),
         (torch.bfloat16, 17, 24, 2, 2051, True, None),
+        (torch.bfloat16, 6, 2, 1, 2051, False, 6),
+        (torch.bfloat16, 16, 4, 1, 2051, False, 16),
+        (torch.bfloat16, 4, 4, 1, 4099, False, 4),
+        (torch.bfloat16, 32, 2, 1, 4099, False, 16),
+        (torch.bfloat16, 32, 4, 2, 4099, False, 16),
         (torch.float8_e4m3fn, 4, 6, 1, 65, True, 4),
         (torch.float8_e4m3fn, 4, 6, 1, 65, False, 4),
         (torch.float8_e4m3fn, 17, 24, 2, 2051, True, None),
@@ -166,10 +172,14 @@ def test_sail_qsa_dynamic_rows_reuse_and_release():
             (torch.float8_e4m3fn, False),
             (torch.float8_e4m3fn, True),
         ):
-            q, k, v, slots = _inputs(dtype, 33, 6, 1, 65, strided)
-            _run(q[:1], k, v, slots[:1], 1)
+            # Long sparse rows also exercise native split-K graph scratch.
+            sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+            max_rows = 2 * sm_count + 3
+            q, k, v, slots = _inputs(dtype, max_rows, 4, 1, 2051, strided)
+            with kernel_warmup(enabled=True):
+                _run(q[:1], k, v, slots[:1], 1)
             with assert_no_triton_compile(_prepare_qsa_metadata_kernel):
-                for rows in (2, 7, 16, 17, 33):
+                for rows in (2, 7, 16, sm_count, sm_count + 1, max_rows):
                     _run(q[:rows], k, v, slots[:rows], 1)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -181,6 +191,9 @@ def test_sail_qsa_dynamic_rows_reuse_and_release():
     for _ in range(3):
         cycle()
         gc.collect()
+        # Earlier reference GEMMs can retain a BLAS workspace. Match the
+        # runtime's drained-eager cleanup before measuring ordinary storage.
+        torch._C._cuda_clearCublasWorkspaces()
         torch.cuda.empty_cache()
         ordinary = sum(
             segment["total_size"]
@@ -203,3 +216,46 @@ def test_sail_qsa_source_offset_beyond_int32():
     actual = _run(q, k, v, slots, 1)
     expected = _reference(q, k, v, slots, None, None)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0.02, atol=0.002)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("width", [2051, 4099, 8199])
+def test_long_qsa_metadata_keeps_exact_slot_order(dtype, width):
+    torch.manual_seed(8841)
+    rows = 5
+    source = torch.randint(-8, 129, (rows, width * 2), device="cuda", dtype=dtype)
+    selected = source[:, ::2]
+    selected[-1] = -1
+    expected = [row[(row > 0) & (row < 128)] for row in selected.cpu()]
+    for warps in (8, 16):
+        slots = torch.full((rows, width), -99, device="cuda", dtype=torch.int32)
+        counts = torch.empty(rows, device="cuda", dtype=torch.int32)
+        cu = torch.empty(rows + 1, device="cuda", dtype=torch.int32)
+        _prepare_qsa_metadata_kernel[(rows,)](
+            selected,
+            slots,
+            counts,
+            cu,
+            None,
+            None,
+            None,
+            width,
+            selected.stride(0),
+            selected.stride(1),
+            128,
+            1.0,
+            1.0,
+            KV_HEADS=1,
+            BLOCK=1 << (width - 1).bit_length(),
+            num_warps=warps,
+        )
+        torch.testing.assert_close(cu.cpu(), torch.arange(rows + 1, dtype=torch.int32))
+        for row, reference in enumerate(expected):
+            assert counts[row].item() == reference.numel()
+            torch.testing.assert_close(
+                slots[row, : reference.numel()].cpu(),
+                reference.to(torch.int32),
+                rtol=0,
+                atol=0,
+            )
+            assert torch.all(slots[row, reference.numel() :] == -99)

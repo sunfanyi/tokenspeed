@@ -42,6 +42,7 @@ def qsa_attention(
     q_descale: torch.Tensor | None,
     k_descale: torch.Tensor | None,
     v_descale: torch.Tensor | None,
+    num_splits: int,
 ) -> torch.Tensor:
     """Attend each query's compact physical slots with the SDK's QSA extension."""
     from flash_attn_interface import flash_attn_with_kvcache
@@ -64,7 +65,7 @@ def qsa_attention(
         max_seqlen_k=slots.shape[1],
         softmax_scale=scale,
         causal=True,
-        num_splits=0,
+        num_splits=num_splits,
         pack_gqa=True,
         # Sparse physical slots do not certify contiguous groups of 16.
         qsa_allow_aiu=False,

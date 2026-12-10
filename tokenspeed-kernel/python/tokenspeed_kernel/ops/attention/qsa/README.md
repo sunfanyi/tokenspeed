@@ -15,23 +15,17 @@ rows without valid keys return zero. FP8 caches use scalar descales and also
 round BF16 queries to E4M3FN with unit scale, matching SAIL's QSA path.
 The adapter supports graph replay.
 
-For FP32 logits and top-k 512, the native PPU selector reads aligned long
-rows four scores at a time and counts 4,096 ordered FP16 bins. Scores above
-the cutoff bin are selected directly. Warps rank up to 256 values in the
-cutoff bin using their original FP32 keys. The shorter specialization retains
-scores in registers and compacts qualifying column IDs into shared memory.
-Longer tiles retain each vector's maximum bin and reread only vectors that
-can contain a selected column. Consecutive threads process those vectors
-before the boundary ranking. The host selects the eight-vector tile for up to
-32,768 allocated columns and the ten-vector tile for up to 40,960. Each row
-uses its own valid frontier to exclude padding on every pass.
+For small BF16 batches, splitting long sparse rows across more blocks
+increases parallelism. This can change softmax rounding while preserving
+the selected slots.
 
-Strided inputs, lengths outside the vector tiles, and large cutoff buckets
-use exact sampled selection or radix refinement over the full valid row.
-A constant probe only selects the sampled algorithm, which checks for outliers
-before returning tied positions. Equal scores may select different valid
-IDs. NaNs rank above finite scores. All paths build with native HGCC and
-use the current PPU stream.
+### PPU block scoring and selection
+
+For top-512 selection on FP32 logits, FP16 bins locate the cutoff.
+The selector ranks candidates in the cutoff bin with their original FP32
+scores. Strided inputs and large cutoff bins use exact selection over the
+valid columns. NaNs rank above finite scores. Ties can return different
+valid block IDs.
 
 ## Native top-k diagnostics
 
@@ -508,9 +502,7 @@ other integer inputs retain Triton's finite alignment classes for optimization.
 
 `BLOCK_N`, `BLOCK_H`, and `BLOCK_D` set static tile dimensions. Query grouping
 also sets `arange` and `reshape` dimensions and remains compile-time; a
-bounded flag selects whether the query-group loop is needed. On PPU, the
-loop is enabled only when the loaded loop-free kernel cannot cover all query
-groups within the three-wave grid. Model dimensions,
+bounded flag selects whether the query-group loop is needed. Model dimensions,
 tensor formats, PDL, and launch tuning stay fixed for a warmed configuration.
 
 During `kernel_warmup`, scoring compiles and loads every power-of-two group
