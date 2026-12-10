@@ -23,7 +23,11 @@
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel.ops.moe._ppu import finalize_routes, quantize_mxfp4
+from tokenspeed_kernel.ops.moe._ppu import (
+    finalize_routes,
+    local_route_ids,
+    quantize_mxfp4,
+)
 from tokenspeed_kernel.ops.moe._triton.bf16 import _check_route_tensors, _route_outputs
 from tokenspeed_kernel.ops.moe._triton.common import _validate_topk
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
@@ -133,8 +137,7 @@ def ppu_mxfp4_precomputed_moe_apply(
         raise ValueError("PPU MoE input must be contiguous BF16")
     local_experts = w.w13_weight.shape[0]
     offset = w.ep_rank * local_experts
-    ids = topk_ids.to(torch.int32) - offset
-    ids = torch.where((ids >= 0) & (ids < local_experts), ids, -1).contiguous()
+    ids = local_route_ids(topk_ids, offset, local_experts)
     if not x.shape[0]:
         output = x.new_empty((0, x.shape[1]))
         return output if do_finalize else (output, None, ids.flatten())
@@ -145,7 +148,9 @@ def ppu_mxfp4_precomputed_moe_apply(
         ids,
     )
     if not do_finalize:
-        return routes, None, torch.where(ids.flatten() >= 0, inverse.flatten(), -1)
+        # Native alignment writes every inverse entry, including -1 for
+        # off-shard routes. Preserve that map for deferred finalization.
+        return routes, None, inverse.flatten()
     return finalize_routes(
         routes, inverse, ids, topk_weights.contiguous(), local_experts, finalize=True
     )
@@ -209,14 +214,15 @@ def deep_gemm_ppu_bf16_precomputed_moe_apply(
     _check_route_tensors(x, w.w13_weight, w.w2_weight, topk_ids)
     _validate_topk(x, topk_weights, topk_ids)
     experts = w.w13_weight.shape[0]
-    ids = (topk_ids.to(torch.int32) - w.ep_rank * experts).contiguous()
-    ids = torch.where((ids >= 0) & (ids < experts), ids, -1)
+    ids = local_route_ids(topk_ids, w.ep_rank * experts, experts)
     if not x.shape[0]:
         output = x.new_empty((0, x.shape[1]))
         return output if do_finalize else (output, None, ids.flatten())
     routes, inverse = bf16_moe(x, w.w13_weight, w.w2_weight, ids)
     if not do_finalize:
-        return routes, None, torch.where(ids.flatten() >= 0, inverse.flatten(), -1)
+        # Native alignment writes every inverse entry, including -1 for
+        # off-shard routes. Preserve that map for deferred finalization.
+        return routes, None, inverse.flatten()
     return finalize_routes(
         routes, inverse, ids, topk_weights.contiguous(), experts, finalize=True
     )

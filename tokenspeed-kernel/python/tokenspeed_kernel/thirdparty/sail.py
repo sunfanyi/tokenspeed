@@ -66,12 +66,26 @@ def mxfp4_moe(
     w2: tuple[torch.Tensor, torch.Tensor],
     local_ids: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return expert-sorted BF16 rows and the canonical-route inverse map."""
+    """Return expert-sorted rows and a complete inverse map (-1 off shard)."""
     import deep_gemm
 
     _initialize_runtime(x[0].device.index)
+    # Small replicated-input expert batches benefit from a narrow M tile and
+    # two 256-wide K panels. Keep this a shape-based native GEMM choice; routing
+    # and both intermediate BF16/MXFP4 rounding boundaries stay unchanged.
+    hidden, intermediate = w2[0].shape[1], w2[0].shape[2] * 2
+    small_tiles = (
+        x[0].shape[0] <= 32
+        and hidden >= 512
+        and hidden % 256 == 0
+        and intermediate >= 256
+        and intermediate % 128 == 0
+    )
+    config = (deep_gemm.get_num_sms(), 16, 64, 256, 16, 32, 2) if small_tiles else None
     config, counts, expert_blocks, token_ids, num_blocks, inverse, experts = (
-        deep_gemm.moe_align_block_size(x[0], w13[0], local_ids, perchannel_quant=False)
+        deep_gemm.moe_align_block_size(
+            x[0], w13[0], local_ids, perchannel_quant=False, config=config
+        )
     )
     rows = local_ids.numel()
     intermediate = torch.empty(
@@ -89,8 +103,14 @@ def mxfp4_moe(
     output = torch.empty(
         (rows, w2[0].shape[1]), dtype=torch.bfloat16, device=x[0].device
     )
+    if small_tiles:
+        from deep_gemm.utils import SMEM_CONFIG_UNUSED
+
+        down_config = (*config, SMEM_CONFIG_UNUSED)
+    else:
+        down_config = None
     deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_nopad(
-        activated, w2, None, output, experts, counts
+        activated, w2, None, output, experts, counts, configs=down_config
     )
     return output, inverse
 
@@ -101,7 +121,7 @@ def bf16_moe(
     w2: torch.Tensor,
     local_ids: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return expert-sorted BF16 rows and the canonical-route inverse map."""
+    """Return expert-sorted rows and a complete inverse map (-1 off shard)."""
     import deep_gemm
 
     _initialize_runtime(x.device.index)

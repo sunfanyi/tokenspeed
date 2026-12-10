@@ -1557,6 +1557,9 @@ finalization returns unweighted rows in expert order and a route-to-row
 map with `-1` for nonlocal routes. The caller owns the reduction across EP
 ranks.
 
+For small MXFP4 batches, compatible grouped GEMMs use a 16-row tile.
+The tile choice preserves the BF16 and MXFP4 rounding boundaries.
+
 ### DeepEP
 
 Use `--all2all-backend deepep` with `--moe-backend auto` or `deep_gemm` for

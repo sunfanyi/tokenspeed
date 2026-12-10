@@ -27,6 +27,55 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.quantization._triton_mxfp4 import _e2m1_encode
 
 
+@triton.jit(do_not_specialize=["count", "stride_row", "stride_col"])
+def _local_route_ids_kernel(
+    global_ids,
+    local_ids,
+    count,
+    stride_row,
+    stride_col,
+    TOPK: tl.constexpr,
+    OFFSET: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    source = (index // TOPK) * stride_row + (index % TOPK) * stride_col
+    value = tl.load(global_ids + source, index < count, other=-1).to(tl.int32) - OFFSET
+    value = tl.where((value >= 0) & (value < EXPERTS), value, -1)
+    tl.store(local_ids + index, value, index < count)
+
+
+def local_route_ids(
+    global_ids: torch.Tensor, expert_offset: int, local_experts: int
+) -> torch.Tensor:
+    """Return contiguous int32 local expert IDs, with off-shard routes set to -1.
+
+    ``global_ids`` is a strided [tokens, top_k] int32 or int64 tensor.
+    ``expert_offset`` is the first global ID owned by this EP rank, and
+    ``local_experts`` is its expert count. Inputs and routes are not modified.
+    """
+    if global_ids.ndim != 2 or global_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("local expert routing requires a 2D integer tensor")
+    if not 0 <= expert_offset < 2**31 or not 0 < local_experts <= 2**31 - expert_offset:
+        raise ValueError("local expert range must fit nonnegative int32")
+    output = torch.empty(global_ids.shape, dtype=torch.int32, device=global_ids.device)
+    count = global_ids.numel()
+    if count:
+        _local_route_ids_kernel[(triton.cdiv(count, 256),)](
+            global_ids,
+            output,
+            count,
+            *global_ids.stride(),
+            TOPK=global_ids.shape[1],
+            OFFSET=expert_offset,
+            EXPERTS=local_experts,
+            BLOCK=256,
+            num_warps=4,
+        )
+    return output
+
+
 @triton.jit
 def _quantize_mxfp4_kernel(
     x, codes, scales, K: tl.constexpr, SCALE_PAIRS: tl.constexpr

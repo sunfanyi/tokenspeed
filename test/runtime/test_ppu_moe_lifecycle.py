@@ -39,7 +39,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import register_workspace_region
 
 
-def _check_ppu_moe_lifecycle(bf16_backend):
+def _check_ppu_moe_lifecycle(bf16_backend, hidden, intermediate):
     from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.moe import utils as moe_utils
@@ -64,10 +64,10 @@ def _check_ppu_moe_lifecycle(bf16_backend):
     )
     moe_utils.ALL2ALL_BACKEND = moe_utils.All2AllBackend.NONE
     config = Qwen4ExpTextConfig(
-        hidden_size=128,
+        hidden_size=hidden,
         num_experts=16,
         num_experts_per_tok=10,
-        moe_intermediate_size=64,
+        moe_intermediate_size=intermediate,
         shared_expert_intermediate_size=0,
     )
     quant = Mxfp4Config.from_config(
@@ -96,7 +96,7 @@ def _check_ppu_moe_lifecycle(bf16_backend):
         _warmup_qwen4_kernels(blocks)
     assert blocks[0].experts.plan["persistent_max_num_tokens_per_gpu"] is None
     with saver.named_region("executor_inputs"):
-        x = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16) * 0.1
+        x = torch.randn(256, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
         ids = torch.arange(2560, device="cuda", dtype=torch.int32).view(256, 10) % 16
         weights = torch.full((256, 10), 0.1, device="cuda", dtype=torch.float32)
 
@@ -139,7 +139,7 @@ def _check_ppu_moe_lifecycle(bf16_backend):
     del actual, captured, graph
 
 
-def _check_ppu_moe_allocations(first_entry):
+def _check_ppu_moe_allocations(first_entry, hidden, intermediate):
     from tokenspeed.runtime.layers.moe.utils import MoeBackend
 
     workspace_pool = torch.cuda.MemPool()
@@ -161,7 +161,9 @@ def _check_ppu_moe_allocations(first_entry):
         del a, b, sa, sb
     for _ in range(3):
         _check_ppu_moe_lifecycle(
-            MoeBackend.DEEP_GEMM if first_entry == "bf16" else MoeBackend.TRITON
+            MoeBackend.DEEP_GEMM if first_entry == "bf16" else MoeBackend.TRITON,
+            hidden,
+            intermediate,
         )
         gc.collect()
         torch.cuda.synchronize()
@@ -181,15 +183,16 @@ def _check_ppu_moe_allocations(first_entry):
 
 @pytest.mark.skipif(not current_platform().is_ppu, reason="T-HEAD PPU required")
 @pytest.mark.parametrize("first_entry", ["fp8", "mxfp4", "bf16"])
-def test_ppu_moe_lifecycle(first_entry):
+@pytest.mark.parametrize("hidden,intermediate", [(128, 64), (2048, 512)])
+def test_ppu_moe_lifecycle(first_entry, hidden, intermediate):
     subprocess.run(
         [
             sys.executable,
             "-c",
             "from test.runtime.test_ppu_moe_lifecycle import _check_ppu_moe_allocations; "
-            f"_check_ppu_moe_allocations({first_entry!r})",
+            f"_check_ppu_moe_allocations({first_entry!r}, {hidden}, {intermediate})",
         ],
         cwd=Path(__file__).resolve().parents[2],
         check=True,
-        timeout=180,
+        timeout=600,
     )

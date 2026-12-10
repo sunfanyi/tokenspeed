@@ -180,6 +180,8 @@ def test_mxfp4_quantization(width):
         (1, 32, 32, 1, 1, 0, "deep_gemm"),
         (1, 128, 64, 4, 2, 0, None),
         (17, 128, 64, 4, 2, 1, None),
+        (16, 128, 64, 4, 4, 1, None),
+        (4097, 128, 64, 4, 4, 1, None),
         (1, 2560, 160, 512, 10, 0, None),
         (17, 2560, 160, 16, 10, 0, None),
         (17, 2560, 640, 128, 10, 1, None),
@@ -224,7 +226,8 @@ def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = forward()
-        captured_deferred = _finalize_deferred(forward(False), x, weights)
+        captured_result = forward(False)
+        captured_deferred = _finalize_deferred(captured_result, x, weights)
     x.copy_(torch.randn_like(x) * 0.2)
     ids.copy_(ids.roll(1, dims=-1))
     graph.replay()
@@ -235,14 +238,29 @@ def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution)
         rtol=0,
         atol=0,
     )
+    saved_ids = ids.clone()
     ids.fill_(-1)
     for invalid_weight in (float("nan"), float("inf")):
         weights.fill_(invalid_weight)
+        captured_result[2].fill_(1234567)
         graph.replay()
+        torch.testing.assert_close(
+            captured_result[2], torch.full_like(captured_result[2], -1), rtol=0, atol=0
+        )
         torch.testing.assert_close(captured, torch.zeros_like(captured), rtol=0, atol=0)
         torch.testing.assert_close(
             captured_deferred, torch.zeros_like(captured_deferred), rtol=0, atol=0
         )
+    ids.copy_(saved_ids)
+    weights.fill_(1.0 / topk)
+    captured_result[2].fill_(1234567)
+    graph.replay()
+    torch.testing.assert_close(
+        captured_deferred,
+        _finalize_deferred(forward(False), x, weights),
+        rtol=0,
+        atol=0,
+    )
     empty = moe_apply(
         plan,
         x[:0],
@@ -302,6 +320,8 @@ def test_fp8_channel_gemm(rows, n, k):
     [
         (17, 128, 64, 4, 2, 0, "triton"),
         (3, 128, 64, 4, 2, 0, "deep_gemm"),
+        (16, 128, 64, 4, 4, 1, None),
+        (4097, 128, 64, 4, 4, 1, None),
         (1, 2560, 160, 16, 10, 0, None),
         (17, 2560, 640, 128, 10, 1, None),
     ],
@@ -392,7 +412,8 @@ def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = forward()
-        captured_deferred = _finalize_deferred(forward(False), x, scores)
+        captured_result = forward(False)
+        captured_deferred = _finalize_deferred(captured_result, x, scores)
     x.mul_(2)
     ids.copy_(ids.roll(1, dims=-1))
     graph.replay()
@@ -400,12 +421,25 @@ def test_bf16_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution):
     torch.testing.assert_close(
         captured_deferred, _finalize_deferred(forward(False), x, scores), rtol=0, atol=0
     )
+    saved_ids = ids.clone()
     ids.fill_(-1)
     scores.fill_(float("nan"))
+    captured_result[2].fill_(1234567)
     graph.replay()
+    torch.testing.assert_close(
+        captured_result[2], torch.full_like(captured_result[2], -1), rtol=0, atol=0
+    )
     torch.testing.assert_close(captured, torch.zeros_like(captured), rtol=0, atol=0)
     torch.testing.assert_close(
         captured_deferred, torch.zeros_like(captured_deferred), rtol=0, atol=0
+    )
+
+    ids.copy_(saved_ids)
+    scores.fill_(1.0 / topk)
+    captured_result[2].fill_(1234567)
+    graph.replay()
+    torch.testing.assert_close(
+        captured_deferred, _finalize_deferred(forward(False), x, scores), rtol=0, atol=0
     )
 
     empty = moe_apply(
