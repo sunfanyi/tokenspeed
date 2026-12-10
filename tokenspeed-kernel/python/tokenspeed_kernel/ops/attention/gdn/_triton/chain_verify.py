@@ -200,6 +200,69 @@ def _solve_window4(values, hk, hq, kk, qk, log_gate, beta):
     )
 
 
+@triton.jit(do_not_specialize=["T"])
+def _shared_gram(
+    q,
+    k,
+    meta,
+    T,
+    sq,
+    sk,
+    scale,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BS: tl.constexpr,
+    BK: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1)
+    nodes = tl.arange(0, BS)
+    valid = nodes < T
+    rows = row * T + tl.where(valid, nodes, 0)
+    p_q = q + rows[:, None] * sq + h * K
+    p_k = k + rows[:, None] * sk + h * K
+    r_q = tl.where(valid, scale, 0.0)
+    r_k = tl.where(valid, 1.0, 0.0)
+    if NORMALIZE:
+        sq_q = tl.zeros([BS], dtype=tl.float32)
+        sq_k = tl.zeros([BS], dtype=tl.float32)
+        for kc in tl.static_range(0, K, BK):
+            o_k = kc + tl.arange(0, BK)
+            x_q = tl.load(p_q + o_k[None, :]).to(tl.float32)
+            x_k = tl.load(p_k + o_k[None, :]).to(tl.float32)
+            sq_q += tl.sum(x_q * x_q, 1)
+            sq_k += tl.sum(x_k * x_k, 1)
+        r_q = r_q / tl.sqrt(sq_q + 1e-6)
+        r_k = r_k / tl.sqrt(sq_k + 1e-6)
+
+    kk = tl.zeros([BS, BS], dtype=tl.float32)
+    qk = tl.zeros([BS, BS], dtype=tl.float32)
+    for kc in tl.range(0, K, BK):
+        o_k = kc + tl.arange(0, BK)
+        c_q = (tl.load(p_q + o_k[None, :]).to(tl.float32) * r_q[:, None]).to(
+            q.dtype.element_ty
+        )
+        raw_k = tl.load(p_k + o_k[None, :])
+        c_kf = raw_k.to(tl.float32) * r_k[:, None]
+        c_k = c_kf.to(q.dtype.element_ty)
+        # What rounding the normalized key lost, as a second key operand.
+        c_kr = (c_kf - c_k.to(tl.float32)).to(q.dtype.element_ty)
+        c_kT = tl.trans(c_k)
+        c_krT = tl.trans(c_kr)
+        kk += tl.dot(c_k, c_kT)
+        kk += tl.dot(c_k, c_krT)
+        kk += tl.dot(c_kr, c_kT)
+        qk += tl.dot(c_q, c_kT)
+        qk += tl.dot(c_q, c_krT)
+    base = meta + (row * H + h) * (BS * BS * 2 + BS * 2)
+    matrix = nodes[:, None] * BS + nodes[None, :]
+    tl.store(base + matrix, kk)
+    tl.store(base + BS * BS + matrix, qk)
+    tl.store(base + 2 * BS * BS + nodes, r_q)
+    tl.store(base + 2 * BS * BS + BS + nodes, r_k)
+
+
 @triton.jit
 def _verify_rows(
     buffers,
@@ -227,8 +290,9 @@ def _verify_rows(
     HAS_RETAINED: tl.constexpr,
     USE_TMA_STATE: tl.constexpr,
     MULTI_TILE_HISTORY: tl.constexpr,
+    SHARED: tl.constexpr,
 ):
-    q, k, v, a, b, A_log, dt_bias, o, h0, h0_indices, replay = buffers
+    q, k, v, a, b, A_log, dt_bias, o, h0, h0_indices, replay, meta = buffers
     stride_q_t, stride_k_t, stride_v_t, stride_a_t, stride_b_t, stride_h0 = strides
     (
         records,
@@ -290,7 +354,11 @@ def _verify_rows(
     p_k = k + rows[:, None] * stride_k_t + i_h * K
     r_q = tl.where(valid, scale, 0.0)
     r_k = tl.where(valid, 1.0, 0.0)
-    if USE_QK_L2NORM_IN_KERNEL:
+    if SHARED:
+        base = meta + (i_n * H + i_h) * (BS * BS * 2 + BS * 2)
+        r_q = tl.load(base + 2 * BS * BS + nodes)
+        r_k = tl.load(base + 2 * BS * BS + BS + nodes)
+    elif USE_QK_L2NORM_IN_KERNEL:
         sq_q = tl.zeros([BS], dtype=tl.float32)
         sq_k = tl.zeros([BS], dtype=tl.float32)
         for kc in tl.static_range(0, K, BK):
@@ -320,6 +388,10 @@ def _verify_rows(
     else:
         kk = tl.zeros((BS, BS), tl.float32)
         qk = tl.zeros((BS, BS), tl.float32)
+        if SHARED:
+            matrix = nodes[:, None] * BS + nodes[None, :]
+            kk = tl.load(base + matrix)
+            qk = tl.load(base + BS * BS + matrix)
         hkT = tl.zeros((BV, BS), tl.float32)
         hqT = tl.zeros((BV, BS), tl.float32)
     if HAS_RETAINED:
@@ -414,11 +486,12 @@ def _verify_rows(
             c_kr = (c_kf - c_k.to(tl.float32)).to(h0.dtype.element_ty)
             c_kT = tl.trans(c_k)
             c_krT = tl.trans(c_kr)
-            kk += tl.dot(c_k, c_kT)
-            kk += tl.dot(c_k, c_krT)
-            kk += tl.dot(c_kr, c_kT)
-            qk += tl.dot(c_q, c_kT)
-            qk += tl.dot(c_q, c_krT)
+            if not SHARED:
+                kk += tl.dot(c_k, c_kT)
+                kk += tl.dot(c_k, c_krT)
+                kk += tl.dot(c_kr, c_kT)
+                qk += tl.dot(c_q, c_kT)
+                qk += tl.dot(c_q, c_krT)
             hkT += tl.dot(c_h, c_kT)
             hkT += tl.dot(c_h, c_krT)
             hqT += tl.dot(c_h, tl.trans(c_q))
@@ -590,6 +663,7 @@ def gdn_chain_verify_kernel(
     h0_indices,
     ancestors,
     replay,
+    meta,
     records,
     record_slots,
     previous_rows,
@@ -618,12 +692,13 @@ def gdn_chain_verify_kernel(
     ENABLE_PDL: tl.constexpr,
     TREE_BLOCK: tl.constexpr,
     HAS_REPLAY: tl.constexpr,
+    SHARED: tl.constexpr,
     HAS_RETAINED: tl.constexpr,
     USE_TMA_STATE: tl.constexpr,
     MULTI_TILE_HISTORY: tl.constexpr,
 ):
     """Chain verify of ``T <= BS`` request-major rows per request from the K-last pool ``h0``."""
-    buffers = (q, k, v, a, b, A_log, dt_bias, o, h0, h0_indices, replay)
+    buffers = (q, k, v, a, b, A_log, dt_bias, o, h0, h0_indices, replay, meta)
     strides = (stride_q_t, stride_k_t, stride_v_t, stride_a_t, stride_b_t, stride_h0)
     history = (
         records,
@@ -687,6 +762,7 @@ def gdn_chain_verify_kernel(
                     HAS_RETAINED,
                     USE_TMA_STATE,
                     MULTI_TILE_HISTORY,
+                    SHARED,
                 )
     else:
         nodes = tl.arange(0, BS)
@@ -721,6 +797,7 @@ def gdn_chain_verify_kernel(
             HAS_RETAINED,
             USE_TMA_STATE,
             MULTI_TILE_HISTORY,
+            SHARED,
         )
 
 
@@ -854,11 +931,11 @@ def launch_gdn_chain_verify(
         )
     if scale is None:
         scale = K**-0.5
+    width = min(T, 4) if tree_ancestors is not None else T
     # Two K16 stages keep the FP32 projection fragments in registers.
     if initial_state.dtype == torch.float32:
         cfg = dict(block_v=64, nk=K // 16, num_warps=1, num_stages=2)
     else:
-        width = min(T, 4) if tree_ancestors is not None else T
         cfg = gdn_chain_verify_launch(B, HV, width)
     nk = cfg["nk"]
     BS = _row_bucket(width)
@@ -910,6 +987,22 @@ def launch_gdn_chain_verify(
         )
 
     enable_pdl = pdl_enabled()
+    # Every value head and every value tile for a Q/K head uses the same
+    # Gram products. A single consumer can compute its own products in place.
+    can_share = (
+        tree_ancestors is None
+        and current_platform().is_ppu
+        and q.dtype == initial_state.dtype
+    )
+    warming = is_warming_up()
+    shared = can_share and (H < HV or BV < V)
+    if shared or (warming and can_share):
+        meta = torch.empty(
+            (B, H, 2 * BS * (BS + 1)), dtype=torch.float32, device=q.device
+        )
+        gram_args = (q, k, meta, T, q.stride(1), k.stride(1), scale, H, K, BS)
+    else:
+        meta = o
     args = (
         q,
         k,
@@ -923,6 +1016,7 @@ def launch_gdn_chain_verify(
         initial_state_indices,
         o if tree_ancestors is None else tree_ancestors,
         o if replay_payload is None else replay_payload,
+        meta,
         None if retained is None else retained.records,
         None if retained is None else retained.slots,
         None if retained is None else retained.previous_rows,
@@ -957,7 +1051,7 @@ def launch_gdn_chain_verify(
         and retained.records.shape[1] > GDN_HISTORY_TILE.value,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
-    if is_warming_up() and initial_state.dtype != torch.float32:
+    if warming and initial_state.dtype != torch.float32:
         # Compile every reachable tier using the actual operand types, pointer
         # alignment and strides. Warmup does not launch or touch caller buffers.
         batches = {
@@ -971,20 +1065,39 @@ def launch_gdn_chain_verify(
                 if tree_ancestors is not None
                 else min(warm_cfg["block_v"], max_block_v)
             )
+            warm_shared = can_share and (H < HV or warm_bv < V)
+            if warm_shared:
+                _shared_gram.warmup(
+                    *gram_args,
+                    K // warm_cfg["nk"],
+                    use_qk_l2norm,
+                    grid=(B, H),
+                    num_warps=warm_cfg["num_warps"],
+                )
             gdn_chain_verify_kernel.warmup(
-                *args,
+                *args[:12],
+                meta if warm_shared else o,
+                *args[13:],
                 state_descriptor(warm_bv, K // warm_cfg["nk"]),
                 **common,
+                SHARED=warm_shared,
                 BV=warm_bv,
                 BK=K // warm_cfg["nk"],
                 num_warps=warm_cfg["num_warps"],
                 num_stages=warm_cfg["num_stages"],
                 grid=(triton.cdiv(V, warm_bv), programs, HV),
             )
+    if shared:
+        _shared_gram[(B, H)](
+            *gram_args, K // nk, use_qk_l2norm, num_warps=cfg["num_warps"]
+        )
     gdn_chain_verify_kernel[(triton.cdiv(V, BV), programs, HV)](
-        *args,
+        *args[:12],
+        meta if shared else o,
+        *args[13:],
         state_descriptor(BV, K // nk),
         **common,
+        SHARED=shared,
         BV=BV,
         BK=K // nk,
         num_warps=cfg["num_warps"],
