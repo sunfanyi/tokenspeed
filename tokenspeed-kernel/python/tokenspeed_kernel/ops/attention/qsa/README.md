@@ -508,7 +508,9 @@ other integer inputs retain Triton's finite alignment classes for optimization.
 
 `BLOCK_N`, `BLOCK_H`, and `BLOCK_D` set static tile dimensions. Query grouping
 also sets `arange` and `reshape` dimensions and remains compile-time; a
-bounded flag selects whether the query-group loop is needed. Model dimensions,
+bounded flag selects whether the query-group loop is needed. On PPU, the
+loop is enabled only when the loaded loop-free kernel cannot cover all query
+groups within the three-wave grid. Model dimensions,
 tensor formats, PDL, and launch tuning stay fixed for a warmed configuration.
 
 During `kernel_warmup`, scoring compiles and loads every power-of-two group

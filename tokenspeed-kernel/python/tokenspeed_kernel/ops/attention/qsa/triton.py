@@ -2008,7 +2008,7 @@ def score_qsa_blocks_into(
         "QUERY_GROUP_SIZE": query_group_size,
         # Two buckets bound specialization. The small bucket fits even at
         # one resident CTA/SM and folds away the outer loop during decode.
-        "LOOP_QUERY_GROUPS": query_groups > _SCORE_MAX_WAVES * sm_count,
+        "LOOP_QUERY_GROUPS": not _is_ppu and query_groups > _SCORE_MAX_WAVES * sm_count,
         "ENABLE_PDL": use_pdl,
     }
     if is_warming_up():
@@ -2043,20 +2043,26 @@ def score_qsa_blocks_into(
                         max_active_ctas(variant)
     # Warmup performs the usual JIT cache lookup without launching. Launch the
     # same compiled kernel after sizing the grid; no device lengths are read.
-    kernel = _qwen4_exp_qsa_score_blocks_kernel.warmup(
-        *args,
-        **constants,
-        grid=(1,),
-        num_warps=4,
-        num_stages=num_stages,
-        **pdl_kwargs,
-    )
-    grid = _score_grid(
-        kernel,
-        query_groups,
-        triton.cdiv(num_blocks, block_n),
-        sm_count,
-    )
+    # On PPU the loop uses more registers even on a single iteration. Use the
+    # actual occupancy of the loop-free kernel to decide if groups must repeat.
+    while True:
+        kernel = _qwen4_exp_qsa_score_blocks_kernel.warmup(
+            *args,
+            **constants,
+            grid=(1,),
+            num_warps=4,
+            num_stages=num_stages,
+            **pdl_kwargs,
+        )
+        grid = _score_grid(
+            kernel,
+            query_groups,
+            triton.cdiv(num_blocks, block_n),
+            sm_count,
+        )
+        if constants["LOOP_QUERY_GROUPS"] or grid[0] == query_groups:
+            break
+        constants["LOOP_QUERY_GROUPS"] = True
     kernel[grid](*args, *constants.values())
 
 

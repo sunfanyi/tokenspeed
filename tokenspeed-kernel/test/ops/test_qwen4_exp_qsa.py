@@ -1217,6 +1217,40 @@ def test_qwen4_exp_qsa_scores_leave_invalid_blocks_unwritten(
     assert torch.isnan(logits[~valid]).all()
 
 
+def test_qsa_score_grid_covers_excess_groups(
+    device: str, monkeypatch: pytest.MonkeyPatch
+):
+    # Limit the resident grid so scoring all groups requires another iteration.
+    platform = replace(qsa_ops.current_platform(), sm_count=1)
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    groups, width, heads, dim, page_size = 128, 4, 4, 128, 64
+    rows = groups * width
+    values = torch.arange(rows, device=device).remainder(17).to(torch.bfloat16)
+    query = values[:, None, None].expand(rows, heads, dim).contiguous()
+    keys = query.new_ones((page_size, 1, dim))
+    table = torch.zeros((groups, 1), device=device, dtype=torch.int32)
+    owners = torch.arange(groups, device=device, dtype=torch.int32).repeat_interleave(
+        width
+    )
+    lengths = torch.ones_like(owners)
+    logits = torch.full((rows, page_size), float("nan"), device=device)
+    qsa_ops.score_qsa_blocks_into(
+        query,
+        keys,
+        table,
+        owners,
+        lengths,
+        logits,
+        page_size=page_size,
+        queries_per_request=width,
+        enable_pdl=False,
+    )
+    torch.testing.assert_close(
+        logits[:, 0], values.float() * heads * dim, rtol=0, atol=0
+    )
+    assert torch.isnan(logits[:, 1:]).all()
+
+
 def test_qwen4_exp_qsa_score_grid_refreshes_without_recompile(device: str) -> None:
     torch.manual_seed(149)
     batch, width, heads, dim, page_size = 3, 4, 4, 128, 64
