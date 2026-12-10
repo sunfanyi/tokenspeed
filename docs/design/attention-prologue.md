@@ -114,7 +114,8 @@ It joins the selection before core attention consumes either result, passing
 projection use the same path as serial attention.
 
 The current latency policy covers up to 128 target requests on TP1 and one
-request on other TP sizes, with four verify rows per request. Prefill and mixed
+request on other TP sizes, with four verify rows per request. On PPU, any
+complete chain or tree verification window is eligible. Prefill and mixed
 rounds, draft narrowing, layerwise load-backs, FP8 attention projections and
 prefill graph breaks retain serial ordering. A layer without an auxiliary
 stream is serial too. Index geometry is derived from the

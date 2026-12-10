@@ -531,8 +531,8 @@ class Qwen4ExpAttentionDecoderLayer(
     def _can_overlap_qsa(
         self, hidden_states: torch.Tensor, ctx: ForwardContext
     ) -> bool:
-        # Performance policy: four BF16 verify rows per request, up to BS128
-        # on TP1. Other TP sizes retain the single-request policy.
+        # PPU can overlap any complete verify window. The indexer checks
+        # the row count against the configured width.
         max_bs = 128 if self.attn_tp_size == 1 else 1
         return (
             self.indexer is not None
@@ -540,7 +540,7 @@ class Qwen4ExpAttentionDecoderLayer(
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and 1 <= ctx.bs <= max_bs
-            and hidden_states.shape[0] == ctx.bs * 4
+            and (hidden_states.shape[0] == ctx.bs * 4 or current_platform().is_ppu)
             and self.indexer.can_overlap(ctx, num_rows=hidden_states.shape[0])
         )
 
