@@ -437,6 +437,10 @@ It verifies ownership before selecting the bank rows to write back or
 invalidating replay for a discarded request. The replay kernels use the
 selected row counts on device, so an empty selection does no State I/O.
 
+On PPU, a four-token verify reuses the triangular solve across value tiles
+in the same CTA. Small grids split each head across four CTAs. Both layouts
+warm at startup and commit the accepted prefix in the same kernel launch.
+
 The banked WY kernel uses V32 tiles. It splits the tiles across CTAs for
 small batches and streams them through three shared-memory stages per CTA
 for larger batches. It waits for a TMA writeback to read its shared source

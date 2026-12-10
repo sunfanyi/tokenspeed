@@ -20,6 +20,8 @@
 
 """Deferred GDN verify on PPU across graph replays and state-page transitions."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.gdn import (
@@ -28,16 +30,23 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     torch_gdn_recurrence,
 )
 from tokenspeed_kernel.ops.attention.gdn import GdnPendingReplay, gdn_decode_mtp
+from tokenspeed_kernel.ops.attention.gdn._triton.deferred_verify import (
+    gdn_deferred_verify_kernel,
+)
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
-from utils import move_pages_past_int32
+from utils import assert_no_triton_compile, move_pages_past_int32
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
 
-@pytest.mark.parametrize("normalize,large_offset", [(True, False), (False, True)])
-def test_deferred_gdn_state_and_outputs(normalize, large_offset):
+@pytest.mark.parametrize(
+    ("normalize", "large_offset", "vheads", "state_scale"),
+    [(True, False, 4, 1.0), (True, False, 32, 32.0), (False, True, 4, 1.0)],
+)
+def test_deferred_gdn_state_and_outputs(normalize, large_offset, vheads, state_scale):
     # Include all accepted lengths, an already committed row, and a stale page.
-    batch, capacity, heads, vheads, dim = 7, 9, 1, 4, 128
+    batch, capacity, heads, dim = 7, 9, 2, 128
     rng = torch.Generator(device="cuda").manual_seed(173)
 
     def rand(*shape):
@@ -55,6 +64,7 @@ def test_deferred_gdn_state_and_outputs(normalize, large_offset):
 
     log_a, dt_bias = (rand(vheads).float() for _ in range(2))
     state = rand(batch + 1, vheads + 1, dim, dim)[:, :vheads]
+    state.mul_(state_scale)
     pages = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
     if large_offset:
         (state,), pages = move_pages_past_int32((state,), pages)
@@ -85,17 +95,17 @@ def test_deferred_gdn_state_and_outputs(normalize, large_offset):
     lengths = steps if large_offset else torch.zeros_like(steps[:1, :batch])
     pending = GdnPendingReplay(payload, 1, codes, lengths, saved_pages, next_bank)
 
-    def forward():
+    def forward(rows):
         return gdn_decode_mtp(
-            q,
-            k,
-            v,
-            a=a,
-            b=b,
+            q[:rows],
+            k[:rows],
+            v[:rows],
+            a=a[:rows],
+            b=b[:rows],
             A_log=log_a,
             dt_bias=dt_bias,
             initial_state=state,
-            initial_state_indices=indices,
+            initial_state_indices=indices[:rows],
             num_householder=1,
             decay_lower_bound=None,
             scale=0.0625,
@@ -106,7 +116,7 @@ def test_deferred_gdn_state_and_outputs(normalize, large_offset):
             output_state=None,
             tree_ancestors=None,
             replay_payload=None,
-            pending_replay=pending,
+            pending_replay=replace(pending, rows=codes[:rows]),
         )
 
     def reference(inputs, start):
@@ -125,10 +135,13 @@ def test_deferred_gdn_state_and_outputs(normalize, large_offset):
             compute_dtype=torch.float64,
         )
 
-    forward()
+    with kernel_warmup(enabled=True):
+        forward(1)
+    with assert_no_triton_compile(gdn_deferred_verify_kernel):
+        forward(batch)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = forward()
+        out = forward(batch)
     state[live] = initial
     for bank in (0, 1):
         next_bank.fill_(1 - bank)

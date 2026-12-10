@@ -28,6 +28,7 @@ tensor-core products. Only the accepted prefix is stored in the state pool.
 
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.tuning import is_warming_up
+from tokenspeed_kernel.platform import current_platform
 
 
 @triton.jit(
@@ -67,13 +68,12 @@ def gdn_deferred_verify_kernel(
     BV: tl.constexpr,
     PREPARED_LENGTHS: tl.constexpr,
     NORMALIZE: tl.constexpr,
+    TILES: tl.constexpr,
 ):
-    tile = tl.program_id(0)
-    row = tl.program_id(1).to(tl.int64)
-    hv = tl.program_id(2)
+    hv = tl.program_id(1)
+    row = tl.program_id(2).to(tl.int64)
     h = hv // (HV // H)
     keys = tl.arange(0, D)
-    values = tile * BV + tl.arange(0, BV)
     cols = tl.arange(0, 16)
     tok = cols % 4
     page = tl.load(indices + row * index_stride).to(tl.int64)
@@ -97,13 +97,6 @@ def gdn_deferred_verify_kernel(
     count = tl.maximum(0, tl.minimum(4, count))
     width: tl.constexpr = (H + HV) * D + 2 * HV
     base = payload + bank * payload_bank_stride + old_row * 4 * width
-    pool = (
-        state_pool
-        + tl.maximum(page, 0) * state_stride
-        + (hv * D + values[:, None]) * D
-        + keys[None, :]
-    )
-    state = tl.load(pool, mask=page >= 0, other=0)
     prev_k = tl.load(
         base + tok[:, None] * width + h * D + keys[None, :],
         mask=cols[:, None] < count,
@@ -133,7 +126,6 @@ def gdn_deferred_verify_kernel(
         f = basis.to(tl.float32)
         factor *= tl.rsqrt(tl.sum(f * f, 1) + 1e-6)
     gram = tl.dot(basis, tl.trans(basis)) * factor[:, None] * factor[None, :]
-    products = tl.dot(state, tl.trans(basis)) * factor[None, :]
     # Rejected prefix rows act as identity updates (decay one, beta zero).
     old_gates = base + (H + HV) * D + hv
     old_a = tl.load(old_gates + tok * width, mask=cols < count, other=0).to(tl.float32)
@@ -200,37 +192,55 @@ def gdn_deferred_verify_kernel(
         row_j = tl.sum(tl.where(cols[:, None] == j, m, 0.0), 0)
         coef -= col_j[:, None] * row_j[None, :]
     coef *= beta[None, :]
-    prev_v = tl.load(
-        base + tok[None, :] * width + (H + hv) * D + values[:, None],
-        mask=cols[None, :] < count,
-        other=0,
-    )
-    now_v = tl.load(
-        V
-        + row * v_strides[0]
-        + tok[None, :] * v_strides[1]
-        + hv * v_strides[2]
-        + values[:, None] * v_strides[3],
-        mask=(cols[None, :] >= 4) & (cols[None, :] < 8),
-        other=0,
-    )
-    delta = (
-        tl.where(cols[None, :] < 4, prev_v, now_v).to(tl.float32)
-        - products * base_decay[None, :]
-    )
-    # First four columns reconstruct the accepted state. Query columns give
-    # the current outputs without rounding that state or rereading its page.
-    terms = tl.dot(delta, tl.trans(coef), input_precision="ieee")
-    out = terms + products * base_decay[None, :]
-    out_ptr = output + ((row * 4 + tok[None, :]) * HV + hv) * D + values[:, None]
-    tl.store(out_ptr, out, mask=(cols[None, :] >= 8) & (cols[None, :] < 12))
-    if count > 0:
-        # Keep both halves of the FP32 update when multiplying with BF16 keys.
-        update = tl.where(cols[None, :] < 4, terms * factor[None, :], 0.0)
-        hi = update.to(tl.bfloat16)
-        lo = (update - hi.to(tl.float32)).to(tl.bfloat16)
-        h_new = d_old * state.to(tl.float32) + tl.dot(hi, basis) + tl.dot(lo, basis)
-        tl.store(pool, h_new.to(tl.bfloat16))
+    # Keep the first-order residuals of both FP32 operands in the BF16 products.
+    coef_hi = coef.to(tl.bfloat16)
+    coef_lo = (coef - coef_hi.to(tl.float32)).to(tl.bfloat16)
+    for offset in tl.static_range(TILES):
+        values = (tl.program_id(0) * TILES + offset) * BV + tl.arange(0, BV)
+        pool = (
+            state_pool
+            + tl.maximum(page, 0) * state_stride
+            + (hv * D + values[:, None]) * D
+            + keys[None, :]
+        )
+        state = tl.load(pool, mask=page >= 0, other=0)
+        products = tl.dot(state, tl.trans(basis)) * factor[None, :]
+        prev_v = tl.load(
+            base + tok[None, :] * width + (H + hv) * D + values[:, None],
+            mask=cols[None, :] < count,
+            other=0,
+        )
+        now_v = tl.load(
+            V
+            + row * v_strides[0]
+            + tok[None, :] * v_strides[1]
+            + hv * v_strides[2]
+            + values[:, None] * v_strides[3],
+            mask=(cols[None, :] >= 4) & (cols[None, :] < 8),
+            other=0,
+        )
+        delta = (
+            tl.where(cols[None, :] < 4, prev_v, now_v).to(tl.float32)
+            - products * base_decay[None, :]
+        )
+        # First four columns reconstruct the accepted state. Query columns give
+        # the current outputs without rounding that state or rereading its page.
+        delta_hi = delta.to(tl.bfloat16)
+        delta_lo = (delta - delta_hi.to(tl.float32)).to(tl.bfloat16)
+        residual = tl.dot(delta_hi, tl.trans(coef_lo)) + tl.dot(
+            delta_lo, tl.trans(coef_hi)
+        )
+        terms = tl.dot(delta_hi, tl.trans(coef_hi)) + residual
+        out = terms + products * base_decay[None, :]
+        out_ptr = output + ((row * 4 + tok[None, :]) * HV + hv) * D + values[:, None]
+        tl.store(out_ptr, out, mask=(cols[None, :] >= 8) & (cols[None, :] < 12))
+        if count > 0:
+            # Keep both halves of the FP32 update when multiplying with BF16 keys.
+            update = tl.where(cols[None, :] < 4, terms * factor[None, :], 0.0)
+            hi = update.to(tl.bfloat16)
+            lo = (update - hi.to(tl.float32)).to(tl.bfloat16)
+            h_new = d_old * state.to(tl.float32) + tl.dot(hi, basis) + tl.dot(lo, basis)
+            tl.store(pool, h_new.to(tl.bfloat16))
 
 
 def launch_gdn_deferred_verify(
@@ -258,7 +268,7 @@ def launch_gdn_deferred_verify(
     out = q.new_empty((batch, tokens, vheads, dim))
     if not batch:
         return out
-    bv = 32  # Four value tiles per head on PPU.
+    bv = 16
     args = (
         q,
         k,
@@ -294,8 +304,17 @@ def launch_gdn_deferred_verify(
         pending.steps.shape[0] == 1,
         use_qk_l2norm,
     )
-    grid = (dim // bv, batch, vheads)
+    # A head reuses the triangular solve across all its value tiles. Split
+    # small grids across four CTAs per head to keep more CUs working.
+    head_tiles = dim // bv
+    split_tiles = head_tiles // 4
+    tiles = (
+        split_tiles if batch * vheads < 4 * current_platform().sm_count else head_tiles
+    )
     if is_warming_up():
-        gdn_deferred_verify_kernel.warmup(*args, grid=grid, num_warps=1)
-    gdn_deferred_verify_kernel[grid](*args, num_warps=1)
+        for group in (split_tiles, head_tiles):
+            grid = (head_tiles // group, vheads, batch)
+            gdn_deferred_verify_kernel.warmup(*args, group, grid=grid, num_warps=1)
+    grid = (head_tiles // tiles, vheads, batch)
+    gdn_deferred_verify_kernel[grid](*args, tiles, num_warps=1)
     return out
