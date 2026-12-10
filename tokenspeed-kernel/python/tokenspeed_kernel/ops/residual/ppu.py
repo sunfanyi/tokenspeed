@@ -72,10 +72,38 @@ def ppu_fused_gated_residual_mix(
     native = _load_fused_hc()
     rows = normalized.shape[0]
     with torch.cuda.device(normalized.device):
-        projected = torch.nn.functional.linear(normalized, projection_weight)
-        activated, inject = _launch_projection_epilogue(
-            projected[:, :projection_rows], lowrank, hc_count, projection_scale
+        # Row count and padding determine the reference GEMM reduction order.
+        ordered_shape = (
+            2 <= rows <= 24
+            and (hidden_size, lowrank, projection_rows) == (2048, 256, 260)
+            and projection_weight.shape == (264, 8192)
+        ) or (
+            2 <= rows <= 16
+            and (hidden_size, lowrank) == (2560, 320)
+            and projection_rows in (320, 324)
+            and projection_weight.shape in ((320, 10240), (328, 10240))
         )
+        if (
+            ordered_shape
+            and (normalized.data_ptr() | projection_weight.data_ptr()) % 16 == 0
+        ):
+            from tokenspeed_kernel.ops.residual._ppu.ordered_projection import (
+                ordered_projection,
+            )
+
+            activated, inject = ordered_projection(
+                normalized,
+                projection_weight,
+                lowrank,
+                hc_count,
+                projection_rows,
+                projection_scale,
+            )
+        else:
+            projected = torch.nn.functional.linear(normalized, projection_weight)
+            activated, inject = _launch_projection_epilogue(
+                projected[:, :projection_rows], lowrank, hc_count, projection_scale
+            )
         mixed = normalized.new_empty((rows, hidden_size))
         # These multirow up GEMMs accumulate K tiles in the same order as the fused kernel.
         # Other layouts can select split-K, and a one-row input selects GEMV.

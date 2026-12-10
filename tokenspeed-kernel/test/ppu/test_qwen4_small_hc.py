@@ -1,0 +1,251 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Qwen small-row HC numerics and runtime row-count specialization."""
+
+import pytest
+import torch
+from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.residual import gated_residual_mix
+from tokenspeed_kernel.ops.residual._ppu.ordered_projection import (
+    _ordered_hc_epilogue,
+    _striped_hc_projection,
+)
+from tokenspeed_kernel.ops.residual.ppu import _load_fused_hc
+from tokenspeed_kernel.ops.residual.triton import _launch_projection_epilogue
+from tokenspeed_kernel.platform import ArchVersion, current_platform
+from utils import assert_no_triton_compile
+
+pytestmark = pytest.mark.skipif(
+    not current_platform().is_ppu
+    or current_platform().arch_version < ArchVersion(1, 5),
+    reason="requires PPU 1.5 or newer",
+)
+
+
+@pytest.mark.parametrize(
+    "hidden,rank,width,padded_width,rows",
+    [
+        (2048, 256, 260, 264, 4),
+        (2048, 256, 260, 264, 24),
+        (2560, 320, 320, 320, 4),
+        (2560, 320, 324, 328, 16),
+    ],
+)
+def test_small_hc_launches_ordered_projection(hidden, rank, width, padded_width, rows):
+    """Numerical parity must not pass by silently keeping the vendor down GEMM."""
+    torch.manual_seed(3915)
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    normalized = torch.randn(rows, 4 * hidden, **options)
+    down = torch.randn(padded_width, 4 * hidden, **options) / (4 * hidden) ** 0.5
+    up = torch.randn(4 * hidden, rank, **options) / rank**0.5
+
+    def run():
+        return gated_residual_mix(
+            normalized,
+            down,
+            up,
+            4,
+            hidden,
+            rank,
+            projection_rows=width,
+            projection_scale=1.0,
+            weights_independent=True,
+            solution="ppu",
+            override=None,
+        )
+
+    # The PPU build of torch.profiler may expose CPU events only.
+    kernels = set()
+
+    def record_launch(metadata):
+        kernels.add(metadata.get()["name"])
+
+    launches = triton.knobs.runtime.launch_enter_hook
+    launches.add(record_launch)
+    try:
+        run()
+        torch.cuda.synchronize()
+    finally:
+        launches.remove(record_launch)
+
+    for expected in ("_striped_hc_projection", "_ordered_hc_epilogue"):
+        assert any(expected in kernel for kernel in kernels), (expected, kernels)
+
+
+@pytest.mark.parametrize("seed", [2609, 2026, 41, 83, 171, 901])
+@pytest.mark.parametrize("inject", [False, True])
+@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
+def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
+    torch.manual_seed(seed)
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((65, 4 * hidden), **opts)
+    down = (
+        torch.randn((rank + 8 if inject else rank, 4 * hidden), **opts)
+        / (4 * hidden) ** 0.5
+    )
+    up = torch.randn((4 * hidden, rank), **opts) / rank**0.5
+    width = rank + 4 if inject else rank
+    native = _load_fused_hc()
+
+    def check(rows):
+        projected = torch.nn.functional.linear(x[:rows], down)
+        act, expected_inject = _launch_projection_epilogue(
+            projected[:, :width], rank, 4, 1.0
+        )
+        gates = torch.nn.functional.linear(act, up)
+        expected = torch.empty((rows, hidden), **opts)
+        native.hc_mix_gates(gates, x[:rows], expected)
+        actual, actual_inject = gated_residual_mix(
+            x[:rows],
+            down,
+            up,
+            4,
+            hidden,
+            rank,
+            projection_rows=width,
+            projection_scale=1.0,
+            weights_independent=True,
+            solution="ppu",
+            override=None,
+        )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if inject:
+            torch.testing.assert_close(actual_inject, expected_inject, atol=0, rtol=0)
+        else:
+            assert actual_inject is None
+
+    check(4)
+    with assert_no_triton_compile(_striped_hc_projection, _ordered_hc_epilogue):
+        for rows in (2, 3, 5, 7, 8, 12, 15, 16, 17, 23, 24):
+            check(rows)
+    for rows in (1, 25, 28, 31, 32, 48, 63, 64, 65):
+        check(rows)
+
+
+@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
+@pytest.mark.parametrize("seed", [41, 83, 901])
+def test_native_hc_up_graph_replay(hidden, rank, seed):
+    """The native up tile preserves gates and reads new inputs on replay."""
+    torch.manual_seed(seed)
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    activated = torch.randn((129, rank), **opts)
+    normalized = torch.randn((129, 4 * hidden), **opts)
+    up = torch.randn((4 * hidden, rank), **opts) / rank**0.5
+    native = _load_fused_hc()
+    # Both layouts use native up/mix across the small- and large-tile boundaries.
+    row_counts = (2, 3, 4, 6, 8, 12, 16, 17, 24, 25, 31, 32, 33, 63, 64, 65, 128, 129)
+    for rows in row_counts:
+        output = torch.empty((rows, hidden), **opts)
+        expected = torch.empty_like(output)
+
+        def reference():
+            gates = torch.nn.functional.linear(activated[:rows], up)
+            native.hc_mix_gates(gates, normalized[:rows], expected)
+
+        native.fused_hc_up(activated[:rows], normalized[:rows], up, output)
+        reference()
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            native.fused_hc_up(activated[:rows], normalized[:rows], up, output)
+        for _ in range(2):
+            activated.normal_()
+            normalized.normal_()
+            graph.replay()
+            reference()
+            torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("width,lowrank", [(260, 256), (320, 320), (324, 320)])
+@pytest.mark.parametrize("rows", [2, 7, 16, 24])
+def test_ordered_epilogue_matches_sequential_stripe_sum(width, lowrank, rows):
+    torch.manual_seed(817)
+    splits = 54 if lowrank == 320 else 43
+    partial = torch.randn(splits, rows, width, device="cuda", dtype=torch.float32)
+    activated = torch.empty(rows, lowrank, device="cuda", dtype=torch.bfloat16)
+    inject = torch.empty(rows, 4, device="cuda", dtype=torch.bfloat16)
+    total = torch.zeros_like(partial[0])
+    for stripe in partial:
+        total += stripe
+    value = total.bfloat16().float() * 0.625
+    _ordered_hc_epilogue[(rows, (width + 127) // 128)](
+        partial,
+        activated,
+        inject,
+        rows,
+        0.625,
+        width,
+        lowrank,
+        4,
+        width > lowrank,
+        splits,
+        128,
+        num_warps=4,
+    )
+    # Compare the unchanged transcendental implementation exactly; the separate
+    # PyTorch sigmoid reference allows one BF16 rounding unit.
+    old_activated, old_inject = torch.empty_like(activated), torch.empty_like(inject)
+    _ordered_hc_epilogue[(rows, (width + 31) // 32)](
+        partial,
+        old_activated,
+        old_inject,
+        rows,
+        0.625,
+        width,
+        lowrank,
+        4,
+        width > lowrank,
+        splits,
+        32,
+        num_warps=4,
+    )
+    torch.testing.assert_close(activated, old_activated, atol=0, rtol=0)
+    torch.testing.assert_close(
+        activated,
+        (value[:, :lowrank] * torch.sigmoid(value[:, :lowrank])).bfloat16(),
+        atol=1e-6,
+        rtol=2**-7,
+    )
+    if width > lowrank:
+        torch.testing.assert_close(
+            inject, value[:, lowrank:].bfloat16(), atol=0, rtol=0
+        )
+
+
+@pytest.mark.parametrize("rows", [1, 3, 16, 17, 32])
+@pytest.mark.parametrize("rank", [64, 192, 256, 320, 384])
+def test_native_hc_up_prefetch_panel_boundaries(rows, rank):
+    """Single, odd and even K panel counts consume only initialized storage."""
+    torch.manual_seed(739 + rank + rows)
+    hidden = 128
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    activated = torch.randn(rows, rank, **options) * 0.1
+    normalized = torch.randn(rows, 4 * hidden, **options)
+    up = torch.randn(4 * hidden, rank, **options) * 0.01
+    output = torch.empty(rows, hidden, **options)
+    expected = torch.empty_like(output)
+    gates64 = activated.cpu().double() @ up.cpu().double().T
+    gates = gates64.to(device="cuda", dtype=torch.bfloat16)
+    native = _load_fused_hc()
+    native.hc_mix_gates(gates, normalized, expected)
+    native.fused_hc_up(activated, normalized, up, output)
+    # FP32 MMA and FP64 products can straddle one BF16 rounding boundary.
+    torch.testing.assert_close(output, expected, atol=2**-9, rtol=2**-7)

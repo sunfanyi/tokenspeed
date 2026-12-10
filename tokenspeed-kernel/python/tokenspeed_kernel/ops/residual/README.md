@@ -206,3 +206,6 @@ for multirow inputs with (hidden width, projection rank) of (2048, 256) or
 (2560, 320). It rounds gates to BF16 before mixing. Other layouts and
 single rows use the vendor projection to preserve its reduction order.
 The SDK compiler `hgcc` builds the native kernels on first use.
+
+For eligible small batches, the down projection sums K stripes in FP32 and
+rounds once to BF16 before applying the scaled SiLU and injection epilogue.

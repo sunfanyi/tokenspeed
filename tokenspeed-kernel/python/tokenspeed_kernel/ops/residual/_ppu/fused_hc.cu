@@ -163,13 +163,16 @@ __global__ void ppu_hc_small_up_and_mix(const BF16* activated, const BF16* norma
   const int row_start = blockIdx.y * M, channel = blockIdx.x * 16;
   float acc[8] = {};
 
-  for (int base = 0; base < rank; base += Stages * kGroup) {
-    // Load the activation and the four branch panels for each K group.
+  // Alternate two shared-memory groups: load the next K panels while the
+  // current panels feed MMA. The wait and block barrier precede every read;
+  // the bottom barrier prevents reuse until all warps consumed the panels.
+  auto load = [&](int buffer, int base) {
     for (int panel = warp; panel < 5 * Stages; panel += warps) {
       const int stage = panel / 5, operand = panel % 5;
       const int k = base + stage * kGroup;
       if (k < rank) {
-        BF16* tile = reinterpret_cast<BF16*>(storage) + stage * stage_size;
+        BF16* tile = reinterpret_cast<BF16*>(storage) +
+                     (buffer * Stages + stage) * stage_size;
         if (operand == 0) {
           read_tile<M>(tile, activated, rows, rank, row_start, k);
         } else {
@@ -178,12 +181,19 @@ __global__ void ppu_hc_small_up_and_mix(const BF16* activated, const BF16* norma
         }
       }
     }
-    asm volatile("ppu.cp.async.commit_group; ppu.cp.async.wait_group 0;" ::: "memory");
+    asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+  };
+  load(0, 0);
+  for (int base = 0; base < rank; base += Stages * kGroup) {
+    const int buffer = (base / (Stages * kGroup)) % 2;
+    asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
+    if (base + Stages * kGroup < rank) load(buffer ^ 1, base + Stages * kGroup);
 #pragma unroll
     for (int stage = 0; stage < Stages; ++stage) {
       if (base + stage * kGroup < rank) {
-        const unsigned origin = shared_address(storage + stage * stage_size) / 16;
+        const unsigned origin =
+            shared_address(storage + (buffer * Stages + stage) * stage_size) / 16;
         const unsigned a_base = origin + row_tile * 16 * kGroup / 8;
         const unsigned b_base = origin + (M + branch * 16) * kGroup / 8;
 #pragma unroll
@@ -225,7 +235,7 @@ __global__ void ppu_hc_small_up_and_mix(const BF16* activated, const BF16* norma
 template <int M, int Stages>
 void launch_small_up(TensorView activated, TensorView normalized, TensorView up,
                      TensorView mixed, hggcStream_t stream) {
-  constexpr int shared = sizeof(BF16) * (M + 64) * kGroup * Stages;
+  constexpr int shared = 2 * sizeof(BF16) * (M + 64) * kGroup * Stages;
   constexpr int threads = 32 * 4 * (M / 16);
   const int rows = mixed.size(0), hidden = mixed.size(1), rank = activated.size(1);
   ppu_hc_small_up_and_mix<M, Stages><<<dim3(hidden / 16, (rows + M - 1) / M),
@@ -315,8 +325,10 @@ void launch_large_up(TensorView activated, TensorView normalized, TensorView up,
 
 void fused_hc_up(TensorView activated, TensorView normalized, TensorView up, TensorView mixed) {
   auto stream = active_stream(normalized);
-  if (mixed.size(0) <= 16) launch_small_up<16, 4>(activated, normalized, up, mixed, stream);
-  else if (mixed.size(0) <= 32) launch_small_up<32, 1>(activated, normalized, up, mixed, stream);
+  // Two 12-KiB K panels overlap loading and MMA. The extra row warps improve
+  // small-batch occupancy on PPU 1.5 without changing the ordered MMA or
+  // BF16 gate rounding.
+  if (mixed.size(0) <= 32) launch_small_up<32, 1>(activated, normalized, up, mixed, stream);
   else if (mixed.size(0) <= 64) launch_large_up<64>(activated, normalized, up, mixed, stream);
   else launch_large_up<128>(activated, normalized, up, mixed, stream);
   auto status = hggcGetLastError();
