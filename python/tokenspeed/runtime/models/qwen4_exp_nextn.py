@@ -44,6 +44,7 @@ from tokenspeed.runtime.execution.context import (
     ForwardContext,
     report_collective_sizing,
 )
+from tokenspeed.runtime.layers.attention.qsa.metadata import QSADraftRows
 from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
@@ -257,13 +258,17 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
             # Sparse QSA attends the live rows in the round's own mode.
             ctx.draft_narrowing.publish_accepted_prefix()
             q = self.attn.prologue(q, k, v, positions, ctx, sparse=True).q
+            share = ctx.attn_backend.sparse_topk
+            live = share.qsa_draft_rows
+            if live is None or live.selection is not share.qsa_selection:
+                topk_indices = topk_indices.index_select(0, rows)
             output = self.attn(
                 q.index_select(0, rows),
                 k=None,
                 v=None,
                 positions=None,
                 ctx=ctx,
-                topk_indices=topk_indices.index_select(0, rows),
+                topk_indices=topk_indices,
             )
         if gate is not None:
             sigmoid_mul(output, gate.index_select(0, rows))
@@ -499,6 +504,8 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
 
         del num_prefill_rows
         prefill_topk, decode_topk = dsa_topk
+        if isinstance(decode_topk, QSADraftRows):
+            return prefill_topk, decode_topk.selection.selected_slots
         if decode_topk is None or decode_topk.shape[0] == 0:
             return dsa_topk
         return prefill_topk, decode_topk.index_select(0, gather_ids)

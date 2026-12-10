@@ -53,6 +53,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     qsa_rope_position_field,
 )
 from tokenspeed.runtime.layers.attention.qsa.metadata import (
+    QSADraftRows,
     QSASelection,
     qsa_forward_layout,
 )
@@ -637,6 +638,13 @@ class QSAIndexer(nn.Module):
                 boundary = backend.tree_boundary_keys(self.layer_id, ctx.bs)
             tree_inputs = (tree, tree_raw, tree_rope, boundary)
         prepare_query = shared_topk is None and (tree is None or rank_tree)
+        # Catch-up writes the full window's keys. Only the accepted endpoint
+        # of each request feeds the next draft token's sparse attention.
+        live_rows = ctx.gather_ids if is_draft_first_step and tree is None else None
+        query_row_ids = plan.local_row_ids if plan is not None else None
+        if prepare_query and live_rows is not None:
+            raw_q = raw_q.index_select(0, live_rows)
+            query_row_ids = live_rows.to(torch.int64).contiguous()
         q = self._write_and_compress(
             token_k,
             positions,
@@ -652,9 +660,7 @@ class QSAIndexer(nn.Module):
             # Later MTP iterations reuse step-0 top-k, so their projected Q
             # region is dead; K compression and draft staging still proceed.
             query=raw_q if prepare_query else None,
-            query_row_ids=(
-                plan.local_row_ids if prepare_query and plan is not None else None
-            ),
+            query_row_ids=query_row_ids if prepare_query else None,
             stage_verify_buffers=verify_scratch,
             tree_inputs=tree_inputs,
         )
@@ -710,6 +716,11 @@ class QSAIndexer(nn.Module):
             requests = layout.query_shard.request_indices
             complete_blocks = layout.query_shard.complete_blocks
             queries_per_request = layout.query_shard.queries_per_request
+        elif live_rows is not None:
+            logical = logical.index_select(0, live_rows)
+            requests = requests.index_select(0, live_rows)
+            complete_blocks = complete_blocks.index_select(0, live_rows)
+            queries_per_request = 1
         live_page_counts = backend.page_counts_for_topk(
             ctx, q.shape[0], queries_per_request
         )
@@ -733,11 +744,19 @@ class QSAIndexer(nn.Module):
             live_page_counts=live_page_counts,
             backend=backend,
         )
-        ctx.attn_backend.sparse_topk.qsa_selection = selection
-        selected_slots = selection.selected_slots
+        share = ctx.attn_backend.sparse_topk
+        share.qsa_selection = selection
+        if live_rows is not None:
+            share.qsa_draft_rows = QSADraftRows(
+                selection, selection.selected_blocks, requests, logical
+            )
         if self.share_topk_for_mtp_iteration:
-            ctx.attn_backend.sparse_topk.decode = selected_slots
-        return selected_slots
+            share.decode = (
+                share.qsa_draft_rows
+                if live_rows is not None
+                else selection.selected_slots
+            )
+        return selection.selected_slots
 
 
 __all__ = ["QSAIndexer"]
