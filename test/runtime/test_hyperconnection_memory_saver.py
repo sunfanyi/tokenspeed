@@ -22,6 +22,7 @@
 
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
 
@@ -352,18 +353,20 @@ def test_packed_prefill_weights_survive_release(hidden, rank) -> None:
 def _check_ppu_qwen_projection_release(hidden, rank):
     from tokenspeed_kernel.ops.moe._ppu import local_route_ids
     from tokenspeed_kernel.ops.residual import gated_residual_mix
+    from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
 
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(partial(saver.named_region, "workspace"))
     torch.manual_seed(24619)
     with saver.region(tag="weights", enable_cpu_backup=True):
-        x = torch.randn(24, 4 * hidden, dtype=torch.bfloat16).cuda()
+        x = torch.randn(4097, 4 * hidden, dtype=torch.bfloat16).cuda()
         down = torch.randn(rank + 8, 4 * hidden, dtype=torch.bfloat16).cuda()
         up = torch.randn(4 * hidden, rank, dtype=torch.bfloat16).cuda()
-        ids = torch.randint(-1, 256, (24, 8), device="cuda", dtype=torch.int64)
+        ids = torch.randint(-1, 256, (4097, 8), device="cuda", dtype=torch.int64)
     pointers = [tensor.data_ptr() for tensor in (x, down, up, ids)]
 
     def forward(rows):
@@ -382,7 +385,7 @@ def _check_ppu_qwen_projection_release(hidden, rank):
         )
         return (*[t.cpu() for t in out], local_route_ids(ids[:rows], 64, 64).cpu())
 
-    for rows in (1, 2, 16, 24, 4, 24, 1):
+    for rows in (1, 2, 16, 24, 4097, 4, 4097, 1):
         expected = forward(rows)
         torch.cuda.synchronize()
         torch.cuda.empty_cache()

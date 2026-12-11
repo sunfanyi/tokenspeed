@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops._ppu_native import load_hgcc
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.thirdparty import sail
 
 _PPU_HC_CAPABILITY = CapabilityRequirement(
     vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
@@ -37,6 +38,19 @@ _PPU_HC_CAPABILITY = CapabilityRequirement(
 @cache
 def _load_fused_hc():
     return load_hgcc(Path(__file__).with_name("_ppu") / "fused_hc.cu", "tokenspeed_hc_")
+
+
+def _down_projection(normalized: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # Split-K can change BF16 rounding. Use DeepGEMM only for packed
+    # projections where the reference linear layer reduces K in order.
+    if (
+        normalized.shape[0] >= 4096
+        and weight.shape in ((264, 8192), (328, 10240))
+        and weight.data_ptr() % 16 == 0
+        and sail.available()
+    ):
+        return sail.bf16_mm(normalized, weight)
+    return torch.nn.functional.linear(normalized, weight)
 
 
 @register_kernel(
@@ -100,7 +114,7 @@ def ppu_fused_gated_residual_mix(
                 projection_scale,
             )
         else:
-            projected = torch.nn.functional.linear(normalized, projection_weight)
+            projected = _down_projection(normalized, projection_weight)
             activated, inject = _launch_projection_epilogue(
                 projected[:, :projection_rows], lowrank, hc_count, projection_scale
             )

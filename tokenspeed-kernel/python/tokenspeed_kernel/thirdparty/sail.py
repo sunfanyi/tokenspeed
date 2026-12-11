@@ -46,6 +46,16 @@ def _initialize_runtime(device_index: int) -> None:
             deep_gemm.get_num_sms()
 
 
+def bf16_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Multiply BF16 A by B transposed and return a BF16 result."""
+    import deep_gemm
+
+    _initialize_runtime(a.device.index)
+    out = a.new_empty((a.shape[0], b.shape[0]))
+    deep_gemm.bf16_gemm_nt(a, b, out)
+    return out
+
+
 def fp8_channel_mm(a, b, a_scale, b_scale, out) -> torch.Tensor:
     import deep_gemm
 
