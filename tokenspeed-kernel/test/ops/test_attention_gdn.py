@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16,
     GdnCheckpointLayout,
     GdnChunkPrefillResult,
+    GdnRawGates,
     GdnStateCheckpoints,
     _qkv_rows_strided,
     gdn_chain_verify,
@@ -279,9 +280,12 @@ def test_gdn_chunk_prefill_triton_matches_torch_reference(device: str, require):
     )
 
 
-def test_gdn_chunk_prefill_triton_matches_torch_reference_varlen(device: str, require):
+@pytest.mark.parametrize("solution", ["triton", "sail_pla"])
+def test_gdn_chunk_prefill_matches_torch_reference_varlen(
+    device: str, require, solution
+):
     # Varlen cu_seqlens should reset recurrent state independently per sequence.
-    require("attention", "gdn_chunk_prefill", "triton", torch.bfloat16, "q")
+    require("attention", "gdn_chunk_prefill", solution, torch.bfloat16, "q")
 
     torch.manual_seed(4321)
     seq_lens = [63, 67]
@@ -296,37 +300,39 @@ def test_gdn_chunk_prefill_triton_matches_torch_reference_varlen(device: str, re
         torch.randn(1, total_tokens, num_v_heads, head_dim, device=device, dtype=dtype)
         * 0.5
     )
-    g = F.logsigmoid(
-        torch.randn(1, total_tokens, num_v_heads, device=device, dtype=torch.float32)
-    )
-    beta = torch.rand(
-        1, total_tokens, num_v_heads, device=device, dtype=dtype
-    ).sigmoid()
+    a = torch.randn(total_tokens, num_v_heads, device=device, dtype=dtype)
+    b = torch.randn_like(a)
+    A_log = torch.randn(num_v_heads, device=device)
+    dt_bias = torch.randn_like(A_log)
+    g = (-A_log.exp() * F.softplus(a.float() + dt_bias)).unsqueeze(0)
+    beta = b.float().sigmoid().unsqueeze(0)
     initial_state = (
         torch.randn(
             len(seq_lens), num_v_heads, head_dim, head_dim, device=device, dtype=dtype
         )
         * 0.01
     )
-    cu_seqlens = torch.tensor([0, *torch.tensor(seq_lens).cumsum(0)], device=device)
-    cu_seqlens = cu_seqlens.to(torch.int32)
+    cu_cpu = torch.tensor([0, *torch.tensor(seq_lens).cumsum(0)], dtype=torch.int32)
+    cu_seqlens = cu_cpu.to(device)
+    saved_state = initial_state.clone()
     scale = head_dim**-0.5
 
     result = gdn_chunk_prefill(
         q,
         k,
         v,
-        g,
-        beta,
+        raw_gates=GdnRawGates(a, b, A_log, dt_bias),
         scale=scale,
-        initial_state=initial_state.clone(),
+        initial_state=initial_state,
         cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_cpu,
         qk_l2norm=True,
         output_final_state=True,
-        solution="triton",
+        solution=solution,
         num_householder=1,
         decay_lower_bound=None,
     )
+    assert torch.equal(initial_state, saved_state)
     assert isinstance(result, GdnChunkPrefillResult)
     assert result.h_layout is GdnCheckpointLayout.NONE
     ref_out, ref_state = _torch_gdn_chunk_prefill_reference(
@@ -2627,7 +2633,7 @@ def test_gdn_tree_verify_raw_dot_is_gfx950_only(
     from tokenspeed_kernel.ops.attention.gdn import triton as gdn_triton
 
     platform = SimpleNamespace(
-        is_amd=True, is_cdna4=is_cdna4, is_nvidia=False, sm_count=256
+        is_amd=True, is_cdna4=is_cdna4, is_nvidia=False, is_ppu=False, sm_count=256
     )
     kernel = _TreeVerifyLaunches()
     monkeypatch.setattr(gdn_triton, "current_platform", lambda: platform)
@@ -2656,6 +2662,7 @@ def test_gdn_tree_verify_raw_dot_is_gfx950_only(
         scale=None,
         use_qk_l2norm=True,
         tree_ancestors=None,
+        draft_tree=False,
         replay_payload=None,
         retained=None,
         compile_only=False,

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""SAIL PLA single-token packed GDN decoder."""
+"""Optional SAIL PLA kernels for GDN."""
 
 from functools import cache
 
@@ -30,3 +30,12 @@ def packed_gdn_decoder():
     except (ImportError, OSError):
         return None
     return fused_sigmoid_gating_delta_rule_forward_k_last_packed
+
+
+@cache
+def flashqla():
+    try:
+        from pla.prefill.flashqla import ops
+    except (ImportError, OSError):
+        return None
+    return ops

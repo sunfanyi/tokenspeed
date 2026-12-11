@@ -18,12 +18,19 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import gc
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from itertools import accumulate
 from unittest.mock import patch
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
+from tokenspeed_kernel.ops.attention.gdn import (
+    GdnRawGates,
+    GdnStateCheckpoints,
+    gdn_chunk_prefill,
+)
 from tokenspeed_kernel.ops.attention.gdn._triton.chunk_delta_h import (
     chunk_gated_delta_rule_fwd_h,
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
@@ -31,6 +38,7 @@ from tokenspeed_kernel.ops.attention.gdn._triton.chunk_delta_h import (
 from tokenspeed_kernel.ops.attention.gdn._triton.index import set_total_chunks_hint
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import register_workspace_region
 from utils import assert_warmup_covers, compiled_kernels
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
@@ -108,3 +116,58 @@ def test_chunk_scan_warms_both_tiles_and_preserves_checkpoints(
     assert torch.equal(sparse_checkpoints[0], dense_checkpoints[0])
     assert torch.equal(sparse_checkpoints[0].transpose(-1, -2), dense_final[0])
     assert torch.equal(sparse_checkpoints[-1].transpose(-1, -2), sparse_final[-1])
+
+
+def _check_pla_plan_workspace():
+    workspace = torch.cuda.MemPool()
+    register_workspace_region(lambda: torch.cuda.use_mem_pool(workspace))
+
+    def run(lengths):
+        torch.manual_seed(73)
+        bounds = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
+        tokens = sum(lengths)
+
+        def rand(*shape):
+            return torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+
+        result = gdn_chunk_prefill(
+            rand(1, tokens, 4, 128),
+            rand(1, tokens, 4, 128),
+            rand(1, tokens, 8, 128),
+            raw_gates=GdnRawGates(
+                rand(tokens, 8), rand(tokens, 8), rand(8).float(), rand(8).float()
+            ),
+            initial_state=rand(len(lengths), 8, 128, 128),
+            cu_seqlens=bounds.cuda(),
+            cu_seqlens_cpu=bounds,
+            num_householder=1,
+            decay_lower_bound=None,
+            scale=None,
+            qk_l2norm=True,
+            solution="sail_pla",
+        )
+        return result.out.cpu(), result.final_state.cpu()
+
+    expected = {}
+    for lengths in ((64, 32), (0, 192, 65), (64, 32), (0, 192, 65)):
+        current = run(lengths)
+        if lengths in expected:
+            for actual, prior in zip(current, expected[lengths], strict=True):
+                torch.testing.assert_close(actual, prior, rtol=0, atol=0)
+        expected[lengths] = current
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        assert not any(
+            tuple(segment["segment_pool_id"]) == (0, 0)
+            for segment in torch.cuda.memory_snapshot()
+        )
+
+
+def test_pla_prefill_plans_release_ordinary_allocations(require):
+    require("attention", "gdn_chunk_prefill", "sail_pla", torch.bfloat16, "q")
+    # Earlier tests can keep ordinary segments alive in the parent process.
+    with ProcessPoolExecutor(
+        1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        pool.submit(_check_pla_plan_workspace).result()

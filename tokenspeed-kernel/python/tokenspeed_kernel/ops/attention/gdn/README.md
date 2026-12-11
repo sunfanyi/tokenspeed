@@ -21,6 +21,14 @@ sets both indices to `-1`. The scan skips the slot, so a full token bucket
 can be replayed with fewer active requests. The indexed checkpoint scratch
 uses the pool dtype.
 
+## PPU prefill
+
+With SAIL PLA FlashQLA installed, eager BF16 prefill can use its scan for
+128-wide heads and head counts supported by the installed library. Pass the raw gate logits
+and `cu_seqlens_cpu` alongside the device bounds for host-side planning.
+The scan reads the ordinary convolution outputs and returns a private FP32
+K-last final state. In-forward checkpoint requests use the Triton scan.
+
 ## PPU packed decode
 
 Graph warmup and capture select SAIL PLA for BF16 packed QKV and 128-wide
