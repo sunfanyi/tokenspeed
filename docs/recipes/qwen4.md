@@ -1,7 +1,7 @@
 # Qwen4
 
 This recipe serves Qwen4-35B-A3B with FP8 or BF16 weights on NVIDIA, or with
-MXFP4 weights on AMD.
+MXFP4 weights on AMD. T-Head ZW-M890L and ZW-M890P serve the mixed MXFP4/FP8 checkpoint.
 
 ## Before you begin
 
@@ -10,13 +10,15 @@ MXFP4 weights on AMD.
   instructions, see [Get started with TokenSpeed](../guides/getting-started.md).
 - Use a checkpoint with QSA in both the target model and its multi-token
   prediction (MTP) head.
-- Use one of the following GPUs:
+- Use one of the following accelerators:
   - One NVIDIA Blackwell or Hopper GPU for FP8 or BF16 weights.
   - One AMD MI350X or MI355X (gfx950) GPU for MXFP4 weights.
+  - T-Head ZW-M890L or ZW-M890P with the [PPU SDK source installation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/README.md#t-head-ppu-source-installation).
 
 ## Launch the server
 
-Select your hardware and a configuration.
+Select your hardware and a configuration. For T-Head PPU, use the
+[two-device launch command](#serve-on-t-head-ppu) below.
 
 <RecipeBuilder :models="['qwen4']" />
 
@@ -39,3 +41,20 @@ including the MTP layer, in BF16.
 The draft quantization flags apply only to the draft steps, with an FP8 LM
 head copy and MXFP4 draft experts. They don't change the target's
 verification.
+
+## Serve on T-Head PPU
+
+Use the Qwen4-35B-A3B checkpoint with MXFP4 weights and activations for
+routed experts and per-channel FP8 weights with per-token FP8 activations
+for dense layers. For two PPUs on one node:
+
+```bash
+ts serve --model-path "$MODEL_PATH" --trust-remote-code \
+    --dist-init-addr 127.0.0.1:4000 \
+    --attn-tp-size 1 --data-parallel-size 2 --ep-size 2 --lm-head-tp-size 2 \
+    --moe-backend mega_moe --draft-moe-backend triton \
+    --speculative-algorithm MTP --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
+    --kv-cache-dtype fp8_e4m3 --mamba-ssm-dtype bfloat16 \
+    --reasoning-parser qwen3_thinking --tool-call-parser qwen_coder
+```

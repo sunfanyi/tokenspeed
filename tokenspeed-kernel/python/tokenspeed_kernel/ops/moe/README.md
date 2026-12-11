@@ -1555,9 +1555,17 @@ precomputed global top-k IDs for a contiguous local expert shard. Deferred
 finalization returns unweighted rows in top-k slot order. The caller owns
 the reduction across EP ranks.
 
-## Qwen4 MXFP4 MegaMoE
+### Native MegaMoE
 
-Qwen4 MXFP4 checkpoints can use `--moe-backend mega_moe` (or its
+With `--moe-backend mega_moe`, DeepGEMM owns dispatch, W4A4 expert
+computation and combine. Use scattered token rows, MoE TP1 and
+`--all2all-backend none`. The backend supports standard unclamped SiLU/SwiGLU
+without expert bias and uses round-up activation scales. Keep memory saving
+disabled because the SDK communication buffers do not support pause/resume.
+
+## Qwen4 MXFP4 MegaMoE on NVIDIA
+
+On NVIDIA, Qwen4 MXFP4 checkpoints can use `--moe-backend mega_moe` (or its
 `deep_gemm_mega_moe` alias) with the `tokenspeed-deepgemm` package.
 No SGLang fork is needed: this is the FP8-activation / MXFP4-weight
 kernel, not W4A4. Standard SiLU and standard SwiGLU select the same fused
