@@ -253,14 +253,13 @@ struct QueryTile {
     // TC02 M16 holds four 4-head queries. Each lane contributes packed query fragments.
     int lane = threadIdx.x % 32, mid = threadIdx.x / 32 / NWarps;
     request = d.requests[int64_t(row) * d.owner_stride];
-    max_frontier = 0;
+    int lane_frontier = 0;
 #pragma unroll
-    for (int t = 0; t < Rows; ++t) {
-      if (row + t >= d.rows) break;
-
-      max_frontier = max(max_frontier, d.lengths[int64_t(row + t) * d.frontier_stride]);
+    for (int t = lane; t < Rows; t += 32) {
+      if (t < d.rows - row)
+        lane_frontier = max(lane_frontier, d.lengths[int64_t(row + t) * d.frontier_stride]);
     }
-    max_frontier = min(max_frontier, d.columns);
+    max_frontier = min(d.columns, __reduce_max_sync(0xffffffff, lane_frontier));
 #pragma unroll
     for (int mt = 0; mt < MParts; ++mt) {
       int base_row = row + (mt * MWarps + mid) * 4;
