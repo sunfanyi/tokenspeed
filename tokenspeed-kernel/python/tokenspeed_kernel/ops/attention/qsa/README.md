@@ -5,6 +5,16 @@ full-cache slots, and attends to those slots. The block selector takes an
 explicit `auto`, `stream`, or `logits` path. Backend selection and overrides
 preserve the requested path.
 
+## PPU FlashAttention QSA
+
+The `ppu` solution uses the SDK's QSA-enabled FlashAttention for 256-wide
+heads, one to 32 query heads per KV head, and BF16 or FP8 E4M3 KV caches.
+It accepts strided KV storage with contiguous head dimensions and 16-byte
+aligned bases and outer strides. Non-positive slots are compacted away, and
+rows without valid keys return zero. FP8 caches use scalar descales and also
+round BF16 queries to E4M3FN with unit scale, matching SAIL's QSA path.
+The adapter supports graph replay.
+
 ## Native top-k diagnostics
 
 For eligible FP32 logits selection on NVIDIA SM90+, an unavailable native
