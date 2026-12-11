@@ -30,7 +30,10 @@ from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
-from tokenspeed.runtime.layers.quantization.utils import should_ignore_quant_layer
+from tokenspeed.runtime.layers.quantization.utils import (
+    check_equal_or_regex_match,
+    should_ignore_quant_layer,
+)
 from tokenspeed.runtime.layers.quantization.w8a8_fp8 import W8A8Fp8Config
 
 
@@ -106,6 +109,14 @@ def _is_amd_quark_mxfp4_checkpoint(config: dict) -> bool:
     return _is_amd_quark_w_mxfp4_a_fp8(config) or _is_amd_quark_dynamic_mxfp4(config)
 
 
+def _is_thead_mxfp4_checkpoint(config: Mapping[str, Any]) -> bool:
+    """T-HEAD's mixed export uses dynamic MXFP4 experts and channelwise FP8 linears."""
+    return (
+        str(config.get("quant_method", "")).lower() == "mxfp4"
+        and "fp8_channelwise_layers" in config
+    )
+
+
 # Raw-consumed attention weights: model code reads these as BF16 tensors
 # (Kimi-K3's KDA backend GEMV reads f_b_proj; MLA absorbs kv_b_proj into
 # w_kc/w_vc after load), so FP8 checkpoints dequantize them during load.
@@ -171,6 +182,10 @@ _FP8_BLOCK_SIZE = (128, 128)
 _FUSED_MODULE_COMPONENTS: dict[str, tuple[str, ...]] = {
     "fused_qkv_a_proj_with_mqa": ("q_a_proj", "kv_a_proj_with_mqa"),
     "gate_up_proj": ("gate_proj", "up_proj"),
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "in_proj_qkvz": ("in_proj_qkv", "in_proj_z"),
+    "in_proj_ba": ("in_proj_b", "in_proj_a"),
+    "in_proj_qkvzba": ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"),
     # GLM-5.3-Flash KDA input projection.
     "fused_qkvbfg_a_proj": (
         "q_proj",
@@ -374,11 +389,19 @@ class Mxfp4Config(QuantizationConfig):
         fp8_layer_patterns: list[str] | None = None,
         fp8_table_patterns: list[str] | None = None,
         fp8_block_layer_names: list[str] | None = None,
+        activation_scale_calculation_mode: str | None = None,
     ):
         super().__init__(ignored_layers=ignored_layers)
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.is_w4a8_fp8 = is_w4a8_fp8
         self.use_dynamic_mxfp4_activations = use_dynamic_mxfp4_activations
+        # Existing dynamic MXFP4 configs use Quark's even scales. T-HEAD's
+        # mixed export explicitly selects ceil (ROUND_UP) instead.
+        self.activation_scale_calculation_mode = (
+            activation_scale_calculation_mode or "even"
+            if use_dynamic_mxfp4_activations
+            else None
+        )
         self.quant_method = quant_method
         self.group_size = 32
         # Per-layer FP8 overrides from the checkpoint (e.g. ``*self_attn*``),
@@ -419,13 +442,18 @@ class Mxfp4Config(QuantizationConfig):
     @classmethod
     def from_config(cls, config):
         quant_method = str(config.get("quant_method", "")).lower()
+        is_thead_mxfp4 = _is_thead_mxfp4_checkpoint(config)
         is_w4a8_fp8 = _is_amd_quark_w_mxfp4_a_fp8(config)
-        use_dynamic_mxfp4_activations = _is_amd_quark_dynamic_mxfp4(config)
+        use_dynamic_mxfp4_activations = (
+            _is_amd_quark_dynamic_mxfp4(config) or is_thead_mxfp4
+        )
         is_checkpoint_mxfp4_serialized = (
             "mxfp4" in quant_method or is_w4a8_fp8 or use_dynamic_mxfp4_activations
         )
 
-        raw_ignored = cls.get_from_keys_or(config, ["ignored_layers", "exclude"], None)
+        raw_ignored = cls.get_from_keys_or(
+            config, ["ignored_layers", "ignore", "exclude"], None
+        )
         is_amd_quark = _is_amd_quark_mxfp4_checkpoint(config)
         if is_amd_quark and raw_ignored:
             # Fused runtime modules made of excluded components.
@@ -434,6 +462,10 @@ class Mxfp4Config(QuantizationConfig):
         fp8_layer_patterns, fp8_table_patterns, fp8_block_layer_names = (
             _fp8_override_layer_patterns(config) if is_amd_quark else ([], [], [])
         )
+        if is_thead_mxfp4:
+            fp8_layer_patterns = _normalize_ignored_layer_patterns(
+                config["fp8_channelwise_layers"]
+            )
 
         return cls(
             ignored_layers=ignored_layers,
@@ -444,6 +476,7 @@ class Mxfp4Config(QuantizationConfig):
             fp8_layer_patterns=fp8_layer_patterns,
             fp8_table_patterns=fp8_table_patterns,
             fp8_block_layer_names=fp8_block_layer_names,
+            activation_scale_calculation_mode="ceil" if is_thead_mxfp4 else None,
         )
 
     def _is_fp8_block_module(self, module_name: str) -> bool:
@@ -541,8 +574,13 @@ class Mxfp4Config(QuantizationConfig):
             )
         if is_fp8_block:
             return "block"
-        if not self.fp8_layer_patterns or not should_ignore_quant_layer(
-            prefix=module_name, ignored_layers=self.fp8_layer_patterns
+        if not self.fp8_layer_patterns or not (
+            check_equal_or_regex_match(module_name, self.fp8_layer_patterns)
+            or should_ignore_quant_layer(
+                prefix=module_name,
+                ignored_layers=self.fp8_layer_patterns,
+                fused_mapping=_FUSED_MODULE_COMPONENTS,
+            )
         ):
             return None
         leaf = module_name.rsplit(".", 1)[-1]

@@ -158,7 +158,7 @@ def _get_quantization_config(
         quant_config = get_quant_config(model_config, load_config)
         platform = current_platform()
         capability = platform.arch_version.major * 10 + platform.arch_version.minor
-        if capability < quant_config.get_min_capability():
+        if not platform.is_ppu and capability < quant_config.get_min_capability():
             raise ValueError(
                 f"The quantization method {model_config.quantization} "
                 "is not supported for the current GPU. "

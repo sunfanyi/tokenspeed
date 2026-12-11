@@ -96,6 +96,7 @@ def _moe_quant_config(quant_config, prefix: str):
     if (
         quant_config is None
         or should_ignore_quant_layer(prefix, quant_config.ignored_layers)
+        or f"{prefix}.experts" in quant_config.ignored_layers
         or should_exclude_quant_module(
             f"{prefix}.experts", quant_config.exclude_modules
         )
@@ -606,6 +607,12 @@ class MoELayer(torch.nn.Module):
             expert_id_repeats=self.zero_expert_num > 0,
             fp8_scale_block_shape=fp8_scale_block_shape,
             internal_activation_dtype=internal_activation_dtype,
+            activation_scale_calculation_mode=(
+                self.quant_config.activation_scale_calculation_mode
+                if isinstance(self.quant_config, Mxfp4Config)
+                and internal_activation_dtype == "mxfp4"
+                else None
+            ),
             expert_layout=expert_layout,
             with_bias=with_bias,
             process_group=process_group,

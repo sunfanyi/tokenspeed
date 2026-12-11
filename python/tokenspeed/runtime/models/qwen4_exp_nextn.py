@@ -144,6 +144,7 @@ def _mtp_mxfp4_experts_config(quant_config: QuantizationConfig | None) -> Mxfp4C
         is_checkpoint_mxfp4_serialized=True,
         is_w4a8_fp8=quant_config.is_w4a8_fp8,
         use_dynamic_mxfp4_activations=quant_config.use_dynamic_mxfp4_activations,
+        activation_scale_calculation_mode=quant_config.activation_scale_calculation_mode,
         quant_method=quant_config.quant_method,
         fp8_layer_patterns=[],
         fp8_table_patterns=[],
@@ -217,13 +218,13 @@ def _build_mtp_lm_head(config, mapping: Mapping, quant_config, prefix: str):
             config.vocab_size,
             bias=False,
             quant_config=quant_config,
-            prefix=add_prefix("model.shared_head.head", prefix),
+            prefix=add_prefix("lm_head", prefix),
         )
     return ParallelLMHead(
         config.vocab_size,
         config.hidden_size,
         quant_config=quant_config,
-        prefix=add_prefix("model.shared_head.head", prefix),
+        prefix=add_prefix("lm_head", prefix),
         tp_rank=mapping.lm_head.tp_rank,
         tp_size=mapping.lm_head.tp_size,
         tp_group=mapping.lm_head.tp_group,
