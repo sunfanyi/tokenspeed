@@ -401,10 +401,18 @@ void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table
     sampled_kth<<<inputs.rows, 256, 0, stream>>>(
         sample_ptr, inputs.lengths, inputs.frontier_stride, inputs.rows, inputs.columns,
         kSampleSpan, kSampleWidth, parts, kSampleRank, threshold_ptr, count_ptr);
-    collect<kQueryRows, 8, 32, 64, decltype(whole_power_of_two)::value>
-        <<<dim3((inputs.columns + kTile - 1) / kTile, groups), 256, 0, stream>>>(
-            inputs, threshold_ptr, capacity, count_ptr, value_ptr, id_ptr, kTile,
-            queries_per_request);
+    auto collect_keys = [&](auto height) {
+      collect<kQueryRows, 8, decltype(height)::value, 64, decltype(whole_power_of_two)::value>
+          <<<dim3((inputs.columns + kTile - 1) / kTile, groups), 256, 0, stream>>>(
+              inputs, threshold_ptr, capacity, count_ptr, value_ptr, id_ptr, kTile,
+              queries_per_request);
+    };
+    // FP8 can stage 64 keys in the space used by 32 BF16 keys.
+    // Keep each panel inside a physical page and the allocated key pool.
+    if (qsa_score::kPacked == 2 && page_size % 64 == 0 && inputs.key_slots % 64 == 0)
+      collect_keys(std::integral_constant<int, 64>{});
+    else
+      collect_keys(std::integral_constant<int, 32>{});
   };
   if (inputs.page_shift >= 0 && inputs.key_slots % 32 == 0)
     score_and_filter(std::true_type{});

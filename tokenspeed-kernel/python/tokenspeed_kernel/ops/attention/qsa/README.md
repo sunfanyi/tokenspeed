@@ -75,13 +75,18 @@ CuTe uses the overlap kernel for E4M3 with a scoring tile adapted from SGLang's 
 
 ## Streaming block selection
 
-On PPU 1.5, HGCC can fuse BF16 block scoring and candidate collection for
-four 128-wide query heads, one key head and top-512. The 32-key bulk load
-requires a page size divisible by 32. The final physical page may be partial.
+On PPU 1.5, HGCC can fuse BF16 or FP8 E4M3 block scoring and candidate
+collection for four 128-wide query heads, one key head and top-512. The
+32-key bulk load requires a page size divisible by 32. FP8 collection loads
+64 keys per panel when both the page size and key-pool capacity are multiples
+of 64. The final physical page may be partial.
 Uniform and ragged request runs share K within 32-query tiles. Ragged groups
 start at tile boundaries or ownership changes, using the existing request IDs
 without a separate grouping buffer; sampling, collection and repair use the
-same boundaries. Explicit `stream` can use this kernel for one query
+same boundaries. For a one-row page table, the native PPU kernel infers the
+full request width when the caller omits the hint. Portable Triton streaming
+uses one query per group in this case.
+Explicit `stream` can use this kernel for one query
 and a workspace holding just one row: 64 bytes per 256 columns (rounded up),
 8 bytes per candidate for at least 1,024 candidates, and 8 bytes for counters
 and threshold. The output is separate. Automatic dispatch estimates the benefit

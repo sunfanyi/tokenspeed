@@ -552,6 +552,9 @@ def _fused_prefill_into(
     max_partial_bytes: int,
 ) -> None:
     rows = query.shape[0]
+    # A single page-table row guarantees one owner. Each query keeps its frontier.
+    if queries_per_request is None and table.shape[0] == 1:
+        queries_per_request = rows
     cols = table.shape[1] * page_size
     # Use spare workspace to absorb heavier score tails without an extra row tile.
     capacity = (

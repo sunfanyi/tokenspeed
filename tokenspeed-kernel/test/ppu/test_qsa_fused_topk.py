@@ -31,10 +31,11 @@ from tokenspeed_kernel.ops.attention.qsa.ppu import _fused_prefill_into
 from tokenspeed_kernel.ops.attention.qsa.tree import select_tree_blocks, tree_metadata
 from tokenspeed_kernel.ops.attention.qsa.triton import (
     _qwen4_exp_qsa_score_blocks_kernel,
+    _qwen4_exp_qsa_stream_block_topk_kernel,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, assert_warmup_covers
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
@@ -449,6 +450,77 @@ def test_native_prefill_ragged_groups_and_repair(tile_rows, overflow, dtype):
     lengths.copy_(lengths.flip(0))
     graph.replay()
     check()
+
+
+@pytest.mark.parametrize(
+    "requests,solution", [(1, "ppu"), (2, "ppu"), (1, "triton"), (1, None)]
+)
+def test_streamed_topk_without_query_width(requests, solution):
+    rows, cols = (512, 8192) if solution is None else (36, 2048)
+    page_size = 64
+    query = torch.randint(-2, 3, (rows, 4, 128), device="cuda").to(torch.float8_e4m3fn)
+    keys = torch.randint(-2, 3, (requests * cols, 1, 128), device="cuda").to(
+        query.dtype
+    )
+    pages = torch.randperm(
+        requests * cols // page_size, device="cuda", dtype=torch.int32
+    )
+    pages = pages.view(requests, -1)
+    owners = torch.arange(rows, device="cuda", dtype=torch.int32) % requests
+    lengths = torch.linspace(0, cols, rows, device="cuda").int()
+    scores = qsa_block_scores(
+        query,
+        keys,
+        pages,
+        owners,
+        lengths,
+        page_size=page_size,
+        queries_per_request=None,
+        enable_pdl=False,
+        solution="triton",
+        override=None,
+    )
+
+    def run(n, path="stream"):
+        ids = qwen4_exp_qsa_block_topk(
+            query[:n],
+            keys,
+            pages,
+            owners[:n],
+            lengths[:n],
+            page_size=page_size,
+            block_topk=512,
+            queries_per_request=None,
+            max_partial_bytes=32 << 20,
+            max_logits_bytes=32 << 20,
+            path=path,
+            enable_pdl=False,
+            solution=solution,
+            override=None,
+        )
+        if solution == "triton":
+            # Portable streaming leaves IDs unordered, including the -1 padding.
+            ids = ids.sort(dim=1, descending=True).values
+        assert_topk(scores[:n], lengths[:n], ids)
+
+    if solution == "triton":
+        # One startup shape must cover odd, twice-odd and four-aligned row counts.
+        assert_warmup_covers(
+            [_qwen4_exp_qsa_stream_block_topk_kernel], lambda: run(33), run, (34, 36)
+        )
+    elif solution is None:
+        # Logits fit the budget, but only the native kernel can infer K reuse.
+        assert_warmup_covers(
+            [
+                _qwen4_exp_qsa_score_blocks_kernel,
+                _qwen4_exp_qsa_stream_block_topk_kernel,
+            ],
+            lambda: run(rows),
+            lambda n: run(n, "auto"),
+            (rows,),
+        )
+    else:
+        run(33)
 
 
 def test_streamed_topk_budget_and_dynamic_rows():
