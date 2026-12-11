@@ -714,9 +714,11 @@ def test_iris_all_reduce_needs_iris_kernels(backend, monkeypatch, arch, reaches)
 
 @pytest.fixture
 def routing(backend, monkeypatch):
-    """The fixture backend with a controllable multicast verdict; ``mapping``
-    None makes every group node-local."""
+    """The fixture backend with a controllable multicast verdict."""
     monkeypatch.setitem(global_server_args_dict, "mapping", None)
+    monkeypatch.setattr(
+        AutoBackend, "_multicast_reachable", staticmethod(lambda group: True)
+    )
     return backend
 
 

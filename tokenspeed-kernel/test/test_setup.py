@@ -285,6 +285,40 @@ def test_npu_install_requires_use_ascend_provider(monkeypatch) -> None:
     command.run()
 
 
+def test_ppu_install_preserves_sdk_dependencies(monkeypatch) -> None:
+    kwargs = _capture_setup_kwargs(monkeypatch, "ppu")
+    requirements = _requirements_by_name(kwargs["install_requires"])
+    assert {"torch", "triton", "tokenspeed-triton", "apache-tvm-ffi"}.isdisjoint(
+        requirements
+    )
+    assert not any(name.startswith("nvidia-") for name in requirements)
+    from setuptools import Distribution
+
+    command = kwargs["cmdclass"]["build_ext"](Distribution())
+    monkeypatch.setattr(
+        subprocess,
+        "check_call",
+        lambda *args, **kwargs: pytest.fail("PPU must not compile NVIDIA kernels"),
+    )
+    command.run()
+
+
+def test_ppu_sdk_detection_precedes_cuda_compatibility_tools(monkeypatch) -> None:
+    monkeypatch.delenv("TOKENSPEED_KERNEL_BACKEND", raising=False)
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: f"/sdk/bin/{name}" if name in {"hgcc", "nvcc"} else None,
+    )
+    captured = {}
+    monkeypatch.setattr(setuptools, "setup", lambda **kwargs: captured.update(kwargs))
+    runpy.run_path(str(SETUP_PY))
+    requirements = _requirements_by_name(captured["install_requires"])
+    assert "torch" not in requirements
+    assert "tokenspeed-triton" not in requirements
+    assert not any(name.startswith("nvidia-") for name in requirements)
+
+
 def test_gluon_petit_runtime_assets_are_packaged(monkeypatch) -> None:
     monkeypatch.chdir(SETUP_PY.parent)
     setup_kwargs = _capture_setup_kwargs(monkeypatch, "rocm")

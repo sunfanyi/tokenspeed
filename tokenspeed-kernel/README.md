@@ -410,3 +410,12 @@ Shared modules may define GPU kernels during import. The Ascend Triton adapter
 accepts Gluon JIT and constexpr helper decorators without loading the GPU
 provider; calling these decorated functions still raises an explicit error.
 Capability selection must exclude them on Ascend.
+
+### T-HEAD PPU source installation
+
+Use the vendor SDK's PyTorch and Triton packages. Keep `ppu-smi` on `PATH`
+for Triton device discovery. To install the kernel package from the repository root:
+
+```bash
+TOKENSPEED_KERNEL_BACKEND=ppu pip install --no-build-isolation ./tokenspeed-kernel/python
+```

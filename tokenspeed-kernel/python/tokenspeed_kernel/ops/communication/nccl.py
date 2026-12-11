@@ -59,7 +59,7 @@ def find_nccl_library() -> str:
     """
     We either use the library file specified by the `TOKENSPEED_NCCL_SO_PATH`
     environment variable, or we find the library file brought by PyTorch.
-    After importing `torch`, `libnccl.so.2` or `librccl.so.1` can be
+    After importing `torch`, `libnccl.so.2`, `librccl.so.1` or `libpccl.so` can be
     found by `ctypes` automatically.
     """
 
@@ -73,12 +73,14 @@ def find_nccl_library() -> str:
         )
     else:
         platform = current_platform()
-        if platform.is_nvidia:
+        if platform.is_ppu:
+            so_file = "libpccl.so"
+        elif platform.is_nvidia:
             so_file = "libnccl.so.2"
         elif platform.is_amd:
             so_file = "librccl.so.1"
         else:
-            raise ValueError("NCCL only supports CUDA and ROCm backends.")
+            raise ValueError("NCCL requires an NVIDIA GPU, AMD GPU or PPU.")
         logger.debug(f"Found nccl from library {so_file!s}")
     return so_file
 
@@ -333,7 +335,13 @@ class NCCLLibrary:
         if so_file not in NCCLLibrary.path_to_dict_mapping:
             _funcs: Dict[str, Any] = {}
             for func in NCCLLibrary.exported_functions:
-                f = getattr(self.lib, func.name)
+                # PCCL shares these signatures and enums, with native symbol names.
+                name = (
+                    func.name.replace("nccl", "pccl", 1)
+                    if current_platform().is_ppu
+                    else func.name
+                )
+                f = getattr(self.lib, name)
                 f.restype = func.restype
                 f.argtypes = func.argtypes
                 _funcs[func.name] = f
@@ -351,11 +359,10 @@ class NCCLLibrary:
     def ncclGetVersion(self) -> str:
         version = ctypes.c_int()
         self.NCCL_CHECK(self._funcs["ncclGetVersion"](ctypes.byref(version)))
-        version_str = str(version.value)
-        # something like 21903 --> "2.19.3"
-        major = version_str[0].lstrip("0")
-        minor = version_str[1:3].lstrip("0")
-        patch = version_str[3:].lstrip("0")
+        # PCCL encodes major * 1000 + minor * 100 + patch.
+        major_stride = 1000 if current_platform().is_ppu else 10000
+        major, remainder = divmod(version.value, major_stride)
+        minor, patch = divmod(remainder, 100)
         return f"{major}.{minor}.{patch}"
 
     def ncclGetUniqueId(self) -> ncclUniqueId:

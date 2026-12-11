@@ -361,6 +361,9 @@ class AutoBackend(CommBackend):
         """
         from tokenspeed_kernel.ops.communication.fabric import group_has_fabric
 
+        platform = current_platform()
+        if not (platform.is_nvidia or platform.is_amd):
+            return False
         if not AutoBackend._group_spans_nodes(group):
             return True
         return group_has_fabric(group)
