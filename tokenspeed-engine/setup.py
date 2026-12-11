@@ -21,7 +21,7 @@
 """Build the frontend and host extensions with one CPython ABI contract.
 
 Python 3.11 uses its native ABI; Python 3.12+ builds target the 3.12 stable
-ABI. The host uses the interpreter importing it, so no libpython is bundled.
+ABI. The PPU wheel also bundles a Mooncake adapter for the build interpreter.
 """
 
 import os
@@ -32,11 +32,12 @@ import sysconfig
 from pathlib import Path
 
 from setuptools import Distribution, setup
+from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools.command.build_py import build_py
-from wheel.bdist_wheel import bdist_wheel
 
 ROOT = Path(__file__).resolve().parent
 ABI3 = sys.version_info >= (3, 12)
+PPU = os.environ.get("TOKENSPEED_ENGINE_BACKEND") == "ppu"
 if sysconfig.get_config_var("Py_GIL_DISABLED"):
     raise RuntimeError("tokenspeed-engine requires a standard GIL-enabled CPython")
 
@@ -71,11 +72,14 @@ class BuildPyWithRust(build_py):
 
 
 class EngineWheel(bdist_wheel):
-    """Advertise abi3 only when both extensions were compiled for it."""
+    """Advertise abi3 only when all bundled extensions support it."""
 
     def finalize_options(self) -> None:
         super().finalize_options()
-        if ABI3:
+        if PPU:
+            # The SDK adapter uses the building interpreter's full CPython ABI.
+            self.build_number = "1ppu"
+        elif ABI3:
             self.py_limited_api = "cp312"
 
 
@@ -86,7 +90,20 @@ class BinaryDistribution(Distribution):
         return True
 
 
+extensions = []
+if PPU:
+    from pybind11.setup_helpers import Pybind11Extension
+
+    extensions.append(
+        Pybind11Extension(
+            "tokenspeed_engine._ppu_mooncake",
+            ["crates/ts-mooncake/ppu/bridge.cpp"],
+        )
+    )
+
 setup(
+    ext_modules=extensions,
+    options={"build": {"build_base": "build/ppu"}} if PPU else {},
     cmdclass={"build_py": BuildPyWithRust, "bdist_wheel": EngineWheel},
     distclass=BinaryDistribution,
 )

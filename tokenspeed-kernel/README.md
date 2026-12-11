@@ -419,3 +419,16 @@ for Triton device discovery. To install the kernel package from the repository r
 ```bash
 TOKENSPEED_KERNEL_BACKEND=ppu pip install --no-build-isolation ./tokenspeed-kernel/python
 ```
+
+For serving, install the SDK-compatible
+[DeepGEMM](https://github.com/t-head/DeepGEMM-for-sail) for per-channel FP8 GEMM
+and MXFP4 experts, and
+[FlashAttention](https://github.com/t-head/flash-attention-for-sail) for QSA.
+Disaggregated serving also requires the SDK's `mooncake.engine` binding.
+Install TokenSpeed from the repository root inside the SDK image:
+
+```bash
+python3 -m venv --system-site-packages .venv
+source .venv/bin/activate
+bash test/ci_system/install_deps_ppu.sh
+```

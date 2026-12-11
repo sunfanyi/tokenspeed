@@ -83,12 +83,16 @@ def test_fork_and_external_sources_do_not_use_shared_wheel_cache(monkeypatch, tm
     assert wheel_cache_root() is None
 
 
-def test_native_include_path_invalidates_environment_key(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [("CPLUS_INCLUDE_PATH", "/opt/include"), ("TOKENSPEED_ENGINE_BACKEND", "ppu")],
+)
+def test_build_configuration_invalidates_environment_key(monkeypatch, variable, value):
     workspace = Path(__file__).resolve().parents[2]
     requirements = build_requirements(workspace)
-    monkeypatch.delenv("CPLUS_INCLUDE_PATH", raising=False)
+    monkeypatch.delenv(variable, raising=False)
     original = environment_digest(workspace, requirements)
-    monkeypatch.setenv("CPLUS_INCLUDE_PATH", str(tmp_path))
+    monkeypatch.setenv(variable, value)
     assert environment_digest(workspace, requirements) != original
 
 

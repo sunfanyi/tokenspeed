@@ -183,11 +183,15 @@ def mooncake_protocol() -> str:
 
 
 def mooncake_library() -> str:
-    """The Mooncake library the host loads: ``TOKENSPEED_MOONCAKE_LIBRARY``,
-    else the one the installed Mooncake wheel ships."""
+    """Resolve the transfer library for this rank, honoring an explicit override."""
     override = envs.TOKENSPEED_MOONCAKE_LIBRARY.get()
     if override:
         return override
+    if current_platform().is_ppu:
+        adapter = importlib.util.find_spec("tokenspeed_engine._ppu_mooncake")
+        if adapter is None or adapter.origin is None:
+            raise RuntimeError("PPU PD requires the PPU build of tokenspeed-engine")
+        return adapter.origin
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
         raise RuntimeError("PD on the Rust engine host needs Mooncake")

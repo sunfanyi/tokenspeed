@@ -115,6 +115,7 @@ def environment_digest(workspace: Path, requirements: list[str]) -> str:
             )
             or key
             in {
+                "TOKENSPEED_ENGINE_BACKEND",
                 "CC",
                 "CXX",
                 "CFLAGS",
