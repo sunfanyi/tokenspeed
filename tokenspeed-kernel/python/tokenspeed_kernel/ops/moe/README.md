@@ -1546,6 +1546,15 @@ output exists as the residual prefix once the next entry (or the closing
 AttnRes) has added its feed-forward row, so drafter captures are taken there.
 
 
+## T-HEAD PPU experts
+
+The local `deep_gemm` backend uses packed E2M1 weights and group32 MXFP4
+activations with round-up E8M0 scales (`activation_scale_calculation_mode="ceil"`).
+The local `triton` backend serves unquantized BF16 experts. Both consume
+precomputed global top-k IDs for a contiguous local expert shard. Deferred
+finalization returns unweighted rows in top-k slot order. The caller owns
+the reduction across EP ranks.
+
 ## Qwen4 MXFP4 MegaMoE
 
 Qwen4 MXFP4 checkpoints can use `--moe-backend mega_moe` (or its

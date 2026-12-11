@@ -417,12 +417,17 @@ def test_required_norm_rounding_solutions_agree_on_large_batches(
         assert bytes_equal(produced, reference)
 
 
-def test_required_norm_rounding_replays_changed_inputs_and_slots():
-    tokens, hq, hkv, dim = 17, 4, 2, 128
+@pytest.mark.parametrize("dim,rotary_dim", [(128, 128), (256, 64)])
+@pytest.mark.parametrize("fmt", [KVCacheFormat.NATIVE, KVCacheFormat.FP8])
+def test_required_norm_rounding_replays_changed_inputs_and_slots(dim, rotary_dim, fmt):
+    tokens, hq, hkv = 17, 4, 2
     inputs = qkv(tokens, hq, hkv, dim, seed=826)
     norm = dataclasses.replace(head_norm(dim, 0.0, 827), round_before_rope=True)
     rotary = Rotary(
-        cos_sin_cache(dim), torch.arange(tokens, device="cuda"), RopeStyle.NEOX, None
+        cos_sin_cache(rotary_dim),
+        torch.arange(tokens, device="cuda"),
+        RopeStyle.NEOX,
+        None,
     )
     locations = slots(tokens, tokens + 5, seed=828)
 
@@ -435,7 +440,7 @@ def test_required_norm_rounding_replays_changed_inputs_and_slots():
             dim,
             norm=norm,
             rotary=rotary,
-            fmt=KVCacheFormat.NATIVE,
+            fmt=fmt,
             return_kv=True,
             slots=locations,
             total=tokens + 5,
@@ -2713,7 +2718,7 @@ def test_mla_entry_rejects_malformed_requests(change, message):
 @pytest.mark.parametrize(
     "mode,vendors",
     [
-        ("gqa_prologue", {"amd", "ascend", "nvidia"}),
+        ("gqa_prologue", {"amd", "ascend", "nvidia", "thead"}),
         ("mla_prologue", {"amd", "nvidia"}),
     ],
 )

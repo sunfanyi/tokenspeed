@@ -30,6 +30,7 @@ from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     Platform,
+    current_platform,
     pdl_enabled,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -50,10 +51,12 @@ from tokenspeed_kernel.thirdparty.deepgemm import (
     v41f_wv_o_proj,
 )
 
-try:
-    from flashinfer import autotuner
-except ImportError:
-    autotuner = None
+autotuner = None
+if torch.cuda.is_available() and current_platform().is_nvidia:
+    try:
+        from flashinfer import autotuner
+    except ImportError:
+        pass
 
 
 _SPLIT_K_MAX_ROWS = 32

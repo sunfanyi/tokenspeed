@@ -221,28 +221,57 @@ def _random_batch(batch, extends, outputs, width, pool, seed):
 
 
 @requires_cuda
+@pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize(
     ("batch", "extends", "outputs", "width"),
-    ((9, 0, 0, 4), (12, 5, 3, 3), (6, 6, 6, 1), (1, 0, 0, 1), (200, 70, 70, 5)),
+    (
+        (9, 0, 0, 4),
+        (12, 5, 3, 3),
+        (6, 6, 6, 1),
+        (1, 0, 0, 1),
+        (200, 70, 70, 5),
+        (8, 8, 0, 4),
+    ),
 )
-def test_kernel_matches_the_tensor_path(batch, extends, outputs, width):
+def test_kernel_matches_the_tensor_path(batch, extends, outputs, width, graph):
     pool = max(64, batch + 2)
     cpu = _random_batch(batch, extends, outputs, width, pool, seed=batch)
     *cpu_args, cpu_state = cpu
     gpu_args = [t.cuda() for t in cpu_args]
     gpu_state = tuple(t.cuda() for t in cpu_state)
 
-    cpu_ends = _apply(
-        *cpu_args, cpu_state, extends=extends, outputs=outputs, width=width
-    )
-    gpu_ends = _apply(
-        *gpu_args, gpu_state, extends=extends, outputs=outputs, width=width
-    )
-    torch.cuda.synchronize()
+    def run():
+        return _apply(
+            *gpu_args, gpu_state, extends=extends, outputs=outputs, width=width
+        )
 
-    assert torch.equal(gpu_args[2].cpu(), cpu_args[2])
-    assert torch.equal(gpu_state[3].cpu(), cpu_state[3])
-    assert torch.equal(gpu_ends.cpu(), cpu_ends)
+    if graph:
+        run()
+        torch.cuda.synchronize()
+        capture = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(capture):
+            gpu_ends = run()
+
+    for seed in (batch, batch + 1):
+        *cpu_args, cpu_state = _random_batch(
+            batch, extends, outputs, width, pool, seed=seed
+        )
+        for dst, src in zip(
+            (*gpu_args, *gpu_state), (*cpu_args, *cpu_state), strict=True
+        ):
+            dst.copy_(src)
+        cpu_ends = _apply(
+            *cpu_args, cpu_state, extends=extends, outputs=outputs, width=width
+        )
+        if graph:
+            capture.replay()
+        else:
+            gpu_ends = run()
+        torch.cuda.synchronize()
+
+        assert torch.equal(gpu_args[2].cpu(), cpu_args[2])
+        assert torch.equal(gpu_state[3].cpu(), cpu_state[3])
+        assert torch.equal(gpu_ends.cpu(), cpu_ends)
 
 
 @requires_cuda

@@ -673,7 +673,7 @@ def test_gdn_replay_commit_registration_stays_portable():
 
     assert spec is not None
     assert spec.solution == "triton"
-    assert spec.capability.vendors == frozenset({"nvidia", "amd"})
+    assert spec.capability.vendors == frozenset({"nvidia", "amd", "thead"})
 
 
 def _reference_states(
