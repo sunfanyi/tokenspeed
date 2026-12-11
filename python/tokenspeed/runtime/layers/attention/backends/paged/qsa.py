@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.qsa import (
     QSAWorkspace,
     qsa_query_dtype,
     qsa_sparse_attention,
+    resolve_ppu_qsa_backend,
 )
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
@@ -106,6 +107,9 @@ class QSAAttnBackend(MHAAttnBackend):
         )
         self.supports_packed_verify = False
         self._metadata_capacity_rows = 0
+        self._qsa_kernel_override = resolve_ppu_qsa_backend(
+            spec.qsa_backend, self.kv_cache_dtype
+        )
         self._qsa_workspace = QSAWorkspace()
         self._fp8_query = (
             envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY.get() and not self.is_draft
@@ -233,6 +237,7 @@ class QSAAttnBackend(MHAAttnBackend):
 
     def tree_support(self) -> TreeSupport:
         from tokenspeed_kernel.platform import current_platform
+
         if current_platform().is_ppu:
             return TreeSupport(None, None)
         # The sparse layers do not read the tree mask; keep the base blockers
@@ -266,7 +271,7 @@ class QSAAttnBackend(MHAAttnBackend):
                 sparse_cache.v_cache,
                 is_decode=forward_mode.is_decode(),
                 solution=None,
-                override=None,
+                override=self._qsa_kernel_override,
             )
         return activation
 
@@ -423,7 +428,7 @@ class QSAAttnBackend(MHAAttnBackend):
             metadata_capacity_rows=max(q.shape[0], self._metadata_capacity_rows),
             k_scale=k_scale,
             v_scale=v_scale,
-            override=None,
+            override=self._qsa_kernel_override,
             solution=None,
             sparse_metadata=sparse_metadata,
             q_scale=1.0 if q.dtype == torch.float8_e4m3fn else None,

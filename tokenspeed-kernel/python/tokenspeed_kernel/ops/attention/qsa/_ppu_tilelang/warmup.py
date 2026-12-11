@@ -1,0 +1,126 @@
+"""Build the decode specializations reachable below a rank's startup batch."""
+
+from functools import lru_cache
+from weakref import WeakKeyDictionary
+
+import torch
+
+from .heuristics import fits_prepare_workspace, get_optimal_configs, get_prepare_configs
+
+# TVM links each module on its first call on each device. Keep no model or
+# tensors alive, and discard the entry when its compiled attention is evicted.
+_launched = WeakKeyDictionary()
+
+
+@lru_cache(maxsize=128)
+def _representatives(max_batch, query_width, heads, kv_heads, width, dtype):
+    # Query rows are dynamic. Pick the smallest legal batch for each pair
+    # of attention and preparation configurations; larger rows with the
+    # same configuration can only tighten the workspace/index bounds.
+    variants = {}
+    for batch in range(1, max_batch + 1):
+        rows = batch * query_width
+        cfg = get_optimal_configs(
+            heads, kv_heads, rows, dtype, queries_per_req=query_width, slot_width=width
+        )
+        prepare = (
+            get_prepare_configs(batch, cfg.block_q, rows) if cfg.block_q > 1 else None
+        )
+        variants.setdefault((cfg, prepare), (batch, cfg))
+    return tuple(variants.values())
+
+
+def warmup_decode(
+    q,
+    k,
+    v,
+    slots,
+    *,
+    max_batch,
+    query_width,
+    scale,
+    k_scale,
+    v_scale,
+    sparse_metadata,
+    solution,
+    override,
+):
+    from tokenspeed_kernel.ops.attention.qsa import select_qsa_sparse_attention_kernel
+    from tokenspeed_kernel.selection import resolve_kernel_override
+
+    forced = resolve_kernel_override("attention", "qsa_sparse_attention", override)
+    if forced not in (None, "ppu", "ppu_tilelang_sparse_qsa"):
+        return
+    pool, kv_heads, dim = k.shape
+    heads = q.shape[1]
+    width = slots.shape[1]
+    if not width or k.dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        return
+    if not kv_heads or heads % kv_heads or not 1 <= heads // kv_heads <= 32:
+        return
+
+    for batch, cfg in _representatives(
+        max_batch, query_width, heads, kv_heads, width, k.dtype
+    ):
+        rows = batch * query_width
+        if not fits_prepare_workspace(
+            rows, heads, kv_heads, width, k.dtype, query_width, q.device
+        ):
+            # A forced backend reports this layout error if a real request
+            # needs it. Warming a different, supported batch must still work.
+            continue
+        kernel = select_qsa_sparse_attention_kernel(
+            q[:rows],
+            k,
+            v,
+            slots[:rows],
+            max_seqlen_q=query_width,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            sparse_metadata=sparse_metadata,
+            override=override,
+            solution=solution,
+            scale=scale,
+        )
+        if kernel.name != "ppu_tilelang_sparse_qsa":
+            continue
+        from .op import TileLangCompileError, _build_attention, attention
+        from .prepare_indices import build_prepare
+
+        try:
+            compiled = _build_attention(
+                heads,
+                kv_heads,
+                dim,
+                width,
+                scale,
+                k.dtype,
+                cfg,
+                pool * kv_heads * dim > 2**31 - 1,
+                q.dtype,
+                device=q.device,
+            )
+            prepare = (
+                build_prepare(
+                    slots, pool, cfg.block_q, batch, sparse_metadata, num_queries=rows
+                )
+                if cfg.block_q > 1
+                else pool
+            )
+            launches = _launched.setdefault(compiled, set())
+            key = q.device, prepare
+            if key not in launches:
+                attention(
+                    q[:rows],
+                    k,
+                    v,
+                    slots[:rows],
+                    scale=scale,
+                    queries_per_req=query_width,
+                    batches=batch,
+                    prefill_metadata=sparse_metadata,
+                )
+                launches.add(key)
+        except TileLangCompileError:
+            if forced is not None:
+                raise

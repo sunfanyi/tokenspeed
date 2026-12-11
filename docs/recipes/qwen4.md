@@ -46,13 +46,17 @@ verification.
 
 Use the Qwen4-35B-A3B checkpoint with MXFP4 weights and activations for
 routed experts and per-channel FP8 weights with per-token FP8 activations
-for dense layers. For two PPUs on one node:
+for dense layers. For high throughput on two PPUs in one node, use TileLang
+for QSA and DeepEP for draft expert communication:
 
 ```bash
 ts serve --model-path "$MODEL_PATH" --trust-remote-code \
     --dist-init-addr 127.0.0.1:4000 \
     --attn-tp-size 1 --data-parallel-size 2 --ep-size 2 --lm-head-tp-size 2 \
-    --moe-backend mega_moe --draft-moe-backend triton \
+    --moe-backend mega_moe --draft-moe-backend deep_gemm \
+    --draft-all2all-backend deepep \
+    --qsa-backend tilelang --qsa-indexer-dtype fp8_e4m3 \
+    --enable-deferred-gdn-state \
     --speculative-algorithm MTP --speculative-num-steps 3 \
     --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
     --kv-cache-dtype fp8_e4m3 --mamba-ssm-dtype bfloat16 \

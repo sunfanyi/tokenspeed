@@ -5,19 +5,34 @@ full-cache slots, and attends to those slots. The block selector takes an
 explicit `auto`, `stream`, or `logits` path. Backend selection and overrides
 preserve the requested path.
 
-## PPU FlashAttention QSA
+## PPU sparse attention
 
-The `ppu` solution uses the SDK's QSA-enabled FlashAttention for 256-wide
-heads, one to 32 query heads per KV head, and BF16 or FP8 E4M3 KV caches.
-It accepts strided KV storage with contiguous head dimensions and 16-byte
-aligned bases and outer strides. Non-positive slots are compacted away, and
-rows without valid keys return zero. FP8 caches use scalar descales and also
-round BF16 queries to E4M3FN with unit scale, matching SAIL's QSA path.
-The adapter supports graph replay.
+`--qsa-backend auto|fa3|tilelang` selects the attention kernel for both
+target and draft. Index precision and block selection are independent.
+An explicit choice must match any
+`TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION` override.
+Unsupported layouts and build errors then surface directly.
+
+### FlashAttention
+
+The SDK provider supports 256-wide heads, 1–32 query heads per KV head,
+and BF16 or FP8 E4M3 caches. It accepts strided KV storage with a contiguous
+head dimension and 16-byte aligned base addresses and outer strides.
+It discards non-positive slots and returns zero for a row with no valid key.
+FP8 caches use scalar descales and unit-scale E4M3 queries.
 
 For small BF16 batches, splitting long sparse rows across more blocks
 increases parallelism. This can change softmax rounding while preserving
 the selected slots.
+
+### TileLang
+
+Automatic dispatch prefers TileLang for eligible unit-scale FP8 layouts.
+It uses FlashAttention for other layouts or if a TileLang kernel fails
+to build. Device execution errors propagate.
+
+Queries in a group share KV reads only within a request. A visibility mask
+preserves each query's causal tail and repeated slots.
 
 ### PPU block scoring and selection
 

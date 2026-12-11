@@ -27,6 +27,7 @@ import torch
 from tokenspeed_kernel.numerics.torch.attention.qsa import torch_qsa_selected_attention
 from tokenspeed_kernel.ops.attention.qsa import (
     qsa_sparse_attention,
+    resolve_ppu_qsa_backend,
     select_qsa_sparse_attention_kernel,
 )
 from tokenspeed_kernel.ops.attention.qsa.ppu import _prepare_qsa_metadata_kernel
@@ -163,6 +164,35 @@ def test_sail_qsa_numerics_and_graph(
     # The zero-budget path does not enter native FlashAttention.
     empty = _run(q, k, v, slots[:, :0], query_width)
     torch.testing.assert_close(empty, torch.zeros_like(q), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_explicit_fa3_uses_sail_without_tilelang_prepare(dtype, monkeypatch):
+    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import heuristics
+
+    def unexpected(*args):
+        pytest.fail("FA3 dispatch consulted the TileLang prepare kernel")
+
+    monkeypatch.setattr(heuristics, "fits_prepare_workspace", unexpected)
+    q, k, v, slots = _inputs(dtype, 8, 16, 2, 17, False)
+    with kernel_warmup(enabled=True, decode_bounds=(8, k.shape[0])):
+        out = qsa_sparse_attention(
+            q,
+            k,
+            v,
+            slots,
+            scale=256**-0.5,
+            max_seqlen_q=1,
+            metadata_capacity_rows=8,
+            k_scale=None,
+            v_scale=None,
+            sparse_metadata=None,
+            solution=None,
+            override=resolve_ppu_qsa_backend("fa3", dtype),
+        )
+    torch.testing.assert_close(
+        out.cpu(), _reference(q, k, v, slots, None, None), rtol=0.06, atol=0.04
+    )
 
 
 def test_sail_qsa_dynamic_rows_reuse_and_release():

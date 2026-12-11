@@ -269,6 +269,91 @@ def ppu_flash_attention_qsa(
     )
 
 
+def _tilelang_available():
+    from ._ppu_tilelang.common import is_available
+
+    return is_available()
+
+
+@register_kernel(
+    "attention",
+    "qsa_sparse_attention",
+    name="ppu_tilelang_sparse_qsa",
+    solution="ppu",
+    capability=_CAPABILITY,
+    signatures=frozenset(
+        format_signature(
+            q=dense_tensor_format(q),
+            k_cache=dense_tensor_format(k),
+            v_cache=dense_tensor_format(k),
+        )
+        for q, k in (
+            (torch.bfloat16, torch.float8_e4m3fn),
+            (torch.float8_e4m3fn, torch.float8_e4m3fn),
+            (torch.bfloat16, torch.bfloat16),
+        )
+    ),
+    traits={
+        **_COMMON_TRAITS,
+        "ppu_tilelang_layout": frozenset({True}),
+        "prefer_ppu_tilelang": frozenset({True}),
+    },
+    availability=_tilelang_available,
+    features={"cuda_graph", "qsa_sparse_metadata", "q_scale"},
+    priority=Priority.PERFORMANT + 1,
+)
+def ppu_tilelang_sparse_qsa(
+    q,
+    k_cache,
+    v_cache,
+    selected_slots,
+    *,
+    scale,
+    max_seqlen_q,
+    metadata_capacity_rows,
+    k_scale,
+    v_scale,
+    q_scale=None,
+    sparse_metadata=None,
+    allow_compile_fallback=False,
+):
+    """Attend to unions of physical slots, sharing reads across query rows."""
+    from ._ppu_tilelang.op import TileLangCompileError, attention
+
+    if q_scale is not None:
+        scale *= q_scale
+    batches = (
+        len(sparse_metadata.query_start_loc) - 1
+        if sparse_metadata is not None
+        else q.shape[0] // (max_seqlen_q or 1)
+    )
+    try:
+        return attention(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            queries_per_req=max_seqlen_q,
+            batches=batches,
+            prefill_metadata=sparse_metadata,
+        )
+    except TileLangCompileError:
+        if not allow_compile_fallback:
+            raise
+        return ppu_flash_attention_qsa(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            max_seqlen_q=max_seqlen_q,
+            metadata_capacity_rows=metadata_capacity_rows,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+
+
 @cache
 def _load_fused_qsa_topk():
     source = Path(__file__).with_name("_ppu") / "fused_qsa_topk.cu"

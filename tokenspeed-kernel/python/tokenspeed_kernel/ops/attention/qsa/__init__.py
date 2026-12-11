@@ -38,7 +38,11 @@ from tokenspeed_kernel.ops.attention.qsa.metadata import (
     QSAWorkspace,
 )
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
-from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
+from tokenspeed_kernel.ops.tuning import (
+    get_autotune_max_num_tokens,
+    get_decode_warmup_bounds,
+    is_warming_up,
+)
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
@@ -158,7 +162,7 @@ def _query_dtype(
         solution=solution,
         override=override,
     )
-    if consumer.name == native.name:
+    if "q_scale" in registry.get_by_name(consumer.name).features:
         return QueryRounding.PREFER_BF16_THEN_E4M3
     return torch.bfloat16
 
@@ -199,6 +203,25 @@ def qsa_query_dtype(
     )
 
 
+def resolve_ppu_qsa_backend(backend: str, kv_dtype: torch.dtype) -> str | None:
+    """Resolve a service-level QSA backend once for each target or draft leaf."""
+    if backend == "auto":
+        return None
+    if backend == "tilelang":
+        name = "ppu_tilelang_sparse_qsa"
+    elif backend == "fa3" and kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
+        suffix = "fp8" if kv_dtype == torch.float8_e4m3fn else "bf16"
+        name = f"ppu_flash_attention_qsa_{suffix}"
+    else:
+        raise ValueError(f"Unsupported QSA backend {backend!r} for KV dtype {kv_dtype}")
+    effective = resolve_kernel_override("attention", "qsa_sparse_attention", name)
+    if effective != name:
+        raise ValueError(
+            f"--qsa-backend {backend} conflicts with kernel override {effective!r}"
+        )
+    return name
+
+
 def select_qsa_sparse_attention_kernel(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -211,6 +234,7 @@ def select_qsa_sparse_attention_kernel(
     sparse_metadata: QSASparseMetadata | None,
     override: str | None,
     solution: str | None,
+    packed_slots: PackedQSASlots | None = None,
     scale: float | None = None,
 ):
     """Select the ``qsa_sparse_attention`` kernel for validated inputs.
@@ -291,6 +315,57 @@ def select_qsa_sparse_attention_kernel(
             q, k_cache, v_cache, selected_slots, sparse_metadata
         ),
     }
+    forced = (
+        resolve_kernel_override("attention", "qsa_sparse_attention", override)
+        if override is not None
+        else None
+    )
+    force_fa3 = forced in (
+        "ppu_flash_attention_qsa_bf16",
+        "ppu_flash_attention_qsa_fp8",
+    )
+    if current_platform().is_ppu and not force_fa3:
+        from ._ppu_tilelang.common import MAX_SLOTS, can_group_blocks
+        from ._ppu_tilelang.heuristics import fits_prepare_workspace
+
+        # Long, ragged GQA8 prefills use the four-query physical-block
+        # union. Single-row decode compacts slots without group metadata.
+        grouped_prefill = (
+            max_seqlen_q is None
+            and q.shape[0] > 512
+            and k_cache.shape[1] >= 2
+            and q.shape[1] == 8 * k_cache.shape[1]
+        )
+        traits["prefer_ppu_tilelang"] = k_cache.dtype == torch.float8_e4m3fn and (
+            max_seqlen_q == 1
+            or (
+                (max_seqlen_q is not None or grouped_prefill)
+                and can_group_blocks(sparse_metadata, selected_slots, k_cache.shape[0])
+            )
+        )
+        # The PPU tile kernel gathers contiguous pools and uses unit-scale MMA.
+        # The 32-bit Q/output and index offsets must cover the full batch.
+        traits["ppu_tilelang_layout"] = (
+            (scale is None or scale > 0)
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+            and selected_slots.dtype in (torch.int32, torch.int64)
+            and 1 < k_cache.shape[0] <= MAX_SLOTS
+            and (packed_slots is None or packed_slots.slots is not selected_slots)
+            and fits_prepare_workspace(
+                q.shape[0],
+                q.shape[1],
+                k_cache.shape[1],
+                selected_slots.shape[1],
+                k_cache.dtype,
+                max_seqlen_q,
+                q.device,
+            )
+            and max(q.numel(), selected_slots.numel()) < 1 << 31
+            and traits["scalar_scales"]
+            and k_scale in (None, 1.0)
+            and v_scale in (None, 1.0)
+        )
     if fp4_kv:
         signature = format_signature(
             q=dense_tensor_format(q.dtype),
@@ -299,7 +374,7 @@ def select_qsa_sparse_attention_kernel(
         )
     else:
         signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return select_kernel(
+    kernel = select_kernel(
         "attention",
         "qsa_sparse_attention",
         signature,
@@ -308,6 +383,24 @@ def select_qsa_sparse_attention_kernel(
         solution=solution,
         override=override,
     )
+    if kernel.name == "ppu_tilelang_sparse_qsa" and resolve_kernel_override(
+        "attention", "qsa_sparse_attention", override
+    ) is not None:
+        # A named override bypasses the registry's layout and dtype checks.
+        spec = KernelRegistry.get().get_by_name(kernel.name)
+        if (
+            not traits.get("ppu_tilelang_layout")
+            or signature not in spec.format_signatures
+            or not spec_matches_traits(spec, {**traits, "prefer_ppu_tilelang": True})
+        ):
+            raise ValueError("PPU TileLang QSA cannot consume this KV or slot layout")
+    elif force_fa3:
+        spec = KernelRegistry.get().get_by_name(kernel.name)
+        if signature not in spec.format_signatures or not spec_matches_traits(
+            spec, traits
+        ):
+            raise ValueError("PPU FA3 QSA cannot consume this KV or query layout")
+    return kernel
 
 
 def qsa_sparse_attention(
@@ -380,8 +473,8 @@ def qsa_sparse_attention(
     GFX950 uses the Gluon kernel and other AMD GPUs the portable Triton kernel.
     SM100/SM103 D256 FP4 KV uses PrimTS with compatible logical metadata and
     cache strides. The portable Triton kernel reads FP4 KV over physical slots.
-    PPU uses the SDK's FlashAttention QSA for supported 256-wide heads. Its
-    FP8-cache path also rounds Q to E4M3FN with unit scale.
+    On PPU, TileLang and SAIL FlashAttention read the paged cache directly.
+    The FP8 paths round Q to E4M3FN with unit scale.
     Selection preserves prefill versus decode before adapting ragged inputs to
     independent one-token query rows.
     """
@@ -428,6 +521,27 @@ def qsa_sparse_attention(
             )
     elif isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
         raise ValueError("block-scale planes require an FP4 KV cache")
+    if is_warming_up() and max_seqlen_q is not None and current_platform().is_ppu:
+        bounds = get_decode_warmup_bounds()
+        if max_batch is not None and (
+            packed_slots is None or packed_slots.slots is not selected_slots
+        ):
+            from ._ppu_tilelang.warmup import warmup_decode
+
+            warmup_decode(
+                q,
+                k_cache,
+                v_cache,
+                selected_slots,
+                max_batch=min(max_batch, q.shape[0] // max_seqlen_q),
+                query_width=max_seqlen_q,
+                scale=scale * q_scale if fp8_q else scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                sparse_metadata=sparse_metadata,
+                solution=solution,
+                override=override,
+            )
     if (
         not fp8_q
         and is_warming_up()
@@ -461,9 +575,14 @@ def qsa_sparse_attention(
         sparse_metadata=sparse_metadata,
         override=override,
         solution=solution,
+        packed_slots=packed_slots,
         scale=scale,
     )
     metadata_kwargs = {}
+    if kernel.name == "ppu_tilelang_sparse_qsa":
+        metadata_kwargs["allow_compile_fallback"] = resolve_kernel_override(
+            "attention", "qsa_sparse_attention", override
+        ) is None
     features = KernelRegistry.get().get_by_name(kernel.name).features
     if (
         "packed_qsa_slots" in features
@@ -1388,6 +1507,7 @@ __all__ = [
     "qsa_query_dtype",
     "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
+    "resolve_ppu_qsa_backend",
     "QSASparseMetadata",
     "QSATopKAutoPlan",
     "QSAWorkspace",

@@ -82,6 +82,7 @@ class MHAConfig(SoftmaxAttnConfig):
     # BLASST skip-softmax sparsity, gluon MHA prefill only (gfx950); see
     # ServerArgs.skip_softmax_threshold.
     skip_softmax_threshold: float = 0.0
+    qsa_backend: str = "auto"
 
     @classmethod
     def generate(
@@ -134,6 +135,7 @@ class MHAConfig(SoftmaxAttnConfig):
                 else (server_args.attn_tp_size or attn.tp_size)
             ),
             qsa_qcp=qsa_qcp,
+            qsa_backend=server_args.qsa_backend,
             cache_layer_types=cache_layer_types,
             sliding_window_tokens=sliding_window_tokens,
             skip_softmax_threshold=server_args.skip_softmax_threshold,
