@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import os
 import sys
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -117,22 +116,16 @@ class TestGdnTokenLevelHitResumeTest:
             )
 
             import tokenspeed_engine.scheduler as ts
-            from tokenspeed_kernel.ops.attention.gdn.triton import (
-                triton_gdn_chunk_prefill,
-            )
 
-            import tokenspeed.runtime.layers.attention.backends.state.mamba as mamba
             from tokenspeed.runtime.engine.scheduler_utils import make_config
             from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
         except (ImportError, ModuleNotFoundError) as exc:
             pytest.skip(f"needs tokenspeed_engine.scheduler + tokenspeed_kernel: {exc}")
         self.ts = ts
-        self.mamba = mamba
         self.ForwardMode = ForwardMode
         self.advance_scheduler = advance_scheduler
         self.make_config = make_config
         self.make_extend_result_event = make_extend_result_event
-        self.triton_prefill = triton_gdn_chunk_prefill
         torch.manual_seed(0)
         h, d = self.H, self.D
         channels = 3 * h * d
@@ -276,9 +269,10 @@ class TestGdnTokenLevelHitResumeTest:
         self.advance_scheduler(scheduler, [event])
 
     def test_the_repeat_resumes_from_the_published_prefill_state(self):
-        mamba = self.mamba
         with (
-            patch.object(mamba, "gdn_chunk_prefill", self.triton_prefill),
+            kernel_override(
+                "attention", "gdn_chunk_prefill", "triton_gdn_chunk_prefill"
+            ),
             kernel_override("attention", "gdn_decode_step", "triton"),
         ):
             self._computed = {}

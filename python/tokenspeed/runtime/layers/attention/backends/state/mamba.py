@@ -33,8 +33,10 @@ import torch
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnFlashInferReplay,
     GdnPrefillStatePages,
+    GdnRawGates,
     GdnRetainedReplay,
     GdnStateCheckpoints,
+    fused_gdn_gating,
     gdn_chunk_prefill,
     gdn_decode_mtp,
     gdn_decode_packed,
@@ -113,7 +115,6 @@ from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnCo
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     cache_debug_enabled,
 )
-from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
 from tokenspeed.runtime.utils.host_sync import host_to_device
 from tokenspeed.runtime.utils.tensor import upload_packed
 
@@ -3128,7 +3129,8 @@ class MambaAttnBackend(AttentionBackend):
                 ``MambaForwardMetadata.cu_extend_seq_lens_cpu``). The KDA
                 override uses it for exact-length host planning or capacity
                 admission without a per-layer synchronizing D2H. Prepared KDA
-                plans are built on device; GDN plans on device and ignores it.
+                plans are built on device. Host-planned GDN scans use the
+                same mirror.
             state_checkpoints: The in-forward State checkpoints the scan stores
                 (``MambaForwardMetadata.scan_state_checkpoints``), or ``None``;
                 only a family with ``_stores_in_forward_state_checkpoints``
@@ -3147,14 +3149,21 @@ class MambaAttnBackend(AttentionBackend):
             )
         n = self._num_householder
         head_k_dim = query.shape[3]
-        g = fused_gdn_gating(A_log, a, dt_bias, lower_bound=lower_bound).unsqueeze(0)
-        if n == 1 and lower_bound is None:
-            beta = b.sigmoid().unsqueeze(0)
-        else:
+        raw_gates = None
+        if n > 1 or lower_bound is not None:
+            g = fused_gdn_gating(A_log, a, dt_bias, lower_bound=lower_bound).unsqueeze(
+                0
+            )
             # FP32 sigmoid for GDP, as decode and replay compute it: in BF16,
             # beta > 0.998 snaps to 1.0 and the cached state would depend on
             # where prefill ends. The prefill entry drops a size-1 axis.
             beta = b.float().sigmoid().view(1, seq_len, value.shape[2], n)
+        elif current_platform().is_ppu and cu_seqlens_cpu is not None:
+            g = beta = None
+            raw_gates = GdnRawGates(a, b, A_log, dt_bias)
+        else:
+            g = fused_gdn_gating(A_log, a, dt_bias).unsqueeze(0)
+            beta = b.sigmoid().unsqueeze(0)
 
         gdn_result = gdn_chunk_prefill(
             query,
@@ -3162,11 +3171,13 @@ class MambaAttnBackend(AttentionBackend):
             value,
             g,
             beta,
+            raw_gates=raw_gates,
             scale=head_k_dim**-0.5,
             initial_state=recurrent_state,
             cu_seqlens=query_start_loc,
             num_householder=n,
             decay_lower_bound=lower_bound,
+            cu_seqlens_cpu=cu_seqlens_cpu,
             qk_l2norm=qk_l2norm,
             output_final_state=True,
             output_h=False,
