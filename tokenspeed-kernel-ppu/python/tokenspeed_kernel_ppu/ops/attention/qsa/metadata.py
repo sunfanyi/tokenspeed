@@ -160,6 +160,7 @@ def flash_attention(
     max_seqlen_q,
     metadata_capacity_rows,
     q_scale=None,
+    packed_slots=None,
 ):
     """Translate physical slots to the SAIL ragged attention ABI."""
     del max_seqlen_q, metadata_capacity_rows
@@ -172,14 +173,20 @@ def flash_attention(
         dtype = torch.bfloat16 if q.dtype is torch.float8_e4m3fn else q.dtype
         return torch.zeros_like(q, dtype=dtype)
 
-    slots, counts, cu_seqlens_q, q_descale, k_descale, v_descale = prepare_metadata(
-        q,
-        k_cache,
-        selected_slots,
-        k_scale=k_scale,
-        v_scale=v_scale,
-        warming_up=warming_up,
-    )
+    if packed_slots is None:
+        slots, counts, cu_seqlens_q, q_descale, k_descale, v_descale = prepare_metadata(
+            q,
+            k_cache,
+            selected_slots,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            warming_up=warming_up,
+        )
+    else:
+        # Only the BF16 FlashAttention registration accepts packed slots.
+        slots, counts = selected_slots, packed_slots.counts
+        cu_seqlens_q = packed_slots.cu_seqlens_q
+        q_descale = k_descale = v_descale = None
     return qsa_attention(
         q,
         k_cache,

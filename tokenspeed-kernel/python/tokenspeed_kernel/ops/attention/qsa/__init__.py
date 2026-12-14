@@ -30,7 +30,11 @@ from tokenspeed_kernel.ops.attention._signature import (
     attention_format_signature,
     mxfp8_attention_format_signature,
 )
-from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
+from tokenspeed_kernel.ops.attention.qsa.metadata import (
+    PackedQSASlots,
+    QSASparseMetadata,
+    QSAWorkspace,
+)
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
@@ -105,6 +109,7 @@ def select_qsa_sparse_attention_kernel(
     sparse_metadata: QSASparseMetadata | None,
     override: str | None,
     solution: str | None,
+    packed_slots: PackedQSASlots | None = None,
     scale: float | None = None,
 ):
     """Select the ``qsa_sparse_attention`` kernel for validated inputs.
@@ -211,7 +216,13 @@ def select_qsa_sparse_attention_kernel(
         scales = scale, k_scale, v_scale
         forced = ppu.sparse_override(override)
         layout = ppu.sparse_layout_traits(
-            inputs, max_seqlen_q, sparse_metadata, scales, scalar_scales, forced
+            inputs,
+            max_seqlen_q,
+            sparse_metadata,
+            scales,
+            scalar_scales,
+            forced,
+            packed=packed_slots is not None,
         )
         traits.update(layout)
     kernel = select_kernel(
@@ -244,6 +255,7 @@ def qsa_sparse_attention(
     solution: str | None,
     sparse_metadata: QSASparseMetadata | None,
     q_scale: float | None = None,
+    packed_slots: PackedQSASlots | None = None,
 ) -> torch.Tensor:
     """Attend to a per-query list of physical QSA KV-cache slots.
 
@@ -280,6 +292,8 @@ def qsa_sparse_attention(
             grouped attention kernels. Pass ``None`` explicitly for direct-slot
             kernels. FP8 queries require logical metadata for PrimTS.
         q_scale: Positive Python scalar query descale required for E4M3 FP8 Q.
+        packed_slots: Optional compact slot lengths produced alongside the exact
+            selected slot tensor. Supported kernels consume them directly.
 
     Returns:
         Attention output shaped
@@ -345,11 +359,20 @@ def qsa_sparse_attention(
     elif isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
         raise ValueError("block-scale planes require an FP4 KV cache")
     if current_platform().is_ppu:
+        # A graph break can replace the slot tensor without updating the sidecar.
+        if packed_slots is not None and packed_slots.slots is not selected_slots:
+            packed_slots = None
         if is_warming_up() and max_seqlen_q is not None:
             inputs = q, k_cache, v_cache, selected_slots
             scales = (scale * q_scale if fp8_q else scale), k_scale, v_scale
             ppu.warmup_sparse(
-                inputs, max_seqlen_q, sparse_metadata, scales, solution, override
+                inputs,
+                max_seqlen_q,
+                sparse_metadata,
+                scales,
+                solution,
+                override,
+                packed_slots=packed_slots,
             )
     elif (
         not fp8_q
@@ -384,6 +407,7 @@ def qsa_sparse_attention(
         sparse_metadata=sparse_metadata,
         override=override,
         solution=solution,
+        packed_slots=packed_slots,
         scale=scale,
     )
     metadata_kwargs = {}
@@ -391,7 +415,10 @@ def qsa_sparse_attention(
         metadata_kwargs["allow_compile_fallback"] = (
             ppu.sparse_override(override) is None
         )
-    if "qsa_sparse_metadata" in KernelRegistry.get().get_by_name(kernel.name).features:
+    features = KernelRegistry.get().get_by_name(kernel.name).features
+    if "packed_qsa_slots" in features and packed_slots is not None:
+        metadata_kwargs["packed_slots"] = packed_slots
+    if "qsa_sparse_metadata" in features:
         metadata_kwargs["sparse_metadata"] = sparse_metadata
         # Grouped attention reads request boundaries from its logical metadata.
         query_width = max_seqlen_q

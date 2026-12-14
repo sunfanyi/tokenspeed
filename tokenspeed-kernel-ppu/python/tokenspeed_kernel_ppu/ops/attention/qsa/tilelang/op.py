@@ -70,7 +70,9 @@ def cached_build(factory):
 
 
 @cached_build
-def _build_attention(heads, kv_heads, dim, width, scale, dtype, cfg, wide, q_dtype):
+def _build_attention(
+    heads, kv_heads, dim, width, scale, dtype, cfg, wide, q_dtype, packed=False
+):
     from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.attention_kernel import (
         sparse_qsa_attention,
     )
@@ -89,10 +91,11 @@ def _build_attention(heads, kv_heads, dim, width, scale, dtype, cfg, wide, q_dty
         num_splits=cfg.num_splits,
         int64_kv_addr=wide,
         q_dtype=q_dtype,
+        packed=packed,
     )
 
 
-def _attention_kernel(q, k, width, scale, config):
+def _attention_kernel(q, k, width, scale, config, packed):
     pool, kv_heads, dim = k.shape
     return _build_attention(
         q.shape[1],
@@ -104,6 +107,7 @@ def _attention_kernel(q, k, width, scale, config):
         config,
         pool * kv_heads * dim > 2**31 - 1,
         q.dtype,
+        packed,
         device=q.device,
     )
 
@@ -119,6 +123,7 @@ def attention(
     batches,
     zeroed_state,
     prefill_metadata=None,
+    packed_counts=None,
 ):
     from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.attention_kernel import (
         split_buffers,
@@ -142,17 +147,22 @@ def attention(
         k.dtype,
         queries_per_req=queries_per_req,
         slot_width=width,
+        packed=packed_counts is not None,
     )
-    kernel = _attention_kernel(q, k, width, scale, config)
+    kernel = _attention_kernel(q, k, width, scale, config, packed_counts is not None)
     q = q.contiguous()
     if q.data_ptr() % 16:
         # A contiguous slice can start inside a 16-byte vector load.
         q = q.clone()
     if slots.dtype == torch.int64:
         slots = torch.where((slots > 0) & (slots < pool), slots, -1).int()
-    slots, masks, counts = prepare_slots(
-        slots.contiguous(), pool, config.block_q, batches, prefill_metadata
-    )
+    if packed_counts is not None:
+        # Each tree node already has its own compact prefix and ancestor path.
+        slots, masks, counts = slots.contiguous(), None, packed_counts
+    else:
+        slots, masks, counts = prepare_slots(
+            slots.contiguous(), pool, config.block_q, batches, prefill_metadata
+        )
     partials = split_buffers(
         rows,
         heads,
@@ -180,6 +190,7 @@ def warmup_variant(
     batches,
     zeroed_state,
     prefill_metadata,
+    packed_counts=None,
 ):
     """Build and link a selected decode variant once per device and prepare kernel."""
     from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.prepare_indices import (
@@ -188,7 +199,9 @@ def warmup_variant(
 
     rows = batches * queries_per_req
     pool = k.shape[0]
-    compiled = _attention_kernel(q, k, slots.shape[1], scale, config)
+    compiled = _attention_kernel(
+        q, k, slots.shape[1], scale, config, packed_counts is not None
+    )
     prepare = (
         build_prepare(
             slots, pool, config.block_q, batches, prefill_metadata, num_queries=rows
@@ -204,6 +217,8 @@ def warmup_variant(
         # Link larger single-query variants from one dummy row.
         q = q[:1].expand(rows, -1, -1)
         slots = slots[:1].expand(rows, -1)
+        if packed_counts is not None:
+            packed_counts = packed_counts[:1].expand(rows).contiguous()
     attention(
         q,
         k,
@@ -213,6 +228,7 @@ def warmup_variant(
         queries_per_req=queries_per_req,
         batches=batches,
         prefill_metadata=prefill_metadata,
+        packed_counts=packed_counts,
         zeroed_state=zeroed_state,
     )
     launches.add(key)
@@ -226,6 +242,7 @@ def warmup_decode(
     solution,
     override,
     *,
+    packed_slots=None,
     warmup_bounds,
     sparse_override,
     zeroed_state,
@@ -250,6 +267,7 @@ def warmup_decode(
         slots,
         max_batch=bounds[0],
         query_width=query_width,
+        packed=packed_slots is not None,
     ):
         rows = batch * query_width
         probe = q[:rows]
@@ -266,6 +284,7 @@ def warmup_decode(
             override=override,
             solution=solution,
             scale=scale,
+            packed_slots=packed_slots,
         )
         if kernel.name != "ppu_tilelang_sparse_qsa":
             continue
@@ -281,6 +300,9 @@ def warmup_decode(
                 batches=batch,
                 prefill_metadata=sparse_metadata,
                 zeroed_state=zeroed_state,
+                packed_counts=(
+                    packed_slots.counts[:rows] if packed_slots is not None else None
+                ),
             )
         except TileLangCompileError:
             if forced is not None:
@@ -303,6 +325,7 @@ def run_sparse_attention(
     allow_compile_fallback,
     q_scale=None,
     sparse_metadata=None,
+    packed_slots=None,
 ):
     """Attend to unions of physical cache slots."""
     if q_scale is not None:
@@ -322,6 +345,7 @@ def run_sparse_attention(
             queries_per_req=max_seqlen_q,
             batches=batches,
             prefill_metadata=sparse_metadata,
+            packed_counts=packed_slots.counts if packed_slots is not None else None,
             zeroed_state=zeroed_state,
         )
     except TileLangCompileError:
@@ -337,4 +361,5 @@ def run_sparse_attention(
             metadata_capacity_rows=metadata_capacity_rows,
             k_scale=k_scale,
             v_scale=v_scale,
+            packed_slots=packed_slots if k_cache.dtype == torch.bfloat16 else None,
         )

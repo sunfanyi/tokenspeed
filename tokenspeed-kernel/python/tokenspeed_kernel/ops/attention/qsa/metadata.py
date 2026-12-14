@@ -56,6 +56,15 @@ class QSAWorkspace:
 
 
 @dataclass(frozen=True)
+class PackedQSASlots:
+    """Compact physical slots per query, live counts and SAIL query offsets."""
+
+    slots: torch.Tensor
+    counts: torch.Tensor
+    cu_seqlens_q: torch.Tensor
+
+
+@dataclass(frozen=True)
 class QSASparseMetadata:
     """Logical representation of the same candidates as ``selected_slots``.
 

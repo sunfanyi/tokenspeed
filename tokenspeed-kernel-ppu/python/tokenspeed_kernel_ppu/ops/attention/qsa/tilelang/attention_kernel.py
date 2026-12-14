@@ -123,6 +123,7 @@ def sparse_qsa_attention(
     num_splits: int = 1,
     int64_kv_addr: bool = False,
     q_dtype: torch.dtype | None = None,
+    packed: bool = False,
 ):
     target, TensorCoreIntrinEmitter = _get_ppu_backend()
     assert (
@@ -303,7 +304,11 @@ def sparse_qsa_attention(
 
     stat_len = tilelang.cdiv(block_m * 4, _SMEM_ALIGN) * _SMEM_ALIGN // 4
     max_blocks = tilelang.cdiv(block_q * topk, block_n)
-    capacity = tilelang.cdiv(block_q * topk * 4, _SMEM_ALIGN) * _SMEM_ALIGN // 4
+    capacity = (
+        topk
+        if packed
+        else tilelang.cdiv(block_q * topk * 4, _SMEM_ALIGN) * _SMEM_ALIGN // 4
+    )
     sm_scale_log2 = sm_scale * 1.4426950408889634
     # Fast 1-barrier reduce uses explicit fp8_score_layout; BF16 relies on
     # TileLang's T.gemm fragment inference and must access score via T.Parallel.
@@ -329,7 +334,9 @@ def sparse_qsa_attention(
         num_threads,
         block_base,
     ):
-        _RING_CHUNK = 4
+        # Packed tree rows have no vector padding (e.g. stride 2051).
+        # Load consecutive lanes independently and redirect the tail to finite KV.
+        _RING_CHUNK = 1 if packed else 4
         chunks_per_block = block_n // _RING_CHUNK
         fill_chunks = fill_blocks * chunks_per_block
         for p in T.unroll(tilelang.cdiv(fill_chunks, num_threads)):
@@ -339,7 +346,13 @@ def sparse_qsa_attention(
                 chunk = (idx % chunks_per_block) * _RING_CHUNK
                 base = (block_base + block) * block_n + chunk
                 ring_idx = block & ring_mask
-                if block < valid_blocks and base < valid_count:
+                if packed:
+                    slot_ring[ring_idx, chunk] = T.if_then_else(
+                        block < valid_blocks and base < valid_count,
+                        UnionedSlots[group_idx, base],
+                        1,
+                    )
+                elif block < valid_blocks and base < valid_count:
                     T.ptx_cp_async(
                         T.access_ptr(
                             slot_ring[ring_idx, chunk],
