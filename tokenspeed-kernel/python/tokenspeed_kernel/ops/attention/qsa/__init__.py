@@ -336,8 +336,10 @@ def select_qsa_sparse_attention_kernel(
             and k_cache.shape[1] >= 2
             and q.shape[1] == 8 * k_cache.shape[1]
         )
+        packed = packed_slots is not None and packed_slots.slots is selected_slots
         traits["prefer_ppu_tilelang"] = k_cache.dtype == torch.float8_e4m3fn and (
-            max_seqlen_q == 1
+            packed
+            or max_seqlen_q == 1
             or (
                 (max_seqlen_q is not None or grouped_prefill)
                 and can_group_blocks(sparse_metadata, selected_slots, k_cache.shape[0])
@@ -351,7 +353,6 @@ def select_qsa_sparse_attention_kernel(
             and v_cache.is_contiguous()
             and selected_slots.dtype in (torch.int32, torch.int64)
             and 1 < k_cache.shape[0] <= MAX_SLOTS
-            and (packed_slots is None or packed_slots.slots is not selected_slots)
             and fits_prepare_workspace(
                 q.shape[0],
                 q.shape[1],
@@ -360,6 +361,7 @@ def select_qsa_sparse_attention_kernel(
                 k_cache.dtype,
                 max_seqlen_q,
                 q.device,
+                packed=packed,
             )
             and max(q.numel(), selected_slots.numel()) < 1 << 31
             and traits["scalar_scales"]
@@ -383,9 +385,11 @@ def select_qsa_sparse_attention_kernel(
         solution=solution,
         override=override,
     )
-    if kernel.name == "ppu_tilelang_sparse_qsa" and resolve_kernel_override(
-        "attention", "qsa_sparse_attention", override
-    ) is not None:
+    if (
+        kernel.name == "ppu_tilelang_sparse_qsa"
+        and resolve_kernel_override("attention", "qsa_sparse_attention", override)
+        is not None
+    ):
         # A named override bypasses the registry's layout and dtype checks.
         spec = KernelRegistry.get().get_by_name(kernel.name)
         if (
@@ -456,7 +460,7 @@ def qsa_sparse_attention(
             kernels. FP8 queries require logical metadata for PrimTS.
         q_scale: Positive Python scalar query descale required for E4M3 FP8 Q.
         packed_slots: Optional compact slot lengths produced alongside the exact
-            selected slot tensor. Supported SAIL kernels consume them directly.
+            selected slot tensor. Supported kernels consume them directly.
 
     Returns:
         Attention output shaped
@@ -521,11 +525,12 @@ def qsa_sparse_attention(
             )
     elif isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
         raise ValueError("block-scale planes require an FP4 KV cache")
+    # A graph break can replace the slot tensor without updating the sidecar.
+    if packed_slots is not None and packed_slots.slots is not selected_slots:
+        packed_slots = None
     if is_warming_up() and max_seqlen_q is not None and current_platform().is_ppu:
         bounds = get_decode_warmup_bounds()
-        if max_batch is not None and (
-            packed_slots is None or packed_slots.slots is not selected_slots
-        ):
+        if bounds is not None:
             from ._ppu_tilelang.warmup import warmup_decode
 
             warmup_decode(
@@ -533,7 +538,8 @@ def qsa_sparse_attention(
                 k_cache,
                 v_cache,
                 selected_slots,
-                max_batch=min(max_batch, q.shape[0] // max_seqlen_q),
+                packed_slots=packed_slots,
+                max_batch=bounds[0],
                 query_width=max_seqlen_q,
                 scale=scale * q_scale if fp8_q else scale,
                 k_scale=k_scale,
@@ -580,15 +586,12 @@ def qsa_sparse_attention(
     )
     metadata_kwargs = {}
     if kernel.name == "ppu_tilelang_sparse_qsa":
-        metadata_kwargs["allow_compile_fallback"] = resolve_kernel_override(
-            "attention", "qsa_sparse_attention", override
-        ) is None
+        metadata_kwargs["allow_compile_fallback"] = (
+            resolve_kernel_override("attention", "qsa_sparse_attention", override)
+            is None
+        )
     features = KernelRegistry.get().get_by_name(kernel.name).features
-    if (
-        "packed_qsa_slots" in features
-        and packed_slots is not None
-        and packed_slots.slots is selected_slots
-    ):
+    if "packed_qsa_slots" in features and packed_slots is not None:
         metadata_kwargs["packed_slots"] = packed_slots
     if "qsa_sparse_metadata" in features:
         metadata_kwargs["sparse_metadata"] = sparse_metadata

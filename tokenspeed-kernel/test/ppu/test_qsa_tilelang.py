@@ -4,7 +4,6 @@ from functools import partial
 
 import pytest
 import torch
-
 from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention
 from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.common import is_available
 from tokenspeed_kernel.platform import current_platform
@@ -284,11 +283,11 @@ def test_default_with_physical_slots_only(dtype, query_width, expected):
 
 @pytest.mark.parametrize("page_size", [16, 6])
 def test_prefill_logical_blocks_with_permuted_pages(monkeypatch, page_size):
+    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import prepare_indices
     from tokenspeed_kernel.ops.attention.qsa.metadata import (
         QSASparseMetadata,
         QSAWorkspace,
     )
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import prepare_indices
 
     block_size, nrows, split = 4, 525, 258
     positions = torch.cat([torch.arange(7, split + 7), torch.arange(nrows - split)])
@@ -516,7 +515,6 @@ def test_only_automatic_prelaunch_compile_errors_use_sail(monkeypatch):
 @pytest.mark.parametrize("logical", [False, True], ids=["indices", "block_union"])
 def test_prepare_build_fallback_and_execution_errors(monkeypatch, logical):
     from tilelang.jit.exceptions import EagerJITBuildError
-
     from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import op, prepare_indices
     from tokenspeed_kernel.ops.attention.qsa.metadata import (
         QSASparseMetadata,
@@ -592,3 +590,150 @@ def test_prepare_build_fallback_and_execution_errors(monkeypatch, logical):
             forward(True)
     finally:
         op._cached_build.cache_clear()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_packed_tree_slots_live_graph(dtype):
+    from tokenspeed_kernel.ops.attention.qsa.tree import QSATreeRows, tree_slots
+
+    # Root, two siblings and their children. End the prefix at a page boundary.
+    paths = [[0], [0, 1], [0, 2], [0, 1, 3], [0, 2, 4], [0, 1, 5], [0, 2, 6]]
+    rows = len(paths)
+
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    path = ints([p + [0] * (rows - len(p)) for p in paths])
+    prefix = ints([63])
+    positions = ints([62 + len(p) for p in paths])
+    pages = ints([[3, 1]])
+    requests = ints([0] * rows)
+    complete = (positions + 1) // 4
+    tree = QSATreeRows(path, prefix, requests, requests, requests, rows)
+    q = torch.zeros((rows, 2, 256), device="cuda", dtype=dtype)
+    k = torch.zeros((256, 1, 256), device="cuda", dtype=dtype)
+    v = torch.zeros_like(k)
+    v[64].fill_(64)
+    v[65].fill_(-64)
+
+    def forward():
+        packed = tree_slots(
+            None,
+            requests,
+            positions,
+            complete,
+            tree,
+            pages,
+            64,
+            4,
+            block_topk=512,
+            pack=True,
+        )
+        return qsa_sparse_attention(
+            q,
+            k,
+            v,
+            packed.slots,
+            packed_slots=packed,
+            scale=1 / 16,
+            max_seqlen_q=rows,
+            metadata_capacity_rows=None,
+            q_scale=1.0 if dtype == torch.float8_e4m3fn else None,
+            k_scale=None,
+            v_scale=None,
+            sparse_metadata=None,
+            solution=None,
+            override="ppu_tilelang_sparse_qsa",
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        forward()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = forward()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph.replay()
+    expected = torch.tensor(
+        [0, 64 / 65, -64 / 65, 64 / 66, -64 / 66, 64 / 66, -64 / 66]
+    )
+    torch.testing.assert_close(
+        out.float().cpu(), expected[:, None, None].expand_as(out), rtol=0, atol=0.005
+    )
+    pages.zero_()
+    graph.replay()
+    assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("query_width", [1, 5, 16])
+def test_tree_decode_warmup(monkeypatch, query_width):
+    from tilelang import tvm
+    from tokenspeed_kernel.ops.attention.qsa import PackedQSASlots
+    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import prepare_indices
+    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.op import _cached_build
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    max_batch = 16
+    rows = max_batch * query_width
+    q = torch.zeros((rows, 2, 256), device="cuda", dtype=torch.float8_e4m3fn)
+    k = q.new_zeros((64, 1, 256))
+    v = torch.zeros_like(k)
+    slots = q.new_full((rows, 2051), 7, dtype=torch.int32)
+    # Each tail slot contributes to a separate channel. Even masked slots
+    # have nonzero values, so dropping or overreading one changes the result.
+    counts = torch.arange(rows, device="cuda", dtype=torch.int32) % 4 + 2048
+    expected = torch.zeros_like(q, dtype=torch.float32)
+    for i in range(4):
+        slots[:, 2047 + i] = 8 + i
+        v[8 + i, 0, i].fill_(256)
+        expected[:, :, i] = ((counts > 2047 + i) * 256.0 / counts)[:, None]
+    # The first draft step has no tree sidecar and compacts physical slots.
+    if query_width == 1:
+        slots.masked_fill_(
+            torch.arange(2051, device="cuda")[None] >= counts[:, None], -1
+        )
+    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+
+    def run(batch, *, override=None):
+        n = batch * query_width
+        packed = PackedQSASlots(slots[:n], counts[:n], cu[: n + 1])
+        return qsa_sparse_attention(
+            q[:n],
+            k,
+            v,
+            packed.slots,
+            packed_slots=packed if query_width > 1 else None,
+            scale=1 / 16,
+            max_seqlen_q=query_width,
+            metadata_capacity_rows=None,
+            q_scale=1.0,
+            k_scale=1.0,
+            v_scale=1.0,
+            sparse_metadata=None,
+            solution=None,
+            override=override,
+        )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("compact tree paths should bypass slot preparation")
+
+    if query_width > 1:
+        monkeypatch.setattr(prepare_indices, "prepare_slots", unexpected)
+    _cached_build.cache_clear()
+    # A colocated worker runs a small dummy forward even with a larger cap.
+    with kernel_warmup(enabled=True, decode_bounds=(max_batch, k.shape[0])):
+        run(1)
+    builds = _cached_build.cache_info().misses
+    assert builds > 1
+
+    def forbid_link(*args, **kwargs):
+        pytest.fail("packed QSA linked a module after startup")
+
+    monkeypatch.setattr(tvm.runtime.Executable, "export_library", forbid_link)
+    for batch in range(1, max_batch + 1):
+        out = run(batch, override="ppu_tilelang_sparse_qsa")
+        torch.testing.assert_close(
+            out.float(), expected[: batch * query_width], rtol=0.005, atol=0
+        )
+    assert _cached_build.cache_info().misses == builds

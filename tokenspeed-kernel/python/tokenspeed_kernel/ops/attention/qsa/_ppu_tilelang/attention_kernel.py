@@ -2,6 +2,7 @@
 """TileLang kernels for query-sparse attention on PPU 1.5."""
 
 import tilelang
+import torch
 from tilelang import language as T
 from tilelang.layout import (
     Fragment,
@@ -9,7 +10,6 @@ from tilelang.layout import (
     make_quarter_bank_swizzled_layout,
     make_swizzled_layout,
 )
-import torch
 
 from .common import (
     _SMEM_ALIGN,
@@ -124,11 +124,12 @@ def sparse_qsa_attention(
     num_splits: int = 1,
     int64_kv_addr: bool = False,
     q_dtype: torch.dtype | None = None,
+    packed: bool = False,
 ):
     target, TensorCoreIntrinEmitter = _get_ppu_backend()
-    assert target.get("kind") == "ppu", (
-        f"sparse_qsa_attention only supports PPU target, got {target}"
-    )
+    assert (
+        target.get("kind") == "ppu"
+    ), f"sparse_qsa_attention only supports PPU target, got {target}"
 
     num_queries = T.dynamic("num_queries")
     num_slots = T.dynamic("num_slots")
@@ -139,9 +140,10 @@ def sparse_qsa_attention(
         q_dtype = kv_dtype
     fp8 = kv_dtype == torch.float8_e4m3fn
     if fp8:
-        assert q_dtype in (torch.bfloat16, torch.float8_e4m3fn), (
-            f"FP8 KV requires BF16 or FP8 Q, got {q_dtype}"
-        )
+        assert q_dtype in (
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+        ), f"FP8 KV requires BF16 or FP8 Q, got {q_dtype}"
     else:
         assert q_dtype == torch.bfloat16, f"BF16 KV requires BF16 Q, got {q_dtype}"
     q_bf16_to_fp8 = fp8 and q_dtype == torch.bfloat16
@@ -267,9 +269,9 @@ def sparse_qsa_attention(
         direct_rescale_fp8 = False
 
     if fp8 and not use_shortcut:
-        assert block_n % 64 == 0, (
-            "block_n must be a multiple of 64 for fp8 P half-bank swizzle"
-        )
+        assert (
+            block_n % 64 == 0
+        ), "block_n must be a multiple of 64 for fp8 P half-bank swizzle"
     fp8_output_layout = (
         Fragment(
             (block_m, head_dim),
@@ -303,7 +305,11 @@ def sparse_qsa_attention(
 
     stat_len = tilelang.cdiv(block_m * 4, _SMEM_ALIGN) * _SMEM_ALIGN // 4
     max_blocks = tilelang.cdiv(block_q * topk, block_n)
-    capacity = tilelang.cdiv(block_q * topk * 4, _SMEM_ALIGN) * _SMEM_ALIGN // 4
+    capacity = (
+        topk
+        if packed
+        else tilelang.cdiv(block_q * topk * 4, _SMEM_ALIGN) * _SMEM_ALIGN // 4
+    )
     sm_scale_log2 = sm_scale * 1.4426950408889634
     # Fast 1-barrier reduce uses explicit fp8_score_layout; BF16 relies on
     # TileLang's T.gemm fragment inference and must access score via T.Parallel.
@@ -329,7 +335,9 @@ def sparse_qsa_attention(
         num_threads,
         block_base,
     ):
-        _RING_CHUNK = 4
+        # Packed tree rows have no vector padding (e.g. stride 2051).
+        # Load consecutive lanes independently and redirect the tail to finite KV.
+        _RING_CHUNK = 1 if packed else 4
         chunks_per_block = block_n // _RING_CHUNK
         fill_chunks = fill_blocks * chunks_per_block
         for p in T.unroll(tilelang.cdiv(fill_chunks, num_threads)):
@@ -339,7 +347,13 @@ def sparse_qsa_attention(
                 chunk = (idx % chunks_per_block) * _RING_CHUNK
                 base = (block_base + block) * block_n + chunk
                 ring_idx = block & ring_mask
-                if block < valid_blocks and base < valid_count:
+                if packed:
+                    slot_ring[ring_idx, chunk] = T.if_then_else(
+                        block < valid_blocks and base < valid_count,
+                        UnionedSlots[group_idx, base],
+                        1,
+                    )
+                elif block < valid_blocks and base < valid_count:
                     T.ptx_cp_async(
                         T.access_ptr(
                             slot_ring[ring_idx, chunk],
@@ -1149,7 +1163,9 @@ def sparse_qsa_attention(
                         q_base + h // q_per_kv,
                         kv_head * q_per_kv + h % q_per_kv,
                         d,
-                    ] = output_acc[h, d] * inv_sum[h]
+                    ] = (
+                        output_acc[h, d] * inv_sum[h]
+                    )
 
     @T.prim_func
     def _sparse_qsa_fwd(
@@ -1195,9 +1211,11 @@ def sparse_qsa_attention(
             q_local = (
                 None
                 if use_shortcut
-                else T.alloc_local((head_dim // 8,), T.uint32)
-                if fp8
-                else T.alloc_fragment((block_m, head_dim), dtype)
+                else (
+                    T.alloc_local((head_dim // 8,), T.uint32)
+                    if fp8
+                    else T.alloc_fragment((block_m, head_dim), dtype)
+                )
             )
             p_shared = (
                 None if use_shortcut else T.alloc_shared((block_m, block_n), dtype)

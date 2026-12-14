@@ -32,7 +32,10 @@ It uses FlashAttention for other layouts or if a TileLang kernel fails
 to build. Device execution errors propagate.
 
 Queries in a group share KV reads only within a request. A visibility mask
-preserves each query's causal tail and repeated slots.
+preserves each query's causal tail and repeated slots. Packed tree rows
+already contain the prefix and visible ancestors, so the kernel consumes
+their slots and counts directly. Replacing the slot tensor invalidates
+the counts.
 
 ### PPU block scoring and selection
 

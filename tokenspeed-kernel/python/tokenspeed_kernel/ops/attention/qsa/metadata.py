@@ -57,7 +57,7 @@ class QSAWorkspace:
 
 @dataclass(frozen=True)
 class PackedQSASlots:
-    """SAIL's consecutive physical slots per query and its single-query sequence lengths."""
+    """Compact physical slots per query, live counts and SAIL query offsets."""
 
     slots: torch.Tensor
     counts: torch.Tensor

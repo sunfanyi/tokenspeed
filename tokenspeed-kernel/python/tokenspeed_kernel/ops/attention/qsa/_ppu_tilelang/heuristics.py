@@ -56,6 +56,7 @@ def get_optimal_configs(
     *,
     queries_per_req: int | None = None,
     slot_width: int | None = None,
+    packed: bool = False,
 ) -> SparseQSAAttentionConfigs:
     """Choose a launch configuration from the query layout and KV dtype."""
     if kv_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
@@ -71,6 +72,14 @@ def get_optimal_configs(
     q_per_kv = num_q_heads // num_kv_heads
     fp8 = kv_dtype == torch.float8_e4m3fn
     kv_queries = num_queries * num_kv_heads
+
+    if packed:
+        # The tree mask is encoded in each row, not a causal group of queries.
+        queries_per_req = 1
+        if not fp8:
+            return SparseQSAAttentionConfigs(
+                1, 64, cdiv(q_per_kv, 16) * 128, 2, _decode_num_splits(kv_queries)
+            )
 
     # A decode row belongs to one request. Even a large batch has no shared
     # query history to amortize the union of unrelated rows.
@@ -233,12 +242,17 @@ def get_optimal_configs(
 
 
 @lru_cache(maxsize=256)
-def fits_prepare_workspace(rows, heads, kv_heads, width, dtype, query_width, device):
+def fits_prepare_workspace(
+    rows, heads, kv_heads, width, dtype, query_width, device, packed=False
+):
     """A query group and its hash buckets must fit in one CTA's shared memory."""
     if not width or dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         return False
     if kv_heads < 1 or heads % kv_heads or not 1 <= heads // kv_heads <= 32:
         return False
+    if packed:
+        # No union, hash table or compaction workspace for prepacked rows.
+        return True
     config = get_optimal_configs(
         heads, kv_heads, rows, dtype, queries_per_req=query_width, slot_width=width
     )

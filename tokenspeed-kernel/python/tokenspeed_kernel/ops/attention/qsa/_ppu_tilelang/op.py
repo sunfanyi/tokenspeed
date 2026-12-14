@@ -64,7 +64,9 @@ def cached_build(factory):
 
 
 @cached_build
-def _build_attention(heads, kv_heads, dim, width, scale, dtype, cfg, wide, q_dtype):
+def _build_attention(
+    heads, kv_heads, dim, width, scale, dtype, cfg, wide, q_dtype, packed=False
+):
     from .attention_kernel import sparse_qsa_attention
 
     return sparse_qsa_attention(
@@ -81,11 +83,21 @@ def _build_attention(heads, kv_heads, dim, width, scale, dtype, cfg, wide, q_dty
         num_splits=cfg.num_splits,
         int64_kv_addr=wide,
         q_dtype=q_dtype,
+        packed=packed,
     )
 
 
 def attention(
-    q, k, v, slots, *, scale, queries_per_req, batches, prefill_metadata=None
+    q,
+    k,
+    v,
+    slots,
+    *,
+    scale,
+    queries_per_req,
+    batches,
+    prefill_metadata=None,
+    packed_counts=None,
 ):
     from .attention_kernel import split_buffers
     from .heuristics import get_optimal_configs
@@ -103,6 +115,7 @@ def attention(
         k.dtype,
         queries_per_req=queries_per_req,
         slot_width=width,
+        packed=packed_counts is not None,
     )
     kernel = _build_attention(
         heads,
@@ -114,6 +127,7 @@ def attention(
         config,
         pool * kv_heads * dim > 2**31 - 1,
         q.dtype,
+        packed_counts is not None,
         device=q.device,
     )
     q = q.contiguous()
@@ -122,9 +136,13 @@ def attention(
         q = q.clone()
     if slots.dtype == torch.int64:
         slots = torch.where((slots > 0) & (slots < pool), slots, -1).int()
-    slots, masks, counts = prepare_slots(
-        slots.contiguous(), pool, config.block_q, batches, prefill_metadata
-    )
+    if packed_counts is not None:
+        # Each tree node already has its own compact prefix and ancestor path.
+        slots, masks, counts = slots.contiguous(), None, packed_counts
+    else:
+        slots, masks, counts = prepare_slots(
+            slots.contiguous(), pool, config.block_q, batches, prefill_metadata
+        )
     partials = split_buffers(
         rows, heads, kv_heads, dim, config.block_q, config.num_splits, q.device
     )

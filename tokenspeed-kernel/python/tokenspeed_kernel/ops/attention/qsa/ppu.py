@@ -299,7 +299,12 @@ def _tilelang_available():
         "prefer_ppu_tilelang": frozenset({True}),
     },
     availability=_tilelang_available,
-    features={"cuda_graph", "qsa_sparse_metadata", "q_scale"},
+    features={
+        "cuda_graph",
+        "qsa_sparse_metadata",
+        "q_scale",
+        "packed_qsa_slots",
+    },
     priority=Priority.PERFORMANT + 1,
 )
 def ppu_tilelang_sparse_qsa(
@@ -315,9 +320,10 @@ def ppu_tilelang_sparse_qsa(
     v_scale,
     q_scale=None,
     sparse_metadata=None,
+    packed_slots: PackedQSASlots | None = None,
     allow_compile_fallback=False,
 ):
-    """Attend to unions of physical slots, sharing reads across query rows."""
+    """Attend to compact tree paths or unions of physical slots."""
     from ._ppu_tilelang.op import TileLangCompileError, attention
 
     if q_scale is not None:
@@ -337,6 +343,7 @@ def ppu_tilelang_sparse_qsa(
             queries_per_req=max_seqlen_q,
             batches=batches,
             prefill_metadata=sparse_metadata,
+            packed_counts=packed_slots.counts if packed_slots is not None else None,
         )
     except TileLangCompileError:
         if not allow_compile_fallback:
