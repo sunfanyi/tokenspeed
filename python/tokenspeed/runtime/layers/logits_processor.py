@@ -1023,6 +1023,15 @@ class LogitsProcessor(nn.Module):
             return None
         return prepared.states.get(logits_dtype, prepared.fallback)
 
+    def _dist_argmax_for(self, logits: torch.Tensor):
+        if self.final_logit_softcapping:
+            return None
+        state = self._prepared_dist_argmax_state(logits.dtype)
+        # Only the fused kernel reserves a fixed number of exchange slots.
+        if isinstance(state, DistArgmaxState) and logits.shape[0] > state.max_M:
+            return None
+        return state
+
     def forward(
         self,
         input_ids,
@@ -1725,12 +1734,7 @@ class LogitsProcessor(nn.Module):
             embedding_bias=None,
             plan=plan,
         )
-        state = self._prepared_dist_argmax_state(logits.dtype)
-        if (
-            state is not None
-            and not self.final_logit_softcapping
-            and logits.shape[0] <= self._LOGITS_DIST_ARGMAX_MAX_TOKENS
-        ):
+        if self._dist_argmax_for(logits) is not None:
             if self.logit_scale is not None:
                 logits.mul_(self.logit_scale)
             next_token_ids = (
@@ -1846,12 +1850,7 @@ class LogitsProcessor(nn.Module):
                         "Distributed argmax must be prepared before forwarding"
                     )
 
-                argmax_state = self._prepared_dist_argmax_state(logits.dtype)
-                if (
-                    argmax_state is not None
-                    and not self.final_logit_softcapping
-                    and logits.size(0) <= self._LOGITS_DIST_ARGMAX_MAX_TOKENS
-                ):
+                if self._dist_argmax_for(logits) is not None:
                     return logits
 
             logits = self._gather_vocab_logits(
@@ -1956,12 +1955,8 @@ class LogitsProcessor(nn.Module):
         return logits.contiguous()
 
     def _argmax(self, logits: torch.Tensor) -> torch.Tensor:
-        state = self._prepared_dist_argmax_state(logits.dtype)
-        if (
-            state is not None
-            and not self.final_logit_softcapping
-            and logits.size(0) <= self._LOGITS_DIST_ARGMAX_MAX_TOKENS
-        ):
+        state = self._dist_argmax_for(logits)
+        if state is not None:
             if isinstance(state, VocabParallelArgmax):
                 return state(logits)
             _, idx = distributed_argmax(state, logits)

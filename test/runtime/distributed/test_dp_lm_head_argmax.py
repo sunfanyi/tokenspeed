@@ -70,6 +70,9 @@ def _worker():
     )
     weights = weights.to(dtype)
     weights[0] = weights[-1]  # Tie across shards: lowest global ID wins.
+    # Exercise the fused slot boundary with eight and nine gathered rows.
+    slot_capacity = 8
+    LogitsProcessor._LOGITS_DIST_ARGMAX_MAX_TOKENS = slot_capacity
     for tp in (8, 2):
         group = world if tp == 8 else (rank // 2 * 2, rank // 2 * 2 + 1)
         local_rank = group.index(rank)
@@ -118,7 +121,7 @@ def _worker():
             do_argmax=True,
         )
         draft.prepare_communication(head)
-        for dp_counts in ((2, 0, 3, 1), (0, 0, 0, 0), (2, 2, 2, 2)):
+        for dp_counts in ((2, 0, 3, 1), (0, 0, 0, 0), (2, 2, 2, 2), (3, 2, 2, 2)):
             counts = [n for n in dp_counts for _ in range(2)]
             hidden = (
                 torch.arange(
@@ -142,8 +145,11 @@ def _worker():
                 for _ in range(8)
                 for owner in (proc, draft, draft, draft)
             ]
+            rows = sum(dp_counts) if tp == 8 else counts[rank]
+            width = vocab if fused and rows > slot_capacity else vocab // tp
             for result in outputs:
                 torch.testing.assert_close(result.next_token_ids, expected)
+                assert result.next_token_logits.shape[-1] == width
             full = proc._get_logits(hidden, head, metadata, require_full_vocab=True)
             torch.testing.assert_close(full, hidden @ weights.T)
             if dp_counts == (2, 2, 2, 2):
