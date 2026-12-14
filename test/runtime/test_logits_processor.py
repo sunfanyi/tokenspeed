@@ -2241,12 +2241,13 @@ def test_dp_head_argmax_and_local_head_input(monkeypatch, attn_tp, head_tp, rank
     if mode == "full":
         processor.require_full_vocab_logits()
     if mode == "limit":
-        monkeypatch.setattr(processor, "_LOGITS_DIST_ARGMAX_MAX_TOKENS", 0)
+        # The small vocabulary uses packed keys, independent of fused slot capacity.
+        monkeypatch.setattr(processor, "_LOGITS_DIST_ARGMAX_MAX_TOKENS", 1)
     processor.prepare_communication(head)
     processor._all_gather_state = None  # no multicast gather: the collective path
     replicas = min(attn_tp, head_tp)
     all_hidden = torch.cat([hidden[r] for r in group[::replicas]])
-    fast = mode in ("greedy", "empty") or (mode == "limit" and all_hidden.shape[0] == 0)
+    fast = mode in ("greedy", "empty", "limit")
 
     def reduce(tensor, ranks, op=torch.distributed.ReduceOp.SUM):
         assert ranks == group
