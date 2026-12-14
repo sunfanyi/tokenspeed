@@ -166,3 +166,151 @@ def test_backend_sharded_tree_matches_whole_counts_and_paths(
             sharded.state.decode_counts, whole.state.decode_counts, atol=0, rtol=0
         )
         valid.add_(3)
+
+
+@pytest.mark.parametrize("depth", [0, 1, 5, 7])
+@pytest.mark.parametrize("mode", ["uniform", "nucleus", "topk"])
+def test_shared_draw_top_choice_matches_sonic(depth, mode):
+    """An identical eight-token distribution must propose the target draw."""
+    bs, vocab, k = 64, 4096, 2
+    lanes = k if depth else 1
+    rows = lanes * bs
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="torch",
+        enable_packed_verify=False,
+        max_bs=bs,
+        max_draft_tokens_per_req=16,
+        draft_tree=True,
+        max_req_pool_size=bs,
+        vocab_size=vocab,
+        device="cuda",
+        enable_tp_sync=False,
+    )
+    backend = SonicSamplingBackend(cfg)
+    params = []
+    for i in range(bs):
+        param = SamplingParams(
+            temperature=1.0,
+            top_p=0.8 if mode == "nucleus" else 1.0,
+            top_k=2 if mode == "topk" else 8,
+            seed=17 + 79 * i,
+        )
+        param.verify(vocab)
+        param.resolve_seed(str(i))
+        param.normalize(None)
+        params.append(param)
+    backend.prepare_step(
+        admission_ids=list(range(bs)),
+        request_pool_indices=list(range(1, bs + 1)),
+        sampling_params_list=params,
+        num_tokens_per_req=16,
+    )
+    req = torch.arange(bs, 0, -1, device="cuda", dtype=torch.int64)
+    valid = torch.arange(bs + 1, device="cuda", dtype=torch.int32) * 809 + 49888
+    info = SamplingBatchInfo(
+        req_pool_indices=req, valid_cache_lengths=valid, vocab_size=vocab, device="cuda"
+    )
+    offsets = backend._prepare_sampling_offsets(info)
+    torch.manual_seed(529)
+    tokens = torch.randperm(vocab, device="cuda")[:8].expand(rows, 8).contiguous()
+    scores = torch.zeros((rows, 8), device="cuda")
+    if mode == "nucleus":
+        scores[:, 0] = 4.0
+    if mode == "topk":
+        scores[:, :2] = 1.0
+    logits = torch.full((rows, vocab), -100.0, device="cuda")
+    logits.scatter_(1, tokens, scores)
+    _, proposals = sonic.tree_proposal(
+        scores,
+        tokens,
+        req,
+        valid[req],
+        backend.speculative_sampling_pools(),
+        depth,
+        k,
+        k,
+    )
+    expected = torch.empty((rows, 1), dtype=torch.int32, device="cuda")
+    sonic.tree_targets(
+        logits,
+        backend._exact_state,
+        req.repeat_interleave(lanes),
+        offsets,
+        torch.full((rows,), depth, dtype=torch.int32, device="cuda"),
+        torch.full((rows, 15), -1, dtype=torch.int32, device="cuda"),
+        expected,
+        torch.empty(
+            (rows, sonic.scratchpad_columns(vocab)), dtype=torch.uint32, device="cuda"
+        ),
+        sonic.pick(vocab, rows),
+        False,
+    )
+    torch.testing.assert_close(
+        proposals[:, 0], expected.flatten().long(), atol=0, rtol=0
+    )
+    assert torch.all(proposals[:, 0] != proposals[:, 1])
+    if mode == "nucleus":
+        assert torch.equal(proposals[:, 0], tokens[:, 0])
+    if mode == "topk":
+        assert torch.equal(proposals.sort(1).values, tokens[:, :2].sort(1).values)
+
+
+@pytest.mark.parametrize(
+    "k,steps,budget",
+    [
+        (2, 7, 15),
+        (2, 8, 16),
+        (3, 5, 16),
+        (4, 5, 16),
+        (4, 6, 16),
+        (4, 7, 16),
+        (4, 6, 13),
+    ],
+)
+def test_shared_draw_fixed_beams(k, steps, budget):
+    """All selected parents survive; replacing the final level cannot affect earlier choices."""
+    from tokenspeed.runtime.execution.drafter.tree import DraftTree
+
+    torch.manual_seed(10)
+    bs = 3
+    tree = DraftTree(bs, k, steps, budget, "cuda")
+    root = torch.zeros(bs, dtype=torch.int32, device="cuda")
+    count, extra = divmod(budget - 1, steps)
+    beams = [count] * (steps - extra) + [count + 1] * extra
+    parent_sets = []
+    for last in (0, 1):
+        torch.manual_seed(311)
+        for i in range(steps):
+            rows = bs if i == 0 else bs * k
+            local = torch.randn(rows, k, device="cuda").log_softmax(-1)
+            if i == steps - 1 and last:
+                local = torch.zeros_like(local)
+            ids = torch.arange(rows * k, device="cuda").view(rows, k) + i * 100 + 1
+            if i == 0:
+                tree.seed(bs, local, ids)
+            else:
+                local.view(bs, k, k)[:, beams[i - 1] :, :] = float("-inf")
+                tree.expand(bs, i, local, ids, None)
+        sonic.prioritize_tree_lanes(
+            tree.entry_scores,
+            torch.arange(bs, device="cuda"),
+            torch.full((bs,), 20, device="cuda"),
+            budget - 1,
+            k,
+            steps,
+        )
+        tokens, parents = tree.finalize(bs, root)
+        rows = []
+        for ts, ps in zip(tokens.tolist(), parents.tolist()):
+            levels = [(t - 1) // 100 + 1 for t in ts]
+            for d, width in enumerate(beams, 1):
+                assert levels.count(d) == width
+            for j in range(1, budget):
+                assert 0 <= ps[j] < j and levels[ps[j]] == levels[j] - 1
+            rows.append(
+                sorted((t, ts[p]) for t, p, d in zip(ts, ps, levels) if 0 < d < steps)
+            )
+        parent_sets.append(rows)
+    assert parent_sets[0] == parent_sets[1]

@@ -273,6 +273,13 @@ the node's depth for the random key and its ancestor path for penalties.
 The walk accepts the child matching its parent's draw. A sharded head
 gathers candidates before drawing, just as it does for a chain.
 
+For Qwen MTP with a sharded draft and Sonic, `TOKENSPEED_TREE_PROPOSAL_POOL`
+sets the width of a shortlist for shared-noise proposals. Zero keeps the
+default scorer. Widths from the tree top-k through 16 use the request seed
+and depth to rank the shortlist. Each depth receives one to top-k lanes,
+with extra lanes assigned to the deepest levels. Only the target draws
+output tokens, including tokens outside the shortlist.
+
 Backends that can do none of these keep `supports_tree_verify = False` and the
 executor refuses tree drafting with them at startup.
 
