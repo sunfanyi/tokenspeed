@@ -130,9 +130,12 @@ def get_optimal_configs(
     is_single_query_decode = num_queries <= 512 and (
         queries_per_req is None or queries_per_req == 1
     )
-    is_verify = (
-        num_queries <= 512 and queries_per_req is not None and 2 <= queries_per_req <= 4
-    )
+    is_verify = queries_per_req is not None and 2 <= queries_per_req <= 4
+
+    if fp8 and is_verify and q_per_kv in (6, 8) and kv_queries > 512:
+        # Once the grid is large enough, keep each union within one request
+        # even when the row count crosses the prefill threshold.
+        return SparseQSAAttentionConfigs(queries_per_req, 64, 128, 2, 1)
 
     # BF16 single-query and short ragged batches.
     if is_single_query_decode:
@@ -193,10 +196,6 @@ def get_optimal_configs(
             if kv_queries <= 512:
                 threads = m_tiles * (64 if q_per_kv == 12 else 128)
                 return SparseQSAAttentionConfigs(block_q, 64, threads, 2, 1)
-            if is_verify and q_per_kv in (6, 8):
-                bq = min(queries_per_req, num_queries)
-                mt = (bq * q_per_kv + 15) // 16
-                return SparseQSAAttentionConfigs(bq, 64, mt * 32, 1, 1)
             threads = m_tiles * (128 if q_per_kv == 12 else 64)
             return SparseQSAAttentionConfigs(block_q, 128, threads, 2, 1)
 

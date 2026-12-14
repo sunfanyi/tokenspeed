@@ -2,7 +2,6 @@
 
 import pytest
 import torch
-
 from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention
 from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.common import is_available
 from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.op import _cached_build
@@ -14,7 +13,7 @@ from tokenspeed_kernel.platform import current_platform
 @pytest.mark.skipif(
     not current_platform().is_ppu or not is_available(), reason="requires PPU TileLang"
 )
-@pytest.mark.parametrize("query_width", [1, 4])
+@pytest.mark.parametrize("query_width", [1, 3, 4])
 @pytest.mark.parametrize("override", [None, "ppu_tilelang_sparse_qsa"])
 def test_max_decode_batch_warms_reachable_tilelang_variants(
     query_width, override, monkeypatch
@@ -96,6 +95,9 @@ def test_max_decode_batch_warms_reachable_tilelang_variants(
     warmup._launched.clear()
     with kernel_warmup(enabled=True, decode_bounds=(batches, k.shape[0])):
         run(batches)
+    # At full batch, a tile should reuse one request's keys without
+    # pulling a neighbor's selection into the union.
+    assert launched[-1].block_q == query_width
     warmed = _cached_build.cache_info().misses
     assert warmed > 1
     startup_configs = set(launched)
