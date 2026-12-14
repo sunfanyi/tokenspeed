@@ -443,3 +443,188 @@ def draft_tree_finalize(
         K_PAD=k_pad,
     )
     return out_tokens, out_parent
+
+
+@triton.jit(do_not_specialize=["num_inputs", "batch"])
+def _append_prompt_kernel(
+    history,
+    slots,
+    ids,
+    ends,
+    prefix,
+    num_inputs,
+    batch,
+    capacity: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots + req).to(tl.int64)
+    dst = tl.load(prefix + req).to(tl.int64)
+    end = tl.load(ends + req).to(tl.int64)
+    start = tl.load(ends + req - 1, req > 0, 0).to(tl.int64)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    ok = (
+        (slot < batch)
+        & (start + i < end)
+        & (start + i < num_inputs)
+        & (dst + i < capacity)
+    )
+    x = tl.load(ids + start + i, ok, 0)
+    tl.store(history + slot * capacity + dst + i, x, ok)
+
+
+@triton.jit(do_not_specialize=["batch"])
+def _append_branch_kernel(
+    history,
+    slots,
+    ids,
+    output,
+    frontier,
+    accepted,
+    batch,
+    capacity: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots + req).to(tl.int64)
+    length = tl.load(accepted + req)
+    start = tl.load(frontier + req).to(tl.int64) - length
+    i = tl.arange(0, BLOCK)
+    root = tl.load(ids + req * N)
+    # The sampler packs verified tokens in path order, including the bonus.
+    x = tl.load(output + req * N + i - 1, (i > 0) & (i <= length) & (i <= N), 0)
+    live = (slot < batch) & (i <= length) & (start + i >= 0) & (start + i < capacity)
+    tl.store(history + slot * capacity + start + i, tl.where(i == 0, root, x), live)
+
+
+def append_proposal_history(
+    history, slots, ids, prefix, chunk_lengths, frontier, accepted, output, nodes
+):
+    """Append prompt chunks and verified path tokens to their respective slot histories."""
+    extends = chunk_lengths.numel()
+    decodes = slots.numel() - extends
+    prefills = ids.numel() - decodes * nodes
+    bound, capacity = history.shape
+    if extends:
+        ends = chunk_lengths.cumsum(0)
+        _append_prompt_kernel[(extends, triton.cdiv(prefills, 512))](
+            history, slots, ids, ends, prefix, prefills, bound - 1, capacity, 512
+        )
+    if decodes:
+        _append_branch_kernel[(decodes,)](
+            history,
+            slots[extends:],
+            ids[prefills:],
+            output[extends:],
+            frontier[extends:],
+            accepted[extends:],
+            bound - 1,
+            capacity,
+            nodes,
+            triton.next_power_of_2(nodes + 1),
+            num_warps=1,
+        )
+
+
+@triton.jit
+def _suffix_search(
+    history,
+    slots,
+    frontier,
+    tokens,
+    best,
+    CAP: tl.constexpr,
+    N: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots + req).to(tl.int64)
+    last = tl.load(frontier + req).to(tl.int64)
+    base = history + slot * CAP
+    tile = tl.program_id(1)
+    pos = tile * BLOCK + tl.arange(0, BLOCK)
+    valid = (pos + N <= last + 1) & (last < CAP)
+    first = tl.load(tokens + req * N + 1)
+    matches = valid & (tl.load(base + pos + 1, valid, -1) == first)
+    length = tl.full((BLOCK,), 0, tl.int32)
+    for i in tl.static_range(16):
+        tail = tl.load(base + last - i, (last >= i) & (last < CAP), -1)
+        prior = tl.load(base + pos - i, valid & (pos >= i), -2)
+        matches = matches & (tail == prior)
+        length += matches.to(tl.int32)
+    # Longest suffix first; break ties in favour of the most recent occurrence.
+    key = tl.where(valid, length.to(tl.int64) * CAP + pos, 0)
+    tl.store(best + req * CHUNKS + tile, tl.max(key, 0))
+
+
+@triton.jit
+def _extend_copy_branch(
+    history,
+    slots,
+    best,
+    tokens,
+    parents,
+    top_k,
+    CAP: tl.constexpr,
+    N: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    SEARCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    MIN_MATCH: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots + req).to(tl.int64)
+    tile = tl.arange(0, SEARCH)
+    key = tl.max(tl.load(best + req * CHUNKS + tile, tile < CHUNKS, 0), 0)
+    if (key >= MIN_MATCH * CAP) & (tl.load(top_k + slot) != 1):
+        start = history + slot * CAP + key % CAP
+        tok = tokens + req * N
+        par = parents + req * N
+        if (tl.load(tok + 1) == tl.load(start + 1)) & (tl.load(par + 2) == 1):
+            # Keep both the continuation and the leading model path. They
+            # share a prefix until their first disagreement. Preserve every
+            # root sibling, including the ones behind a discarded subtree.
+            j = tl.arange(0, BLOCK)
+            p = tl.load(par + j, j < N, -1)
+            old = tl.load(tok + j, j < N, 0)
+            copied = tl.load(start + j, j < N, 0)
+            leading = tl.cumsum(((j >= 2) & (p != j - 1)).to(tl.int32), 0) == 0
+            split = tl.min(tl.where((j >= 2) & leading & (old != copied), j, N), 0)
+            alt = leading & (j >= split)
+            keep = (j < N) & ((p == 0) | alt) & (j > 1)
+            end = N - tl.sum(keep.to(tl.int32), 0)
+            dest = end + tl.cumsum(keep.to(tl.int32), 0) - 1
+            up = tl.where(p == 0, 0, tl.where(j == split, j - 1, dest - 1))
+            tl.debug_barrier()
+            tl.store(tok + dest, old, keep)
+            tl.store(par + dest, up, keep)
+            tl.store(tok + j, copied, (j >= 2) & (j < end))
+            tl.store(par + j, j - 1, (j >= 2) & (j < end))
+
+
+def extend_copy_branch(history, slots, frontier, tokens, parents, top_k, min_match):
+    """Fork the leading MTP path at its first difference from the matching continuation."""
+    bs, nodes = tokens.shape
+    cap = history.shape[1]
+    chunks = triton.cdiv(cap, 512)
+    best = history.new_empty((bs, chunks), dtype=torch.int64)
+    _suffix_search[(bs, chunks)](
+        history, slots, frontier, tokens, best, cap, nodes, chunks, 512, num_warps=4
+    )
+    _extend_copy_branch[(bs,)](
+        history,
+        slots,
+        best,
+        tokens,
+        parents,
+        top_k,
+        cap,
+        nodes,
+        chunks,
+        triton.next_power_of_2(chunks),
+        triton.next_power_of_2(nodes),
+        min_match,
+        num_warps=1,
+    )

@@ -57,6 +57,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
 )
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
+from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -69,6 +70,10 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.base import (
+        SamplingBackend,
+        SpeculativeSamplingPools,
+    )
 
 logger = get_colorful_logger(__name__)
 
@@ -230,7 +235,6 @@ class Eagle(HiddenStateDrafter):
         input_buffers: InputBuffers | None = None,
         vocab_size: int | None = None,
     ) -> None:
-
         super().__init__(
             spec_num_tokens,
             spec_num_steps,
@@ -293,6 +297,14 @@ class Eagle(HiddenStateDrafter):
         self._tree_seed_lane_mask: torch.Tensor | None = None
         # Width of the full draft vocabulary the tree ranks (bind_tree).
         self.tree_vocab_size: int | None = None
+        self._proposal_pool = envs.TOKENSPEED_TREE_PROPOSAL_POOL.get()
+        self._suffix_length = envs.TOKENSPEED_TREE_SUFFIX_LENGTH.get()
+        self._proposal_beams: tuple[int, ...] = ()
+        if self._suffix_length and self.spec_num_steps < 2:
+            raise ValueError("Suffix lookup requires at least two draft steps")
+        if self._suffix_length and not self._proposal_pool:
+            raise ValueError("Suffix lookup requires sampled Sonic proposals")
+        self._proposal_pools: SpeculativeSamplingPools | None = None
 
         # Extend-round graphs and their one pool and handoff map; empty until captured.
         self._extend_buffers: _ExtendGraphBuffers | None = None
@@ -332,6 +344,21 @@ class Eagle(HiddenStateDrafter):
             return []
         return [self.draft_history_lengths_buf[slot]]
 
+    @override
+    def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
+        super().bind_sampling_backend(sampling_backend)
+        if self._proposal_pool:
+            from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+
+            if (
+                not isinstance(sampling_backend, SonicSamplingBackend)
+                or not sampling_backend.tree
+            ):
+                raise ValueError("Tree proposals require Sonic tree verification")
+            if self.hot_token_ids is not None or self.draft_sampler is not None:
+                raise ValueError("Tree proposals require full-vocabulary draft logits")
+            self._proposal_pools = sampling_backend.speculative_sampling_pools()
+
     def bind_tree(self, tree_spec: TreeSpec) -> None:
         """Draft trees: top-K lanes per step (tree.py) in the draft paged cache's lane window."""
         if self.draft_reads_token_history:
@@ -339,6 +366,26 @@ class Eagle(HiddenStateDrafter):
                 "tree drafting does not support draft token history yet"
             )
         config = tree_spec.config
+        if self._proposal_pool:
+            if not config.topk <= self._proposal_pool <= 16:
+                raise ValueError("Tree proposal pool must lie between topk and 16")
+            # Reserve room for two paths sharing their first token, plus
+            # all root alternatives. Deeper draws can only change the tail.
+            if (
+                self._suffix_length
+                and config.num_nodes < 2 * config.num_steps + config.topk - 1
+            ):
+                raise ValueError(
+                    "Suffix fork needs room for both paths and all root children"
+                )
+            count, extra = divmod(config.num_nodes - 1, config.num_steps)
+            if count == 0 or count + int(extra > 0) > config.topk:
+                raise ValueError("Need one to topk lanes at every depth")
+            # Early guesses are usually more accurate. Spend the remainder on later levels.
+            self._proposal_beams = tuple(
+                count + int(i >= config.num_steps - extra)
+                for i in range(config.num_steps)
+            )
         max_bs = self.input_buffers.max_bs
         model = self.draft_model_runner.model
         logits_processor = model.logits_processor
@@ -520,7 +567,6 @@ class Eagle(HiddenStateDrafter):
         draft_input: EagleDraftInput,
         narrowing: AcceptedPrefixPublisher,
     ) -> tuple[LogitsProcessorOutput, DsaTopKState]:
-
         buffers = self.input_buffers
         forward_mode = draft_input.forward_mode
 
@@ -777,7 +823,9 @@ class Eagle(HiddenStateDrafter):
                     )
                     hidden = logits_output.hidden_states
                 else:
-                    draft_ids, hidden = self._expand_tree_lanes(bs, i, logits_output)
+                    draft_ids, hidden = self._expand_tree_lanes(
+                        bs, i, logits_output, frontier
+                    )
                     if i + 1 < self.spec_num_steps:
                         positions.add_(1)
                         draft_seq_lens.add_(1)
@@ -792,7 +840,9 @@ class Eagle(HiddenStateDrafter):
         """Step 0 of a draft tree: the best K candidates become the lanes.
         Returns their ``[bs, K]`` tokens and ``[bs * K, hidden]`` rows."""
         topk = self.lanes_per_request
-        lane_tokens = self.draft_tree.seed(bs, *self._score_candidates(logits_output))
+        lane_tokens = self.draft_tree.seed(
+            bs, *self._tree_candidates(logits_output, bs, frontier, 0)
+        )
         self.tree_lanes.lane_mask[: bs * topk].view(bs, topk).copy_(
             self._tree_seed_lane_mask
         )
@@ -800,7 +850,11 @@ class Eagle(HiddenStateDrafter):
         return lane_tokens, logits_output.hidden_states.repeat_interleave(topk, dim=0)
 
     def _expand_tree_lanes(
-        self, bs: int, step: int, logits_output: LogitsProcessorOutput
+        self,
+        bs: int,
+        step: int,
+        logits_output: LogitsProcessorOutput,
+        frontier: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Keep each request's best K children as the next lanes; returns
         their tokens and hidden rows (``None`` after the last step)."""
@@ -811,7 +865,7 @@ class Eagle(HiddenStateDrafter):
         lane_tokens = self.draft_tree.expand(
             bs,
             step,
-            *self._score_candidates(logits_output),
+            *self._tree_candidates(logits_output, bs, frontier, step),
             None if last else (lane_mask, logits_output.hidden_states, next_hidden),
         )
         return lane_tokens, next_hidden
@@ -821,27 +875,59 @@ class Eagle(HiddenStateDrafter):
         (whose parents become the next round's tree)."""
         if self.tree_spec is None:
             return next_tokens
+        if self._proposal_pool:
+            from tokenspeed_kernel.ops.sampling.sonic import prioritize_tree_lanes
+
+            prioritize_tree_lanes(
+                self.draft_tree.entry_scores[:bs],
+                self.input_buffers.req_pool_indices_buf[:bs],
+                self._proposal_pools.top_k,
+                self.draft_tree.num_nodes - 1,
+                self.draft_tree.topk,
+                self.spec_num_steps,
+            )
         tokens, parent = self.draft_tree.finalize(bs, next_tokens[:, 0])
         if self.hot_token_ids is not None:
             tokens[:, 1:] = self._map_hot(tokens[:, 1:].long()).to(torch.int32)
         self.tree_spec.draft_parent_buf[:bs].copy_(parent)
         return tokens
 
+    def _tree_candidates(self, logits_output, bs, frontier, step):
+        if not self._proposal_pool:
+            return self._score_candidates(logits_output)
+        from tokenspeed_kernel.ops.sampling.sonic import tree_proposal
+
+        if self._proposal_pools is None:
+            raise RuntimeError("Missing Sonic sampling pools")
+        scores, ids = self._top_candidates(logits_output, self._proposal_pool)
+        return tree_proposal(
+            scores,
+            ids,
+            self.input_buffers.req_pool_indices_buf[:bs],
+            frontier,
+            self._proposal_pools,
+            step,
+            self.draft_tree.topk,
+            self._proposal_beams[step - 1] if step else 1,
+        )
+
     def _score_candidates(
         self, logits_output: LogitsProcessorOutput
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Each draft row's best K candidates: ``[rows, K]`` log-probabilities
-        (best first) and tokens. The one place a drafter decides how the tree
-        scores candidates; DraftTree only records and selects."""
+        (best first) and tokens. Drafters can override this default scorer."""
+        return self._top_candidates(logits_output, self.draft_tree.topk)
+
+    def _top_candidates(self, logits_output, k):
         if logits_output.vocab_shard is not None:
-            return logits_output.vocab_shard.tree_logprob_topk(self.draft_tree.topk)
+            return logits_output.vocab_shard.tree_logprob_topk(k)
         logits = logits_output.next_token_logits
         if logits.shape[-1] != self.tree_vocab_size:
             raise RuntimeError(
                 f"tree drafting ranks all {self.tree_vocab_size} draft tokens, "
                 f"got logits of width {logits.shape[-1]}"
             )
-        return logprob_topk(logits, self.draft_tree.topk)
+        return logprob_topk(logits, k)
 
     # ------------------------------------------------------------------
     # Public entry point (type-based dispatch from ModelExecutor)
@@ -895,8 +981,25 @@ class Eagle(HiddenStateDrafter):
         self,
         draft_input: EagleDraftInput,
     ) -> torch.Tensor:
-
         bs = draft_input.accept_lengths.shape[0]
+        if self._suffix_length:
+            from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
+                append_proposal_history,
+            )
+
+            ib = self.input_buffers
+            extends = draft_input.num_extends
+            append_proposal_history(
+                self.runtime_states.proposal_history_ids,
+                ib.state_write_req_pool_indices_buf[:bs],
+                ib.input_ids_buf[: draft_input.input_num_tokens],
+                ib.extend_prefix_lens_buf[:extends],
+                ib.extend_seq_lens_buf[:extends],
+                self._accepted_frontier(bs, draft_input),
+                draft_input.accept_lengths,
+                draft_input.base_model_output,
+                self.spec_num_tokens,
+            )
         if self._splits_round(bs, draft_input):
             return self._draft_split_extend(bs, draft_input)
         # Step 0 eager, then the decode steps eager or replayed (the same steps).
@@ -970,7 +1073,22 @@ class Eagle(HiddenStateDrafter):
                     all_decode_or_idle=draft_input.all_decode_or_idle,
                     first_input_ids=None,
                 )
-        return self._draft_window(bs, next_tokens)
+        window = self._draft_window(bs, next_tokens)
+        if self._suffix_length and draft_input.num_extends == 0:
+            from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
+                extend_copy_branch,
+            )
+
+            extend_copy_branch(
+                self.runtime_states.proposal_history_ids,
+                self.input_buffers.state_write_req_pool_indices_buf[:bs],
+                frontier,
+                window,
+                self.tree_spec.draft_parent_buf[:bs],
+                self._proposal_pools.top_k,
+                self._suffix_length,
+            )
+        return window
 
     # ------------------------------------------------------------------
     # Extend-round CUDA graphs

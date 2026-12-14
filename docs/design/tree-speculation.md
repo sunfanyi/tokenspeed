@@ -276,6 +276,47 @@ the node's depth for the random key and its ancestor path for penalties.
 The walk accepts the child matching its parent's draw. A sharded head
 gathers candidates before drawing, just as it does for a chain.
 
+#### Optional Sonic draft proposals
+
+EAGLE-4 candidate heads reject an explicit proposal pool because their
+columns index a per-row shortlist.
+
+An experimental full-vocabulary Sonic tree can rank its draft shortlist using
+the same random draws as the next verification. Set
+`TOKENSPEED_TREE_PROPOSAL_POOL` to the shortlist width (K through 16). Zero
+keeps ordinary tree scoring. Each proposal uses the request seed, accepted
+frontier plus one and draft depth. The target still filters and samples
+its own logits, including tokens outside this shortlist. Its draw is emitted
+even on a miss. No proposal can force acceptance.
+
+The proposal applies the request's temperature, top-k and top-p within its
+sorted shortlist, then ranks the surviving tokens with shared noise. Unused
+lanes keep alternatives in score order. This approximates the target's
+nucleus within a shorter list. Only the full target chooses the output.
+
+Divide the nonroot budget evenly across levels with one to K lanes per
+level. Keep any extra lanes at the deepest levels. Greedy
+requests retain ordinary scores and do not use suffix proposals.
+Future draws must never prune the earlier beam. The decision to reach
+the next depth uses only draws up to the current depth. A new round starts at the advanced offset. A different round boundary
+may change a seeded continuation. The target distribution is unchanged for
+identical prefix logits. Compare numerical behavior on the deployed backend
+separately, including changes in verification width.
+
+Suffix proposals require at least two draft steps and a separate history.
+They cannot share a model's bounded token history.
+With `TOKENSPEED_TREE_SUFFIX_LENGTH` set to 1 through 16, the host seeds
+a proposal-only history from the complete committed request. It uses the
+same slot ownership as other token-derived state. Only real prompt chunks
+and the accepted path enter the history. In a decode batch the longest suffix
+whose next token matches the leading prediction supplies another continuation.
+Keep the primary MTP path and the copied path, sharing their common prefix.
+Keep the other root children. The budget reserves space for both paths
+through the entire model drafting depth. The remaining rows extend only the
+copied tail. No later draw can remove an earlier match. The target samples
+each emitted token, including tokens beyond the MTP depth.
+Zero disables suffix proposals.
+
 Backends that can do none of these keep `supports_tree_verify = False` and the
 executor refuses tree drafting with them at startup.
 

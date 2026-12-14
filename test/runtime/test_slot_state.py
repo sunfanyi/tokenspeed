@@ -70,6 +70,7 @@ from tokenspeed.runtime.execution.slot_state import (  # noqa: E402
     slot_state_image_bytes,
     unpack_slot_rows,
 )
+from tokenspeed.runtime.execution.types import RequestHistorySeeds  # noqa: E402
 from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
     AttentionBackend,
 )
@@ -781,10 +782,41 @@ def test_every_owner_a_constructed_executor_lists_is_complete():
 
 def test_runtime_states_slot_state_is_complete():
     states = _runtime_states(draft_probs=True, trees=True, history=True)
-    _assert_slot_state_complete(states, exporter=states, slot_domains={POOL_ROWS})
-    # The declared token-derived rows exist and really are per-slot.
-    per_slot = _per_slot_tensors(states, {POOL_ROWS})
-    assert set(RuntimeStates.token_derived_slot_state) <= set(per_slot)
+    # Model history and proposal-only history are mutually exclusive. Check
+    # each owner separately and account for every declared row across both.
+    proposal = _runtime_states(draft_probs=False, trees=True, history=False)
+    proposal.init_proposal_history(16)
+    per_slot = set()
+    for owner in (states, proposal):
+        _assert_slot_state_complete(owner, exporter=owner, slot_domains={POOL_ROWS})
+        per_slot.update(_per_slot_tensors(owner, {POOL_ROWS}))
+    assert set(RuntimeStates.token_derived_slot_state) <= per_slot
+
+
+def test_tree_proposal_history_is_separate_from_model_history():
+    tree = _runtime_states(draft_probs=False, trees=True, history=False)
+    assert tree.proposal_history_ids is None
+    snapshot_size = tree.slot_state_bytes()
+    tree.init_proposal_history(16)
+    assert not tree.has_request_token_history
+    assert tree.slot_state_bytes() == snapshot_size
+    tree.seed_request_token_history(RequestHistorySeeds((2,), (4,), ((1, 2, 3, 4),)))
+    assert tree.proposal_history_ids[2, :4].tolist() == [1, 2, 3, 4]
+
+    # Ordinary models may restore a bounded tail. A suffix search needs all
+    # committed tokens, so it must reject this seed without writing a row.
+    tail = RequestHistorySeeds((2,), (4,), ((7, 8),))
+    with pytest.raises(ValueError, match="complete committed prefix"):
+        tree.seed_request_token_history(tail)
+    assert tree.proposal_history_ids[2, :4].tolist() == [1, 2, 3, 4]
+    model = _runtime_states(draft_probs=False, trees=False, history=True)
+    model.seed_request_token_history(tail)
+    assert model.request_token_history_ids[2, :4].tolist() == [0, 0, 7, 8]
+    assert model.proposal_history_ids is None
+    with pytest.raises(ValueError, match="separate proposal history"):
+        model.init_proposal_history(16)
+    with pytest.raises(ValueError, match="separate proposal history"):
+        tree.init_request_token_history(16)
 
 
 def test_drafter_slot_state_is_complete():

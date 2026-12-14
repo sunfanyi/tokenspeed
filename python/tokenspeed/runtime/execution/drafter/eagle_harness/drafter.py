@@ -150,6 +150,10 @@ class Eagle4(Eagle):
 
     @override
     def _make_tree_lanes(self, config: TreeSpecConfig, max_bs: int) -> Eagle4TreeLanes:
+        if self._proposal_pool:
+            raise ValueError(
+                "EAGLE-4 candidate heads cannot supply full-vocabulary Sonic tree proposals"
+            )
         draft_config = self.draft_model_runner.model.config
         # The draft layer's cache label, as its attention reads its window from it.
         layer_types = resolve_cache_layer_types(

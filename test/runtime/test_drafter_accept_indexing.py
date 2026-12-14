@@ -978,6 +978,7 @@ def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
         runtime_states=states,
         input_buffers=buffers,
     )
+    eagle._proposal_pool = 0
     eagle.hot_token_ids = torch.tensor([5, 2, 7])
     eagle.bind_sampling_backend(backend)
     assert isinstance(eagle.draft_sampler, spec.DraftProposalSampler)

@@ -365,6 +365,8 @@ class Envs:
     # Scan scheduler page-table values against the supplied page-ID bounds.
     TOKENSPEED_VALIDATE_PAGE_IDS = EnvBool(False)
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off).
+    TOKENSPEED_TREE_PROPOSAL_POOL = EnvInt(0)
+    TOKENSPEED_TREE_SUFFIX_LENGTH = EnvInt(0)
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after

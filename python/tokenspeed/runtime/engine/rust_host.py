@@ -1741,9 +1741,12 @@ class HostBootstrap:
             )
         configure_logger(server_args, prefix=f" ATTN TP RANK {attn_tp_rank}")
         install_jit_compile_check()
-        with startup_phase(
-            "scheduler.init", rank=global_rank, role=server_args.disaggregation_mode
-        ), ExitStack() as on_startup_failure:
+        with (
+            startup_phase(
+                "scheduler.init", rank=global_rank, role=server_args.disaggregation_mode
+            ),
+            ExitStack() as on_startup_failure,
+        ):
             maybe_warm_cupti_for_graph_capture()
 
             model_config = load_model_config(
@@ -2106,9 +2109,14 @@ class HostBootstrap:
                 ),
                 require_remote_draft_probs=specs.require_remote_draft_probs,
                 ngram_context_len=ngram_context_len,
-                request_token_history=model_config.requires_request_token_history,
+                request_token_history=(
+                    model_config.requires_request_token_history
+                    or bool(envs.TOKENSPEED_TREE_SUFFIX_LENGTH.get())
+                ),
                 request_token_history_lookback=(
-                    resolve_history_seed_lookback(
+                    None
+                    if envs.TOKENSPEED_TREE_SUFFIX_LENGTH.get()
+                    else resolve_history_seed_lookback(
                         model_config.model_profile,
                         (
                             draft_model_config.model_profile

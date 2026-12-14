@@ -84,6 +84,7 @@ class RuntimeStates:
     #: snapshot in ``InputBuffers.fill_ngram_inputs`` followed by the accepted
     #: history commit. An explicit restore token also reseeds an unchanged slot.
     token_derived_slot_state: tuple[str, ...] = (
+        "proposal_history_ids",
         "request_token_history_ids",
         "draft_request_token_history_ids",
         "ngram_accepted_tokens",
@@ -105,6 +106,7 @@ class RuntimeStates:
         self.ngram_accepted_tokens: torch.Tensor | None = None
         self.ngram_needs_seed: torch.Tensor | None = None
         self.ngram_request_ids: list[str | None] = []
+        self.proposal_history_ids: torch.Tensor | None = None
         self.request_token_history_ids: torch.Tensor | None = None
         self.draft_request_token_history_ids: torch.Tensor | None = None
 
@@ -344,6 +346,14 @@ class RuntimeStates:
         )
         self.ngram_request_ids = [None] * pool_size
 
+    def init_proposal_history(self, capacity: int) -> None:
+        """Allocate an unshifted, token-derived history for suffix proposals only."""
+        if self.request_token_history_ids is not None:
+            raise ValueError("Tree suffixes require a separate proposal history")
+        self.proposal_history_ids = self.valid_cache_lengths.new_zeros(
+            (self.valid_cache_lengths.numel(), capacity)
+        )
+
     def init_request_token_history(self, capacity: int) -> None:
         """Allocate each slot's committed-token history row.
 
@@ -362,6 +372,8 @@ class RuntimeStates:
             )
         if capacity == 0:
             return
+        if self.proposal_history_ids is not None:
+            raise ValueError("Tree suffixes require a separate proposal history")
         pool_size = self.valid_cache_lengths.shape[0]
         self.request_token_history_ids = torch.zeros(
             (pool_size, capacity), dtype=torch.int32, device=self.device
@@ -385,8 +397,7 @@ class RuntimeStates:
         """
         if capacity <= 0:
             raise ValueError(
-                f"draft request token history capacity must be positive, got "
-                f"{capacity}"
+                f"draft request token history capacity must be positive, got {capacity}"
             )
         if self.draft_request_token_history_ids is not None:
             return
@@ -450,6 +461,13 @@ class RuntimeStates:
         written from its device slice on the current stream. Returns None.
         """
         history = self.request_token_history_ids
+        if self.proposal_history_ids is not None:
+            if any(
+                len(t) != n
+                for t, n in zip(seeds.tokens, seeds.prefix_lengths, strict=True)
+            ):
+                raise ValueError("Suffix lookup requires a complete committed prefix")
+            history = self.proposal_history_ids
         if history is None:
             raise RuntimeError("request token history is not enabled")
         pool_size, capacity = history.shape

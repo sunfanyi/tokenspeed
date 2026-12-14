@@ -845,6 +845,16 @@ class ModelExecutor:
                 if model_runner.model_config.requires_request_token_history
                 else 0
             )
+            if envs.TOKENSPEED_TREE_SUFFIX_LENGTH.get():
+                if (
+                    not config.spec_draft_tree
+                    or not 1 <= envs.TOKENSPEED_TREE_SUFFIX_LENGTH.get() <= 16
+                    or spec_num_tokens < 4
+                ):
+                    raise ValueError(
+                        "Suffix lookup needs a tree of at least 4 nodes and match length 1..16"
+                    )
+                self.runtime_states.init_proposal_history(config.physical_context_len)
             # Per row of a forward (sized like InputBuffers.max_bs), whether
             # the device ended its request, and with a complete decode state:
             # the control plane's word for publishing a request's state.

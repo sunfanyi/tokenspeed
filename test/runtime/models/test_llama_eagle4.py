@@ -152,6 +152,8 @@ def test_eagle4_candidate_head_scores_the_low_rank_top_candidates_exactly(
 ) -> None:
     """Candidates are the top rank-r scores; their logits are the exact LM head's;
     the draft top-k is the best of their softmax."""
+    monkeypatch.delenv("TOKENSPEED_TREE_PROPOSAL_POOL", raising=False)
+    monkeypatch.delenv("TOKENSPEED_TREE_SUFFIX_LENGTH", raising=False)
     num_candidates, vocab = 128, 256
     config = LlamaConfig(
         vocab_size=vocab,
@@ -211,9 +213,20 @@ def test_eagle4_candidate_head_scores_the_low_rank_top_candidates_exactly(
     torch.testing.assert_close(probs, top.values, rtol=0, atol=0)
     assert torch.equal(tokens, ids.gather(-1, top.indices))
     # A static EAGLE-4 tree ranks the same candidates by log-probability.
-    scores, tree_tokens = _static_tree_drafter(model, 4)._score_candidates(output)
+    drafter = _static_tree_drafter(model, 4)
+    scores, tree_tokens = drafter._tree_candidates(
+        output,
+        logits.shape[0],
+        torch.zeros(logits.shape[0], device="cuda", dtype=torch.int32),
+        0,
+    )
     assert torch.equal(tree_tokens.long(), tokens)
     torch.testing.assert_close(scores.exp(), probs, rtol=1e-5, atol=1e-6)
+
+    # A candidate column is local to its row. Never use its index as a token ID.
+    monkeypatch.setenv("TOKENSPEED_TREE_PROPOSAL_POOL", "8")
+    with pytest.raises(ValueError, match="full-vocabulary Sonic tree proposals"):
+        _static_tree_drafter(model, 4)
 
 
 # Toy sizes; the MoE's are the smallest the BF16 squared-ReLU expert kernels plan for.

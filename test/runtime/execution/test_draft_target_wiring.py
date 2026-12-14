@@ -64,7 +64,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa:
 from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     drafter_accept_lengths,
 )
-from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout  # noqa: E402
 from tokenspeed.runtime.models.kimi_k3 import (  # noqa: E402
     KimiK3ForConditionalGeneration,
 )
@@ -798,36 +798,69 @@ def test_multi_depth_mtp_refuses_draft_trees():
         Mtp.bind_tree(Mtp.__new__(Mtp), object())
 
 
-def test_eagle_tree_drafting_ranks_full_vocab_logits():
-    """A fused distributed argmax would leave each TP rank only its vocab shard."""
-    from tokenspeed.runtime.execution.tree_spec import TreeSpecConfig
-    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+def test_eagle_rejects_one_step_suffix_proposals(monkeypatch):
+    from test.runtime.drafter_prefill_graph_test_utils import make_eagle
 
-    drafter = mock.MagicMock(spec=Eagle)
-    drafter.draft_reads_token_history = False
-    drafter.dp_size = 1
-    drafter.device = torch.device("cpu")
-    drafter.hot_token_ids = None
-    drafter.input_buffers = SimpleNamespace(max_bs=2)
-    drafter.token_to_kv_pool = SimpleNamespace(
-        layer_num=1, head_num=1, head_dim=8, dtype=torch.bfloat16
+    monkeypatch.setenv("TOKENSPEED_TREE_PROPOSAL_POOL", "8")
+    monkeypatch.setenv("TOKENSPEED_TREE_SUFFIX_LENGTH", "6")
+    with pytest.raises(ValueError, match="at least two draft steps"):
+        make_eagle(spec_num_steps=1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_eagle_tree_drafting_ranks_full_vocab_logits(monkeypatch):
+    """Default proposals rank the full vocabulary, even with a fused argmax head."""
+    from test.runtime.drafter_prefill_graph_test_utils import (
+        VOCAB,
+        ToyDraftModel,
+        make_eagle,
     )
-    processor = SimpleNamespace(do_argmax=True, config=SimpleNamespace(vocab_size=50))
-    drafter.draft_model_runner = SimpleNamespace(
-        model=SimpleNamespace(logits_processor=processor)
+
+    from transformers import LlamaConfig
+
+    from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
     )
-    drafter.attn_backend = mock.MagicMock()
-    tree_spec = SimpleNamespace(config=TreeSpecConfig(topk=2, num_steps=3, num_nodes=6))
+    from tokenspeed.runtime.layers.logits_processor import (
+        LogitsProcessor,
+        LogitsProcessorOutput,
+    )
 
-    Eagle.bind_tree(drafter, tree_spec)
+    monkeypatch.delenv("TOKENSPEED_TREE_PROPOSAL_POOL", raising=False)
+    monkeypatch.delenv("TOKENSPEED_TREE_SUFFIX_LENGTH", raising=False)
 
-    assert processor.do_argmax is False
-    full = LogitsProcessorOutput(next_token_logits=torch.randn(2, 50, device="cuda"))
-    scores, tokens = Eagle._score_candidates(drafter, full)
-    assert scores.shape == tokens.shape == (2, 2)
-    shard = LogitsProcessorOutput(next_token_logits=torch.zeros(2, 25))
-    with pytest.raises(RuntimeError, match="ranks all 50 draft tokens"):
-        Eagle._score_candidates(drafter, shard)
+    class DraftModel(ToyDraftModel):
+        def __init__(self):
+            super().__init__("cuda")
+            self.logits_processor = LogitsProcessor(
+                LlamaConfig(vocab_size=VOCAB),
+                do_argmax=True,
+                dp_lm_head_tp=False,
+                attn_tp_size=1,
+            )
+
+    model = DraftModel()
+    drafter, _ = make_eagle(device="cuda", model=model, spec_num_steps=3, max_bs=2)
+    drafter.attn_backend = CacheGroupRouter(
+        None, is_draft=True, spec_num_tokens=1, device="cuda", consumed_group_ids=None
+    )
+    config = TreeSpecConfig(topk=2, num_steps=3, num_nodes=4)
+    drafter.bind_tree(TreeSpec(config, max_bs=2, device=drafter.device))
+    assert model.logits_processor.do_argmax is False
+    frontier = torch.tensor([10, 11], dtype=torch.int32, device="cuda")
+    for step, rows in ((0, 2), (1, 4)):
+        logits = torch.arange(VOCAB, device="cuda").float() / VOCAB
+        logits = torch.stack([logits.roll(i) for i in range(rows)])
+        expected = logits.log_softmax(dim=-1).topk(2)
+        scores, tokens = drafter._tree_candidates(
+            LogitsProcessorOutput(logits), 2, frontier, step
+        )
+        assert torch.equal(tokens.long(), expected.indices)
+        torch.testing.assert_close(scores, expected.values, rtol=1e-6, atol=1e-6)
+    shard = LogitsProcessorOutput(torch.zeros(2, VOCAB // 2, device="cuda"))
+    with pytest.raises(RuntimeError, match=f"ranks all {VOCAB} draft tokens"):
+        drafter._tree_candidates(shard, 2, frontier, 0)
 
 
 @pytest.mark.parametrize("drafter_class", [DFlash, DSpark])
