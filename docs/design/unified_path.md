@@ -2847,7 +2847,11 @@ Each rank computes the sparse attention queries and launches MegaMoE for
 its own new rows. Target and draft consume the ordinary shard inputs;
 the model gathers token IDs and positions once for chronological consumers.
 The model keeps hyperconnection and MLP activations on their row owners,
-restoring chronological order for PLE and the tensor-parallel GDN scan.
+restoring chronological order for the tensor-parallel GDN scan. PLE projects
+and gates the owned embeddings, then gathers the normalized convolution inputs
+in request order. Each rank computes only its local output rows while its
+convolution taps, final states and checkpoints read the full span. An empty
+rank also joins the gather and updates its replicated state.
 GDN sums the head projections and returns each owner's rows. The model
 returns the owned hidden rows to the logits processor. This layout also
 applies to partial chunks and packed requests; HC projections compute only

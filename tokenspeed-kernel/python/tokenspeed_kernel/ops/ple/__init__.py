@@ -403,6 +403,7 @@ def ple_conv_sequences(
     write_final: bool,
     weights_independent: bool,
     add_terms: tuple[torch.Tensor, ...] = (),
+    output_rows: torch.Tensor | None = None,
     windows: torch.Tensor | None = None,
     windows_block_rows: int = 0,
     scatter_windows: bool = False,
@@ -433,6 +434,9 @@ def ple_conv_sequences(
         add_terms: Up to two full-width addends folded into the epilogue, each
             applied in order with a round to the output dtype in between. Only
             the last dimension has to be dense.
+        output_rows: Optional prefill indices into the full convolution input.
+            Only the output and addends follow this local order. Lengths and
+            starts always address the full span, including on empty owners.
         windows: Destination for sliding state windows. ``None`` skips them.
         windows_block_rows: Rows per request in ``windows`` when scattering.
         compact_windows: Keep one channel vector per candidate in scattered
@@ -442,7 +446,7 @@ def ple_conv_sequences(
             rows.
 
     Returns:
-        A triple of the conv output shaped like ``values``, the trailing state
+        A triple of the conv output on the requested rows, the trailing state
         shaped ``[bs, channels, state_len]`` (zero rows if disabled), and the
         window tensor (an empty placeholder when ``windows`` is ``None``).
     """
@@ -454,7 +458,6 @@ def ple_conv_sequences(
     channels = values.shape[-1]
     initial_c = initial.contiguous()
     values_c = values.contiguous()
-    conv_output = torch.empty_like(values_c)
     # Row strides let strided addends feed the kernel without a contiguity
     # copy; only the last dim must be dense. Unused slots alias values_c,
     # which the ADD_* constexprs keep unread.
@@ -505,6 +508,15 @@ def ple_conv_sequences(
         )
     )
     block_t, block_c = (8, 128) if tiled else (1, 256)
+    if output_rows is None:
+        conv_output = torch.empty_like(values_c)
+    else:
+        if write_windows or tree_history is not None:
+            raise ValueError("PLE output row selection requires ordinary prefill")
+        req = req.index_select(0, output_rows)
+        col = col.index_select(0, output_rows)
+        total_tokens = output_rows.numel()
+        conv_output = values.new_empty((total_tokens, channels))
     use_pdl = pdl_enabled()
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     final_conv = values.new_empty(

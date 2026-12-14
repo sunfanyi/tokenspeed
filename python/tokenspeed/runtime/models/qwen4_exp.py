@@ -278,15 +278,16 @@ class _Qwen4ExpDecoderMixin:
             )
         hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
         if self.ple is not None:
-            # PLE's convolution and state checkpoints follow each request in time.
             plan = ctx.query_shard
-            if plan is not None:
-                hidden_states = gather_query_rows(
-                    hidden_states, plan, self.mapping.attn.qcp_group
+            if plan is None:
+                hidden_states = self.ple(hidden_states, input_ids, ctx)
+            else:
+                hidden_states = self.ple(
+                    hidden_states,
+                    input_ids,
+                    ctx,
+                    query_shard=QueryShardGather(plan, self.mapping.attn.qcp_group),
                 )
-            hidden_states = self.ple(hidden_states, input_ids, ctx)
-            if plan is not None:
-                hidden_states = hidden_states.index_select(0, plan.local_row_ids)
         mixed, residuals = self.attn_hyper_connection.mix(
             hidden_states, normalized=None
         )

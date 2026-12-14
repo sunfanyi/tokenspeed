@@ -308,3 +308,63 @@ def test_ple_checkpoint_writer_reuses_uploaded_positions_without_host_sync():
         layer._write_checkpoints(*write_args)
     finally:
         torch.cuda.set_sync_debug_mode(previous_sync_mode)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "lengths, degree, channels", [([1, 3, 2], 8, 128), ([3, 513, 7, 3581], 4, 1024)]
+)
+def test_ple_owned_rows_keep_global_taps_and_state(lengths, degree, channels):
+    """Check mixed owners, short histories, empty ranks and a partial tiled tail."""
+    from tokenspeed_kernel.ops.ple import ple_conv_sequences
+
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
+    torch.manual_seed(45)
+    device = torch.device("cuda")
+    req, col, lens, starts, _, total, bs = Qwen4ExpPLELayer._batch_indices(
+        lengths, device
+    )
+    values, gated, residual = torch.randn(
+        3, total, channels, device=device, dtype=torch.bfloat16
+    )
+    initial = torch.randn(bs, channels, 9, device=device, dtype=values.dtype)
+    weight = torch.randn(channels, 4, device=device, dtype=values.dtype)
+
+    def compute(rows=None):
+        terms = (gated, residual)
+        if rows is not None:
+            terms = tuple(term.index_select(0, rows) for term in terms)
+        return ple_conv_sequences(
+            values,
+            initial,
+            weight,
+            req,
+            col,
+            lens,
+            starts,
+            total_tokens=total,
+            batch_size=bs,
+            dilation=3,
+            kernel_size=4,
+            state_len=9,
+            write_final=True,
+            weights_independent=True,
+            compact_windows=False,
+            add_terms=terms,
+            output_rows=rows,
+        )
+
+    full, final, _ = compute()
+    for rank in range(degree):
+        plan = QueryShardPlan.from_forward(
+            total_tokens=total,
+            input_lengths=lengths,
+            size=degree,
+            rank=rank,
+            device=device,
+        )
+        rows = plan.local_row_ids
+        local, state, _ = compute(rows)
+        assert torch.equal(local, full.index_select(0, rows))
+        assert torch.equal(state, final)

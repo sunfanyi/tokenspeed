@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.ple import (
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
+from tokenspeed.runtime.distributed.comm_manager import gather_query_rows
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
@@ -69,6 +70,9 @@ from tokenspeed.runtime.layers.ple_lookup import (
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
 from tokenspeed.runtime.utils.host_sync import host_to_device
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 
 logger = get_colorful_logger(__name__)
 
@@ -693,12 +697,15 @@ class Qwen4ExpPLELayer(nn.Module):
         need_intermediate: bool = True,
         *,
         add_terms: tuple[torch.Tensor, ...] = (),
+        output_rows: torch.Tensor | None = None,
         windows_out: torch.Tensor | None = None,
         windows_block_rows: int = 0,
         tree_history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Short-conv over the flat batch.
 
+        With ``output_rows``, only the epilogue and output use local rows. Taps,
+        request boundaries and state windows still use chronological rows.
         ``add_terms`` are full-width ``[tokens, channels]`` tensors folded into
         the conv output in order, letting callers skip separate tensor adds.
         On GPU, ``windows_out`` receives the carried state and the compact
@@ -730,6 +737,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 need_intermediate,
                 starts=starts,
                 add_terms=add_terms,
+                output_rows=output_rows,
                 windows_out=windows_out,
                 windows_block_rows=windows_block_rows,
                 tree_history=tree_history,
@@ -744,6 +752,7 @@ class Qwen4ExpPLELayer(nn.Module):
             total,
             bs,
             add_terms=add_terms,
+            output_rows=output_rows,
         )
         if windows_out is not None:
             # The reference path has no kernel to scatter through, so it lands
@@ -765,6 +774,7 @@ class Qwen4ExpPLELayer(nn.Module):
         *,
         starts: torch.Tensor | None = None,
         add_terms: tuple[torch.Tensor, ...] = (),
+        output_rows: torch.Tensor | None = None,
         windows_out: torch.Tensor | None = None,
         windows_block_rows: int = 0,
         tree_history: torch.Tensor | None = None,
@@ -801,6 +811,7 @@ class Qwen4ExpPLELayer(nn.Module):
             write_final=windows_out is None,
             weights_independent=True,
             add_terms=add_terms,
+            output_rows=output_rows,
             windows=windows,
             windows_block_rows=windows_block_rows,
             scatter_windows=windows_out is not None,
@@ -820,6 +831,7 @@ class Qwen4ExpPLELayer(nn.Module):
         bs: int,
         *,
         add_terms: tuple[torch.Tensor, ...] = (),
+        output_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         device = values.device
         channels = self.hc_hidden_size
@@ -843,6 +855,8 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         conv = F.silu(conv)
         conv_output = conv[req, :, col]
+        if output_rows is not None:
+            conv_output = conv_output.index_select(0, output_rows)
         for term in add_terms:
             conv_output = conv_output + term
         if state_len:
@@ -1115,6 +1129,8 @@ class Qwen4ExpPLELayer(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor,
         ctx: ForwardContext,
+        *,
+        query_shard: QueryShardGather | None = None,
     ) -> torch.Tensor:
         """Hidden states updated with this layer's PLE contribution.
 
@@ -1156,12 +1172,36 @@ class Qwen4ExpPLELayer(nn.Module):
         context_scratch = plan.context_scratch
         conv_scratch = plan.conv_scratch
         scratch_stride = plan.scratch_stride
-        kv, _ = self.kv_proj(embeddings)
-        key, value = kv.split([self.hc_hidden_size, self.hidden_size], dim=-1)
-        if key.is_cuda:
-            gated, normalized = self._gate_and_norm_cuda(key, hidden_states, value)
+        # Only the normalized convolution inputs cross shard boundaries.
+        # Keep projection, gating and both residual addends on their owners.
+        output_rows = None
+        if query_shard is not None:
+            output_rows = query_shard.plan.local_row_ids
+            # SAIL's single-row BF16 projection rounds differently from GEMM.
+            # Duplicate a singleton only inside the projection of a multi-row
+            # span. All ranks still gather exactly the original row counts.
+            project_rows = (
+                output_rows.expand(2)
+                if total > 1 and output_rows.numel() == 1
+                else output_rows
+            )
+            embeddings = embeddings.index_select(0, project_rows)
+        if embeddings.shape[0]:
+            kv, _ = self.kv_proj(embeddings)
+            if kv.shape[0] > hidden_states.shape[0]:
+                kv = kv[: hidden_states.shape[0]]
+            key, value = kv.split([self.hc_hidden_size, self.hidden_size], dim=-1)
+            if key.is_cuda:
+                gated, normalized = self._gate_and_norm_cuda(key, hidden_states, value)
+            else:
+                gated, normalized = self._gate_and_norm_torch(key, hidden_states, value)
         else:
-            gated, normalized = self._gate_and_norm_torch(key, hidden_states, value)
+            gated = normalized = hidden_states
+        if query_shard is not None:
+            # Even an empty owner needs every request's final and checkpoint windows.
+            normalized = gather_query_rows(
+                normalized, query_shard.plan, query_shard.group
+            )
         conv_output, final_conv, _ = self._conv_sequences(
             normalized,
             initial_conv,
@@ -1169,6 +1209,7 @@ class Qwen4ExpPLELayer(nn.Module):
             plan.index,
             need_intermediate=verify,
             add_terms=(gated, hidden_states),
+            output_rows=output_rows,
             windows_out=conv_scratch,
             windows_block_rows=scratch_stride,
             tree_history=plan.tree_history,
