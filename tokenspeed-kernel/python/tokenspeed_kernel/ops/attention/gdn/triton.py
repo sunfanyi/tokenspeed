@@ -953,11 +953,13 @@ def _gdn_tree_verify_chunked_kernel(
     if USE_QK_L2NORM_IN_KERNEL:
         sq_q = tl.zeros([T_BLOCK], dtype=tl.float32)
         sq_k = tl.zeros([T_BLOCK], dtype=tl.float32)
-        for kc in tl.static_range(0, K, BK):
-            o_k = kc + tl.arange(0, BK)
-            mask_qk = valid[:, None] & (o_k < K)[None, :]
-            x_q = tl.load(p_q + o_k[None, :] * Q_STRIDES[3], mask=mask_qk, other=0)
-            x_k = tl.load(p_k + o_k[None, :] * K_STRIDES[3], mask=mask_qk, other=0)
+        # Preserve the original Q/K reduction order even for wider state tiles.
+        NORM_BK: tl.constexpr = 32 if BF16_DOT and BK > 32 else BK
+        for kc in tl.static_range(0, K, NORM_BK):
+            norm_k = kc + tl.arange(0, NORM_BK)
+            norm_mask = valid[:, None] & (norm_k < K)[None, :]
+            x_q = tl.load(p_q + norm_k[None, :] * Q_STRIDES[3], mask=norm_mask, other=0)
+            x_k = tl.load(p_k + norm_k[None, :] * K_STRIDES[3], mask=norm_mask, other=0)
             sq_q += tl.sum(x_q.to(tl.float32) * x_q.to(tl.float32), 1)
             sq_k += tl.sum(x_k.to(tl.float32) * x_k.to(tl.float32), 1)
         r_q = scale / tl.sqrt(sq_q + 1e-6)
@@ -1016,11 +1018,16 @@ def _gdn_tree_verify_chunked_kernel(
                 c_k,
                 mask=mask_qk & store_key,
             )
-    if RAW_DOT or BF16_DOT:
+    if RAW_DOT:
         kk = kk * r_k[:, None] * tl.reshape(r_k, (1, T_BLOCK))
         qk = qk * r_q[:, None] * tl.reshape(r_k, (1, T_BLOCK))
         kh = kh * r_k[:, None]
         qh = qh * r_q[:, None]
+    elif BF16_DOT:
+        kk *= r_k[:, None] * r_k[None, :]
+        qk *= r_q[:, None] * r_k[None, :]
+        kh *= r_k[:, None]
+        qh *= r_q[:, None]
 
     if HAS_RETAINED:
         qhT, khT = project_gdn_history(
@@ -1199,6 +1206,12 @@ def _launch_gdn_tree_verify_chunked(
     if fp32_tree and BV == 32 and B * narrow_programs <= current_platform().sm_count:
         BV = 16
 
+    bf16_tree = (
+        draft_tree
+        and current_platform().is_ppu
+        and q.dtype == initial_state.dtype == torch.bfloat16
+    )
+
     def state_stages(tile_v: int) -> int:
         # Keep the original pipeline for shards that fit one wave at
         # BV16, including their wider graph buckets and warmup launches.
@@ -1238,6 +1251,14 @@ def _launch_gdn_tree_verify_chunked(
         BV = min(value_tile, _TREE_VERIFY_BF16_STATE_BV)
         if BV >= 32 and triton.cdiv(V, BV) * B * HV <= current_platform().sm_count:
             BV //= 2
+
+    def block_k(tile_v: int) -> int:
+        if raw_dot:
+            return key_tile
+        # Keep up to 4096 BF16 state elements per CTA on sparse PPU grids.
+        limit = 128 if bf16_tree and tile_v <= 32 else 64 if amd_32 else 32
+        return min(key_tile, limit)
+
     arguments = dict(
         A_log=A_log,
         a=a,
@@ -1269,8 +1290,7 @@ def _launch_gdn_tree_verify_chunked(
         HV=HV,
         K=K,
         V=V,
-        # Half as many K steps, in the same K order for every V tile.
-        BK=key_tile if raw_dot else max(16, min(key_tile, 64 if amd_32 else 32)),
+        BK=block_k(BV),
         BV=BV,
         STATE_STAGES=state_stages(BV),
         T_BLOCK=T_BLOCK,
@@ -1281,9 +1301,7 @@ def _launch_gdn_tree_verify_chunked(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
         # Three TF32 products per FP32 one keep FP32 accuracy on tensor cores.
         DOT_PRECISION="tf32x3" if current_platform().is_nvidia else "ieee",
-        BF16_DOT=draft_tree
-        and current_platform().is_ppu
-        and q.dtype == initial_state.dtype == torch.bfloat16,
+        BF16_DOT=bf16_tree,
         Q_STRIDES=q.stride(),
         K_STRIDES=k.stride(),
         V_STRIDES=v.stride(),
@@ -1313,10 +1331,17 @@ def _launch_gdn_tree_verify_chunked(
         if narrow_wave:
             tiles.add(16)
         for tile in sorted(tiles):
-            _gdn_tree_verify_chunked_kernel.warmup(
-                **{**arguments, "BV": tile, "STATE_STAGES": state_stages(tile)},
+            compiled = _gdn_tree_verify_chunked_kernel.warmup(
+                **{
+                    **arguments,
+                    "BV": tile,
+                    "BK": block_k(tile),
+                    "STATE_STAGES": state_stages(tile),
+                },
                 grid=(triton.cdiv(V, tile), B * HV),
             )
+            if bf16_tree and compiled is not None:
+                compiled._init_handles()
     if not compile_only:
         _gdn_tree_verify_chunked_kernel[(triton.cdiv(V, BV), B * HV)](**arguments)
     return o

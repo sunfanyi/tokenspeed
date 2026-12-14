@@ -327,6 +327,12 @@ tolerances do not establish equivalent generated sequences or model quality.
 
 ## PPU tree verification
 
+For BF16 draft trees with BF16 state, the Triton verifier reads up to 128
+key elements per state tile when the value tile has at most 32 columns.
+Q/K normalization still sums in groups of at most 32 so that splitting a
+batch across launch sizes preserves the reduction order. Warmup prepares
+the key width paired with each reachable value tile before graph capture.
+
 For chunked tree verification with BF16 inputs and FP32 state, use
 16-column V tiles when the expanded grid fits within one program per
 compute unit. Keep four warps per program for the original reduction
