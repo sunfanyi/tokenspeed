@@ -41,25 +41,33 @@ pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires 
 
 
 @pytest.mark.parametrize(
-    ("normalize", "large_offset", "vheads", "state_scale"),
-    [(True, False, 4, 1.0), (True, False, 32, 32.0), (False, True, 4, 1.0)],
+    ("tokens", "normalize", "large_offset", "vheads", "state_scale"),
+    [(t, True, False, 4, 1.0) for t in range(2, 9)]
+    + [
+        (4, True, False, 32, 32.0),
+        (4, False, True, 4, 1.0),
+        (6, True, False, 32, 32.0),
+        (8, False, False, 4, 1.0),
+    ],
 )
-def test_deferred_gdn_state_and_outputs(normalize, large_offset, vheads, state_scale):
+def test_deferred_gdn_state_and_outputs(
+    tokens, normalize, large_offset, vheads, state_scale
+):
     # Include all accepted lengths, an already committed row, and a stale page.
-    batch, capacity, heads, dim = 7, 9, 2, 128
+    batch, capacity, heads, dim = tokens + 3, tokens + 5, 2, 128
     rng = torch.Generator(device="cuda").manual_seed(173)
 
     def rand(*shape):
         return (torch.randn(shape, device="cuda", generator=rng) * 0.125).bfloat16()
 
     def window():
-        q, k = [rand(batch, 4, heads, dim * 2)[..., ::2] for _ in range(2)]
+        q, k = [rand(batch, tokens, heads, dim * 2)[..., ::2] for _ in range(2)]
         return (
             q,
             k,
-            rand(batch, 4, vheads, dim),
-            rand(batch, 4, vheads),
-            rand(batch, 4, vheads),
+            rand(batch, tokens, vheads, dim),
+            rand(batch, tokens, vheads),
+            rand(batch, tokens, vheads),
         )
 
     log_a, dt_bias = (rand(vheads).float() for _ in range(2))
@@ -74,16 +82,16 @@ def test_deferred_gdn_state_and_outputs(normalize, large_offset, vheads, state_s
     q, k, v, a, b = window()
     width = (heads + vheads) * dim + 2 * vheads
     payload = torch.zeros(
-        2, 2, capacity * 4, width, device="cuda", dtype=torch.bfloat16
+        2, 2, capacity * tokens, width, device="cuda", dtype=torch.bfloat16
     )
     steps = torch.zeros(2, capacity, device="cuda", dtype=torch.int32)
     saved_pages = torch.full((2, 2, capacity), -1, device="cuda", dtype=torch.int32)
     for bank, (_, pk, pv, pa, pb) in enumerate(old):
-        shape = (batch * 4, -1)
-        payload[bank, 1, : batch * 4] = torch.cat(
+        shape = (batch * tokens, -1)
+        payload[bank, 1, : batch * tokens] = torch.cat(
             [t.reshape(shape) for t in (pk, pv, pa, pb)], -1
         )
-        steps[bank, :batch] = (torch.arange(batch, device="cuda") + bank) % 5
+        steps[bank, :batch] = (torch.arange(batch, device="cuda") + bank) % (tokens + 1)
         saved_pages[bank, 1, :batch] = pages
         saved_pages[bank, 1, batch - 1] = -1
     rows = torch.arange(batch - 1, -1, -1, device="cuda", dtype=torch.int32)

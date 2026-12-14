@@ -1006,7 +1006,7 @@ class GdnPendingReplay:
     current batch's accepted lengths. Its ``rows`` already match the live pages
     across all layers. Unmatched requests carry a negative row and zero length.
     ``write_bank`` is a device scalar selecting the current payload destination.
-    Only BF16, K=V=128, four-token chains with in-place state are supported.
+    Only BF16, K=V=128 chains with in-place state are supported.
     """
 
     payload: torch.Tensor
@@ -1165,14 +1165,14 @@ def _validate_pending_replay(pending, q, k, v, a, b, state, indices) -> None:
     vheads = v.shape[2]
     width = heads * dim + vheads * v.shape[-1] + 2 * vheads
     payload = pending.payload
-    if payload.ndim != 4 or pending.steps.ndim != 2:
+    if payload.ndim != 4 or pending.steps.ndim != 2 or pending.pages.ndim != 3:
         raise ValueError(
             "pending replay needs banked payloads and accepted-length rows"
         )
-    capacity = payload.shape[2] // 4
+    capacity = pending.pages.shape[2]
     layers = payload.shape[1]
     if (
-        tokens != 4
+        tokens < 2
         or dim != 128
         or v.shape[-1] != 128
         or heads < 1
@@ -1180,21 +1180,21 @@ def _validate_pending_replay(pending, q, k, v, a, b, state, indices) -> None:
         or vheads % heads
         or batch > capacity
         or not 0 <= pending.layer < layers
-        or payload.shape != (2, layers, capacity * 4, width)
+        or payload.shape != (2, layers, capacity * tokens, width)
         or pending.steps.shape not in ((2, capacity), (1, batch))
         or pending.pages.shape != (2, layers, capacity)
         or pending.rows.shape != (batch,)
         or pending.write_bank.shape != (1,)
         or k.shape != q.shape
         or v.shape[:2] != q.shape[:2]
-        or a.shape != (batch, 4, vheads)
+        or a.shape != (batch, tokens, vheads)
         or b.shape != a.shape
         or state.ndim != 4
         or state.shape[1:] != (vheads, 128, 128)
         or indices.shape != (batch,)
     ):
         raise ValueError(
-            "pending replay requires matching batch banks and BF16 H/HV K128/V128 T4 geometry"
+            "pending replay requires matching batch banks and BF16 H/HV K128/V128 geometry"
         )
     for tensor in (payload, q, k, v, state):
         if tensor.dtype != torch.bfloat16 or tensor.device != q.device:
@@ -1223,10 +1223,11 @@ def gdn_pending_replay_supported(
     state_dtype: torch.dtype,
     num_householder: int,
     decay_lower_bound: float | None,
+    verify_width: int,
 ) -> bool:
-    """Return registry support for activation/state dtypes and (H, HV, K, V).
+    """Return registry support for a chain width, dtypes and (H, HV, K, V).
 
-    The contract is output-only four-token chain verify with in-place BF16
+    The contract is output-only chain verify with in-place BF16
     state. No payloads are allocated or device data read by this query.
     """
     _validate_gdp_params(num_householder, decay_lower_bound)
@@ -1256,7 +1257,7 @@ def gdn_pending_replay_supported(
             traits={
                 "head_dim": 128,
                 "value_head_dim": 128,
-                "verify_tokens": 4,
+                "verify_tokens": verify_width,
                 "num_householder": 1,
                 "decay_lower_bound": False,
                 "output_only": True,

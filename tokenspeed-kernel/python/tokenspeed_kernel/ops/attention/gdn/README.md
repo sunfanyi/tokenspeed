@@ -446,11 +446,12 @@ per-tile kernel bitwise.
 
 ## Deferred accepted-prefix replay
 
-On supported NVIDIA BF16 K128/V128 four-token chains, the next verify
-can replay the previous accepted prefix while it reads the recurrent
-state. The kernel writes the accepted state as BF16 and uses its FP32
-value for the current outputs. This can differ from rounding the state
-before a separate WY call.
+For BF16 K128/V128 chains, the next verification step can replay the
+previous accepted prefix while reading the recurrent state. The kernel
+registry determines which implementations are available on the device.
+
+- Triton (`triton_gdn_deferred_mtp`) supports verification widths of 2–8 tokens.
+- CuTe DSL (`cute_dsl_gdn_deferred_mtp`) supports a verification width of 4 tokens.
 
 Pass `pending_replay` explicitly to `gdn_decode_mtp`. The descriptor
 references two batch payload banks, their accepted counts and page
@@ -465,9 +466,16 @@ It verifies ownership before selecting the bank rows to write back or
 invalidating replay for a discarded request. The replay kernels use the
 selected row counts on device, so an empty selection does no State I/O.
 
-On PPU, a four-token verify reuses the triangular solve across value tiles
-in the same CTA. Small grids split each head across four CTAs. Both layouts
-warm at startup and commit the accepted prefix in the same kernel launch.
+The Triton kernel reuses a triangular solve across value tiles in the
+same CTA. Each solve covers at most sixteen updates. For chains of up
+to five tokens, the old keys, new keys and queries share one product.
+Longer chains project queries separately on the same state
+tile. Small grids split each head across four CTAs. Both grid layouts warm
+at startup and commit the accepted prefix in the same kernel launch.
+
+The CuTe DSL kernel writes the accepted state as BF16 and uses its FP32
+value for the current outputs. This can differ from rounding the state
+before a separate WY call.
 
 The banked WY kernel uses V32 tiles. It splits the tiles across CTAs for
 small batches and streams them through three shared-memory stages per CTA

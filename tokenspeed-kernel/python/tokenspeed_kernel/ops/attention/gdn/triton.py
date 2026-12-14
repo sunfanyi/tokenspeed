@@ -1612,7 +1612,7 @@ def triton_gdn_decode_mtp_retained(
     traits={
         "head_dim": frozenset({128}),
         "value_head_dim": frozenset({128}),
-        "verify_tokens": frozenset({4}),
+        "verify_tokens": frozenset(range(2, 9)),
         "num_householder": frozenset({1}),
         "decay_lower_bound": frozenset({False}),
         "output_only": frozenset({True}),
@@ -1636,8 +1636,6 @@ def triton_gdn_deferred_mtp(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
-    num_householder: int,
-    decay_lower_bound: float | None,
     scale: float | None,
     disable_state_update: bool,
     use_qk_l2norm: bool,
@@ -1647,8 +1645,14 @@ def triton_gdn_deferred_mtp(
     tree_ancestors: torch.Tensor | None,
     replay_payload: torch.Tensor | None,
     pending_replay,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> torch.Tensor:
-    """Replay the accepted prefix into its live page while verifying the next T4 chain."""
+    """Replay the accepted prefix into its live page while verifying the next chain."""
+    if num_householder != 1 or decay_lower_bound is not None:
+        raise ValueError(
+            "deferred replay requires num_householder=1 and decay_lower_bound=None"
+        )
     if not disable_state_update or any(
         x is not None
         for x in (

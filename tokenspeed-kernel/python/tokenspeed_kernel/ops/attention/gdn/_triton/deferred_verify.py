@@ -18,12 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Fuse accepted-prefix replay with the next four-token GDN verify.
+"""Fuse accepted-prefix replay with a chain verify sharing one state read.
 
-The recurrent tile is read once. Eight updates (previous accepted tokens and
-current candidates) form a triangular system. Positions 0..3 are the old keys,
-4..7 the new keys and 8..11 the new queries. The remaining columns pad the
-tensor-core products. Only the accepted prefix is stored in the state pool.
+The triangular solve uses T previous keys and T new keys. Up to T=5, pack
+the T queries into spare columns as well. For longer windows reuse the state
+tile for a separate query product, keeping both coefficient axes at 16.
+Only the accepted prefix is stored in the state pool.
 """
 
 from tokenspeed_kernel._triton import tl, triton
@@ -65,6 +65,7 @@ def gdn_deferred_verify_kernel(
     H: tl.constexpr,
     HV: tl.constexpr,
     D: tl.constexpr,
+    T: tl.constexpr,
     BV: tl.constexpr,
     PREPARED_LENGTHS: tl.constexpr,
     NORMALIZE: tl.constexpr,
@@ -75,7 +76,11 @@ def gdn_deferred_verify_kernel(
     h = hv // (HV // H)
     keys = tl.arange(0, D)
     cols = tl.arange(0, 16)
-    tok = cols % 4
+    tl.static_assert(2 * T <= 16)
+    Q_START: tl.constexpr = 2 * T if 3 * T <= 16 else T
+    tok = cols % T
+    is_new = (cols >= T) & (cols < 2 * T)
+    is_query = (cols >= Q_START) & (cols < Q_START + T)
     page = tl.load(indices + row * index_stride).to(tl.int64)
     capacity64 = capacity.to(tl.int64)
     code = tl.load(pending_rows + row).to(tl.int64)
@@ -94,9 +99,9 @@ def gdn_deferred_verify_kernel(
             mask=(page > 0) & (old_page == page) & valid_code,
             other=0,
         )
-    count = tl.maximum(0, tl.minimum(4, count))
+    count = tl.maximum(0, tl.minimum(T, count))
     width: tl.constexpr = (H + HV) * D + 2 * HV
-    base = payload + bank * payload_bank_stride + old_row * 4 * width
+    base = payload + bank * payload_bank_stride + old_row * T * width
     prev_k = tl.load(
         base + tok[:, None] * width + h * D + keys[None, :],
         mask=cols[:, None] < count,
@@ -108,7 +113,7 @@ def gdn_deferred_verify_kernel(
         + tok[:, None] * k_strides[1]
         + h * k_strides[2]
         + keys[None, :] * k_strides[3],
-        mask=(cols[:, None] >= 4) & (cols[:, None] < 8),
+        mask=is_new[:, None],
         other=0,
     )
     cq = tl.load(
@@ -117,15 +122,29 @@ def gdn_deferred_verify_kernel(
         + tok[:, None] * q_strides[1]
         + h * q_strides[2]
         + keys[None, :] * q_strides[3],
-        mask=(cols[:, None] >= 8) & (cols[:, None] < 12),
+        mask=is_query[:, None],
         other=0,
     )
-    basis = tl.where(cols[:, None] < 4, prev_k, tl.where(cols[:, None] < 8, ck, cq))
-    factor = tl.where((cols >= 8) & (cols < 12), scale, 1.0)
+    if 3 * T <= 16:
+        basis = tl.where(cols[:, None] < T, prev_k, tl.where(is_new[:, None], ck, cq))
+        factor = tl.where(is_query, scale, 1.0)
+    else:
+        basis = tl.where(cols[:, None] < T, prev_k, ck)
+        factor = tl.full((16,), 1.0, tl.float32)
     if NORMALIZE:
         f = basis.to(tl.float32)
         factor *= tl.rsqrt(tl.sum(f * f, 1) + 1e-6)
     gram = tl.dot(basis, tl.trans(basis)) * factor[:, None] * factor[None, :]
+    if 3 * T <= 16:
+        query_gram = gram
+    else:
+        query_factor = tl.full((16,), 1.0, tl.float32) * scale
+        if NORMALIZE:
+            qf = cq.to(tl.float32)
+            query_factor *= tl.rsqrt(tl.sum(qf * qf, 1) + 1e-6)
+        query_gram = (
+            tl.dot(cq, tl.trans(basis)) * query_factor[:, None] * factor[None, :]
+        )
     # Rejected prefix rows act as identity updates (decay one, beta zero).
     old_gates = base + (H + HV) * D + hv
     old_a = tl.load(old_gates + tok * width, mask=cols < count, other=0).to(tl.float32)
@@ -134,16 +153,16 @@ def gdn_deferred_verify_kernel(
     )
     now_a = tl.load(
         A + row * a_strides[0] + tok * a_strides[1] + hv * a_strides[2],
-        mask=(cols >= 4) & (cols < 8),
+        mask=is_new,
         other=0,
     ).to(tl.float32)
     now_b = tl.load(
         B + row * b_strides[0] + tok * b_strides[1] + hv * b_strides[2],
-        mask=(cols >= 4) & (cols < 8),
+        mask=is_new,
         other=0,
     ).to(tl.float32)
-    active = (cols < count) | ((cols >= 4) & (cols < 8))
-    gate_input = tl.where(cols < 4, old_a, now_a) + tl.load(
+    active = (cols < count) | is_new
+    gate_input = tl.where(cols < T, old_a, now_a) + tl.load(
         dt_bias + hv * bias_stride
     ).to(tl.float32)
     logd = tl.where(
@@ -152,42 +171,40 @@ def gdn_deferred_verify_kernel(
         * tl.where(gate_input > 20.0, gate_input, tl.log(1.0 + tl.exp(gate_input))),
         0.0,
     )
-    beta = tl.where(active, tl.sigmoid(tl.where(cols < 4, old_b, now_b)), 0.0)
-    # Rows 0..7 address keys; 8..11 are the four current queries.
-    target = tl.where(cols < 8, cols, cols - 4)
+    beta = tl.where(active, tl.sigmoid(tl.where(cols < T, old_b, now_b)), 0.0)
+    # Query i sees the accepted prefix and current updates through i.
+    target = tl.where(is_query, cols - Q_START + T, cols)
     segment = tl.zeros((16, 16), tl.float32)
     prefix = tl.zeros((16,), tl.float32)
-    for j in tl.static_range(8):
+    for j in tl.static_range(2 * T):
         g = tl.sum(tl.where(cols == j, logd, 0.0), 0)
         segment += tl.where((target[:, None] >= j) & (cols[None, :] < j), g, 0.0)
         prefix += tl.where(target >= j, g, 0.0)
     decay = tl.exp(segment)
     base_decay = tl.exp(prefix)
-    d_old = tl.exp(tl.sum(tl.where(cols < 4, logd, 0.0), 0))
-    after_old = tl.sum(tl.where(cols[:, None] == 3, decay, 0.0), 0)
+    d_old = tl.exp(tl.sum(tl.where(cols < T, logd, 0.0), 0))
+    after_old = tl.sum(tl.where(cols[:, None] == T - 1, decay, 0.0), 0)
     eye = cols[:, None] == cols[None, :]
-    # For each value channel, the eight token updates satisfy
+    # For each value channel, the 2T token updates satisfy
     # (I + M) u = beta * (v - prefix_decay * initial_state @ key).
     m = tl.where(
-        (cols[:, None] < 8) & (cols[:, None] > cols[None, :]),
+        (cols[:, None] < 2 * T) & (cols[:, None] > cols[None, :]),
         beta[:, None] * decay * gram,
         0.0,
     )
     select = tl.where(
-        (cols[:, None] < 4) & eye,
+        (cols[:, None] < T) & eye,
         after_old[:, None],
         tl.where(
-            (cols[:, None] >= 8)
-            & (cols[:, None] < 12)
-            & (target[:, None] >= cols[None, :]),
-            decay * gram,
+            is_query[:, None] & (target[:, None] >= cols[None, :]),
+            decay * query_gram,
             0.0,
         ),
     )
-    # Back substitution over the eight possible updates.
+    # Back substitution over the old and current keys.
     coef = select
-    for n in tl.static_range(7):
-        j = 7 - n
+    for n in tl.static_range(2 * T - 1):
+        j = 2 * T - 1 - n
         col_j = tl.sum(tl.where(cols[None, :] == j, coef, 0.0), 1)
         row_j = tl.sum(tl.where(cols[:, None] == j, m, 0.0), 0)
         coef -= col_j[:, None] * row_j[None, :]
@@ -205,6 +222,10 @@ def gdn_deferred_verify_kernel(
         )
         state = tl.load(pool, mask=page >= 0, other=0)
         products = tl.dot(state, tl.trans(basis)) * factor[None, :]
+        if 3 * T <= 16:
+            query_products = products
+        else:
+            query_products = tl.dot(state, tl.trans(cq)) * query_factor[None, :]
         prev_v = tl.load(
             base + tok[None, :] * width + (H + hv) * D + values[:, None],
             mask=cols[None, :] < count,
@@ -216,14 +237,14 @@ def gdn_deferred_verify_kernel(
             + tok[None, :] * v_strides[1]
             + hv * v_strides[2]
             + values[:, None] * v_strides[3],
-            mask=(cols[None, :] >= 4) & (cols[None, :] < 8),
+            mask=is_new[None, :],
             other=0,
         )
         delta = (
-            tl.where(cols[None, :] < 4, prev_v, now_v).to(tl.float32)
+            tl.where(cols[None, :] < T, prev_v, now_v).to(tl.float32)
             - products * base_decay[None, :]
         )
-        # First four columns reconstruct the accepted state. Query columns give
+        # First T columns reconstruct the accepted state. Query columns give
         # the current outputs without rounding that state or rereading its page.
         delta_hi = delta.to(tl.bfloat16)
         delta_lo = (delta - delta_hi.to(tl.float32)).to(tl.bfloat16)
@@ -231,12 +252,12 @@ def gdn_deferred_verify_kernel(
             delta_lo, tl.trans(coef_hi)
         )
         terms = tl.dot(delta_hi, tl.trans(coef_hi)) + residual
-        out = terms + products * base_decay[None, :]
-        out_ptr = output + ((row * 4 + tok[None, :]) * HV + hv) * D + values[:, None]
-        tl.store(out_ptr, out, mask=(cols[None, :] >= 8) & (cols[None, :] < 12))
+        out = terms + query_products * base_decay[None, :]
+        out_ptr = output + ((row * T + tok[None, :]) * HV + hv) * D + values[:, None]
+        tl.store(out_ptr, out, mask=is_query[None, :])
         if count > 0:
             # Keep both halves of the FP32 update when multiplying with BF16 keys.
-            update = tl.where(cols[None, :] < 4, terms * factor[None, :], 0.0)
+            update = tl.where(cols[None, :] < T, terms * factor[None, :], 0.0)
             hi = update.to(tl.bfloat16)
             lo = (update - hi.to(tl.float32)).to(tl.bfloat16)
             h_new = d_old * state.to(tl.float32) + tl.dot(hi, basis) + tl.dot(lo, basis)
@@ -300,6 +321,7 @@ def launch_gdn_deferred_verify(
         heads,
         vheads,
         dim,
+        tokens,
         bv,
         pending.steps.shape[0] == 1,
         use_qk_l2norm,
@@ -314,7 +336,11 @@ def launch_gdn_deferred_verify(
     if is_warming_up():
         for group in (split_tiles, head_tiles):
             grid = (head_tiles // group, vheads, batch)
-            gdn_deferred_verify_kernel.warmup(*args, group, grid=grid, num_warps=1)
+            compiled = gdn_deferred_verify_kernel.warmup(
+                *args, group, grid=grid, num_warps=1
+            )
+            if compiled is not None:
+                compiled._init_handles()
     grid = (head_tiles // tiles, vheads, batch)
     gdn_deferred_verify_kernel[grid](*args, tiles, num_warps=1)
     return out

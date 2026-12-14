@@ -6507,7 +6507,8 @@ class ServerArgs:
             "--enable-deferred-gdn-state",
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
-            help="Defer accepted GDN recurrent replay by one round (BF16 T4 chains) "
+            help="Defer accepted GDN replay to the next verify step "
+            "(BF16 chains, NVIDIA T4 or PPU T2 through T8) "
             "when --linear-attn-history-capacity is omitted.",
         )
         parser.add_argument(
