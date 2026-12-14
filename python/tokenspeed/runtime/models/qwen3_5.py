@@ -31,7 +31,7 @@ import torch.nn as nn
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 from tokenspeed_kernel.ops.gemm.cublaslt import warmup_gdn_projection
-from tokenspeed_kernel.ops.quantization import try_output_fp8_quant_pack
+from tokenspeed_kernel.ops.quantization import quantize_fp8, try_output_fp8_quant_pack
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from typing_extensions import override
@@ -47,6 +47,7 @@ from tokenspeed.runtime.configs.utils import get_rope_parameters
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
 # Layers - Attention
 from tokenspeed.runtime.layers.attention.linear.layernorm_gated import (
@@ -54,6 +55,7 @@ from tokenspeed.runtime.layers.attention.linear.layernorm_gated import (
 )
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
+from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LinearMethod
 
 # Layers - Others
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
@@ -571,8 +573,28 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         proj = self.in_proj_qkvz if self._split_in_proj else self.in_proj_qkvzba
         return proj.quant_method.static_fp8_input_scale(proj)
 
+    def indexed_projection_rows(
+        self, plan: QueryShardPlan, dtype: torch.dtype
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return the input and output permutations this GDN can fuse into FP8 quantization."""
+        if not self._split_in_proj or not current_platform().is_ppu:
+            return None, None
+        input_rows = output_rows = None
+        if isinstance(self.in_proj_qkvz.quant_method, W8A8Fp8LinearMethod):
+            input_rows = plan.gather_to_span
+        # RowParallelLinear returns BF16 for prequantized input.
+        if dtype == torch.bfloat16 and isinstance(
+            self.out_proj.quant_method, W8A8Fp8LinearMethod
+        ):
+            output_rows = plan.projection_rows
+        return input_rows, output_rows
+
     def _forward_input_proj(
-        self, hidden_states: torch.Tensor, hidden_fp8: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor,
+        hidden_fp8: torch.Tensor | None,
+        *,
+        input_rows: torch.Tensor | None = None,
     ):
         projection_input = hidden_states if hidden_fp8 is None else hidden_fp8
         if self._split_in_proj:
@@ -585,7 +607,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         torch.cuda.current_stream(hidden_states.device)
                     )
                     projected_states_ba, _ = self.in_proj_ba(hidden_states)
-                projected_states_qkvz, _ = self.in_proj_qkvz(projection_input)
+                    if input_rows is not None:
+                        projected_states_ba = projected_states_ba.index_select(
+                            0, input_rows
+                        )
+                if input_rows is None:
+                    projected_states_qkvz, _ = self.in_proj_qkvz(projection_input)
+                else:
+                    # Restore scan order while quantizing, alongside the BA gather.
+                    codes, scales = quantize_fp8(
+                        projection_input,
+                        granularity="token",
+                        row_indices=input_rows,
+                        enable_pdl=pdl_enabled(),
+                    )
+                    projected_states_qkvz, _ = self.in_proj_qkvz(
+                        codes, scales, projection_input.dtype
+                    )
             # BA is allocated on aux but consumed on main after the join.
             projected_states_ba.record_stream(main_stream)
             return projected_states_qkvz, projected_states_ba
@@ -607,11 +645,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
+        *,
+        input_rows: torch.Tensor | None = None,
+        output_rows: torch.Tensor | None = None,
     ):
         seq_len, _ = hidden_states.shape
 
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
-            hidden_states, hidden_fp8
+            hidden_states, hidden_fp8, input_rows=input_rows
         )
 
         if self.num_v_heads % self.num_k_heads == 0 and not getattr(
@@ -677,9 +718,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         core_attn_out = core_attn_out.reshape(seq_len, -1)
-        if output_norm is not None:
-            output, _ = self.out_proj(core_attn_out)
-            return output
         if packs_fp8_output:
             packed = try_output_fp8_quant_pack(
                 core_attn_out,
@@ -694,9 +732,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 codes, scales = packed
                 output, _ = self.out_proj(codes, scale=scales)
                 return output
-        core_attn_out = self.norm(core_attn_out, z)
-        output, _ = self.out_proj(core_attn_out)
-        return output
+        if output_norm is None:
+            core_attn_out = self.norm(core_attn_out, z)
+        if output_rows is not None:
+            codes, scales = quantize_fp8(
+                core_attn_out,
+                granularity="token",
+                row_indices=output_rows,
+                enable_pdl=pdl_enabled(),
+            )
+            return self.out_proj(codes, scale=scales)[0]
+        return self.out_proj(core_attn_out)[0]
 
 
 def _qwen3_5_uses_sparse_moe(config: Qwen3_5TextConfig) -> bool:

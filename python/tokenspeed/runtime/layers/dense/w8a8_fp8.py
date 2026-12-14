@@ -38,6 +38,8 @@ def w8a8_fp8_per_channel_mm(
     weight_kn: torch.Tensor,
     weight_scale: torch.Tensor,
     out_dtype: torch.dtype,
+    *,
+    token_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """FP8 GEMM with dynamic per-token activations and per-channel weights.
 
@@ -47,10 +49,11 @@ def w8a8_fp8_per_channel_mm(
     "Per-token/per-channel FP8").
 
     Args:
-        x: ``[M, K]`` 16-bit activations.
+        x: ``[M, K]`` 16-bit activations or FP8 codes with ``token_scales``.
         weight_kn: ``[K, N]`` FP8 E4M3 weight (a transposed ``[N, K]`` view).
         weight_scale: FP32 ``[N, 1]`` per-output-channel dequant scales.
         out_dtype: Output dtype.
+        token_scales: FP32 ``[M, 1]`` scales if the producer quantized the rows.
 
     Returns:
         ``[M, N]`` output in ``out_dtype``.
@@ -58,6 +61,7 @@ def w8a8_fp8_per_channel_mm(
     return mm(
         x,
         weight_kn,
+        A_scales=token_scales,
         B_scales=weight_scale,
         out_dtype=out_dtype,
         quant="fp8",
@@ -136,6 +140,8 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
+        token_scales: torch.Tensor | None = None,
+        output_dtype: torch.dtype | None = None,
     ):
         input = x
         weight = layer.weight
@@ -145,7 +151,13 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
         input_2d = input.view(-1, input.shape[-1])
         output_shape = [*input.shape[:-1], weight.shape[1]]
 
-        output = w8a8_fp8_per_channel_mm(input_2d, weight, weight_scale, input.dtype)
+        output = w8a8_fp8_per_channel_mm(
+            input_2d,
+            weight,
+            weight_scale,
+            output_dtype or input.dtype,
+            token_scales=token_scales,
+        )
         if bias is not None:
             output = output + bias
         return output.view(*output_shape)

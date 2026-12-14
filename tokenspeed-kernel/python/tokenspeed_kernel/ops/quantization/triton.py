@@ -280,9 +280,10 @@ def dequantize_unscaled_fp8(
     return (value * channel_scales.reshape(1, -1)).to(raw.dtype)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["row_indices"])
 def _fp8_token_quantize_kernel(
     x_ptr,
+    row_indices,
     q_ptr,
     scale_ptr,
     K,
@@ -296,7 +297,10 @@ def _fp8_token_quantize_kernel(
     mask = cols < K
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
+    src = row
+    if row_indices is not None:
+        src = tl.load(row_indices + row).to(tl.int64)
+    x = tl.load(x_ptr + src * x_row_stride + cols, mask=mask, other=0.0)
     x = x.to(tl.float32)
     amax = tl.max(tl.abs(x), axis=0)
     codes = fp8_quantize_by_multiplier(x, fp8_token_multiplier(amax))
@@ -307,18 +311,23 @@ def _fp8_token_quantize_kernel(
 
 
 def fp8_quantize_per_token(
-    x: torch.Tensor, enable_pdl: bool | None = None
+    x: torch.Tensor,
+    enable_pdl: bool | None = None,
+    *,
+    row_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize the rows of ``x`` to FP8 E4M3 with one FP32 scale each, in one launch.
 
     Args:
         x: ``[M, K]`` BF16 or FP16 activations with a contiguous last axis.
+        row_indices: Optional contiguous source row IDs for each output row.
+            Repeated IDs can fill equal-sized reduce-scatter shards.
         enable_pdl: Launch with Programmatic Dependent Launch (Hopper+); None
             takes the platform setting.
 
     Returns:
         ``(codes, scales)``: contiguous ``[M, K]`` FP8 E4M3 codes and FP32
-        ``[M, 1]`` dequant scales, ``x ~= codes * scales``.
+        ``[M, 1]`` dequant scales. With row indices, M is the index count.
     """
     if x.ndim != 2 or x.stride(-1) != 1:
         raise ValueError(
@@ -328,6 +337,10 @@ def fp8_quantize_per_token(
     if x.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError(f"x must be BF16 or FP16, got {x.dtype}")
     m, k = x.shape
+    if row_indices is not None:
+        if row_indices.ndim != 1 or row_indices.stride(0) != 1:
+            raise ValueError("row_indices must be a contiguous vector")
+        m = row_indices.numel()
     codes = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty((m, 1), dtype=torch.float32, device=x.device)
     if m == 0:
@@ -336,6 +349,7 @@ def fp8_quantize_per_token(
     enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
     _fp8_token_quantize_kernel[(m,)](
         x,
+        row_indices,
         codes,
         scales,
         k,
@@ -780,7 +794,7 @@ def triton_quantize_fp8_per_token(
     "fp8_with_scale",
     name="triton_quantize_fp8_per_token_ppu",
     solution="triton",
-    features={"token_fp8_min_scaling"},
+    features={"token_fp8_min_scaling", "row_indices"},
     capability=CapabilityRequirement(vendors=frozenset({"thead"})),
     signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float16}),
     traits={
@@ -814,6 +828,7 @@ def triton_quantize_fp8_per_token_portable(
     group_size: int | None,
     scale_encoding: str,
     enable_pdl: bool,
+    row_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Portable per-token E4M3 quantization with a minimum scale, for any row count.
 
@@ -823,15 +838,18 @@ def triton_quantize_fp8_per_token_portable(
         group_size: Must be None.
         scale_encoding: Must be ``"float32"``.
         enable_pdl: Launch with Programmatic Dependent Launch on Hopper+.
+        row_indices: Optional source rows of a matrix in output order.
 
     Returns:
-        FP8 E4M3 codes with the input shape and FP32 scales with a singleton
-        last dimension. The scale
-        floor and independently rounded reciprocal match the shared token
-        quantizer, including zero and tiny rows.
+        FP8 E4M3 codes and one FP32 scale per output row. The input shape
+        is preserved unless an index vector supplies the output rows.
+        The scale floor and independently rounded reciprocal match the
+        shared token quantizer, including zero and tiny rows.
     """
     if enable_pdl and not current_platform().is_hopper_plus:
         raise ValueError("this platform does not support enable_pdl")
+    if row_indices is not None:
+        return fp8_quantize_per_token(x, enable_pdl=enable_pdl, row_indices=row_indices)
     shape = x.shape
     rows = x.reshape(-1, shape[-1])
     if rows.stride(-1) != 1:

@@ -438,10 +438,21 @@ class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLaye
             plan = ctx.query_shard
             group = self.mapping.attn.tp_group
             if plan is not None:
-                mixed = gather_query_rows(mixed, plan, group)
-            attention_output = self.linear_attn(mixed, None, ctx)
+                input_rows, output_rows = self.linear_attn.indexed_projection_rows(
+                    plan, mixed.dtype
+                )
+                mixed = gather_query_rows(
+                    mixed, plan, group, rank_order=input_rows is not None
+                )
+                attention_output = self.linear_attn(
+                    mixed, None, ctx, input_rows=input_rows, output_rows=output_rows
+                )
+            else:
+                attention_output = self.linear_attn(mixed, None, ctx)
             if plan is not None and current_platform().is_ppu:
-                attention_output = reduce_query_rows(attention_output, plan, group)
+                attention_output = reduce_query_rows(
+                    attention_output, plan, group, rank_order=output_rows is not None
+                )
             elif self.mapping.attn.has_qcp:
                 attention_output = all_reduce(attention_output, group)
                 if plan is not None:

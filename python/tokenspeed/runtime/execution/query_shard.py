@@ -403,6 +403,13 @@ class QueryShardPlan:
             )
         return gathered.index_select(0, self.gather_to_span)
 
+    @property
+    def projection_rows(self) -> torch.Tensor | None:
+        """Rank-order indices when padded reduce-scatter beats all-reduce by volume."""
+        if self.size * max(self.row_counts) >= 2 * self.total_rows:
+            return None
+        return self._padded_span_to_gather
+
     @cached_property
     def _padded_span_to_gather(self) -> torch.Tensor:
         """One reusable gather index with equally many rows for each rank."""

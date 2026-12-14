@@ -372,6 +372,7 @@ def quantize_fp8(
     override: str | None = None,
     solution: str | None = None,
     *,
+    row_indices: torch.Tensor | None = None,
     required_features: frozenset[str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Quantize a tensor to FP8 and return its scale when one is used.
@@ -395,6 +396,9 @@ def quantize_fp8(
         override: Optional exact registered kernel override. Native-layout
             quantizers may return strided scales; see their documented contract.
         solution: Optional restriction to a registered backend family.
+        row_indices: For token scaling of a matrix, a contiguous int32 or int64
+            vector on the same device giving one source row per output row.
+            Repeated indices are allowed. The output row count is its length.
         required_features: Optional arithmetic or API features the selected
             kernel must provide, including when an override is supplied.
 
@@ -403,6 +407,22 @@ def quantize_fp8(
         None for a round trip. Static tensor scales retain their identity;
         Python scalar scales are returned as a one-element FP32 tensor.
     """
+    if row_indices is not None:
+        if (
+            granularity != "token"
+            or group_size is not None
+            or block_size is not None
+            or scale_encoding != "float32"
+            or dequantize
+        ):
+            raise ValueError("row_indices requires per-token FP8 with FP32 scales")
+        if x.ndim != 2:
+            raise ValueError("row_indices requires a matrix input")
+        if row_indices.device != x.device or row_indices.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError("row_indices must be int32 or int64 on the input device")
     if dequantize:
         if enable_pdl:
             raise ValueError("FP8 dequantization does not support enable_pdl=True")
@@ -432,6 +452,7 @@ def quantize_fp8(
         return _quantize_fp8_dynamic(
             x,
             granularity=granularity,
+            row_indices=row_indices,
             group_size=group_size,
             block_size=block_size,
             scale_encoding=scale_encoding,
@@ -478,6 +499,8 @@ def _quantize_fp8_dynamic(
     override: str | None = None,
     solution: str | None = None,
     required_features: frozenset[str] | None = None,
+    *,
+    row_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize x to FP8 while dynamically computing scales.
 
@@ -489,6 +512,7 @@ def _quantize_fp8_dynamic(
     Args:
         x: Input tensor.
         granularity: Scale granularity: token, token_group, or block.
+        row_indices: Optional source row for each output token.
         group_size: Number of contiguous values per scale group along the last
             dimension. Required for token_group granularity.
         block_size: Two-dimensional scale block. Required for block granularity.
@@ -523,9 +547,13 @@ def _quantize_fp8_dynamic(
         granularity_trait = "block"
     else:
         granularity_trait = granularity
+    rows = x.shape[0] if x.ndim == 2 else None
+    if row_indices is not None:
+        rows = row_indices.numel()
+        required_features = (required_features or frozenset()) | {"row_indices"}
     kernel = _select_fp8_dynamic(
         x.dtype,
-        x.shape[0] if x.ndim == 2 else None,
+        rows,
         granularity_trait,
         scale_encoding,
         solution=solution,
@@ -539,6 +567,8 @@ def _quantize_fp8_dynamic(
         "block_size": tuple(block_size) if block_size is not None else None,
         "scale_encoding": scale_encoding,
     }
+    if row_indices is not None:
+        shape_params["output_rows"] = rows
     ShapeCapture.get().record(
         "quantization", "fp8_with_scale", kernel.name, x.dtype, shape_params
     )
@@ -557,6 +587,8 @@ def _quantize_fp8_dynamic(
         }
         if block_size is not None:
             kernel_args["block_size"] = tuple(block_size)
+        if row_indices is not None:
+            kernel_args["row_indices"] = row_indices
         return kernel(x, **kernel_args)
 
 
@@ -578,7 +610,7 @@ def _select_fp8_dynamic(
         ),
     }
     if rows is not None:
-        # Rows of a 2-D x, for kernels with a row bound (``m_max``). Kernels
+        # Output rows for kernels with a row bound (``m_max``). Kernels
         # without one ignore it; a kernel with one never gets other ranks.
         traits["m"] = rows
     return select_kernel(

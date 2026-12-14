@@ -45,9 +45,9 @@ IRIS_PREFILL_TWO_SHOT_MIN_ROWS = 384
 
 
 def gather_query_rows(
-    x: torch.Tensor, plan: QueryShardPlan, group: Group
+    x: torch.Tensor, plan: QueryShardPlan, group: Group, *, rank_order: bool = False
 ) -> torch.Tensor:
-    """Gather each rank's owned rows and return the full, chronological span."""
+    """Gather owned rows in span order unless the consumer handles rank order."""
     if x.ndim == 0 or x.shape[0] != plan.local_rows or len(group) != plan.size:
         raise ValueError(
             f"query shard {plan.rank}/{plan.size} expects {plan.local_rows} local "
@@ -59,13 +59,20 @@ def gather_query_rows(
         return x.new_empty(shape)
     rows = x.reshape(plan.local_rows, width)
     gathered = token_all_gather_rows(rows, group, list(plan.row_counts))
-    return plan.to_span_order(gathered).reshape(shape)
+    return (gathered if rank_order else plan.to_span_order(gathered)).reshape(shape)
 
 
 def reduce_query_rows(
-    partial: torch.Tensor, plan: QueryShardPlan, group: Group
+    partial: torch.Tensor,
+    plan: QueryShardPlan,
+    group: Group,
+    *,
+    rank_order: bool = False,
 ) -> torch.Tensor:
-    """Sum TP partials and return each query owner's rows in local order."""
+    """Sum TP partials and return each query owner's rows in local order.
+
+    With rank_order, the projection has applied plan.projection_rows already.
+    """
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     total = plan.total_rows
@@ -74,7 +81,7 @@ def reduce_query_rows(
     # Ring all-reduce moves two unpadded spans, reduce-scatter one padded span.
     # With a fixed rank-order fold, all-gather sends every row to every peer;
     # the equal all-to-all sends only max(row_counts) rows to each peer.
-    if plan.size * max(plan.row_counts) >= 2 * total and not global_server_args_dict.get(
+    if plan.projection_rows is None and not global_server_args_dict.get(
         "batch_invariant_collectives", False
     ):
         if partial.shape[0] != total:
@@ -86,7 +93,9 @@ def reduce_query_rows(
             partial.clone(memory_format=torch.contiguous_format), group
         )
         return reduced.index_select(0, plan.local_row_ids)
-    ordered = plan.to_gather_order(partial, pad_to_equal_rows=True)
+    ordered = (
+        partial if rank_order else plan.to_gather_order(partial, pad_to_equal_rows=True)
+    )
     reduced = reduce_scatter(ordered, group)
     return (
         reduced if reduced.shape[0] == plan.local_rows else reduced[: plan.local_rows]

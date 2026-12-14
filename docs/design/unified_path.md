@@ -2864,6 +2864,12 @@ reduce-scatters expert outputs. Subsequent draft steps and target verify
 use the existing decode path and CUDA graphs. QCP prefill stays eager;
 MTP index sharing across iterations is currently unsupported under QCP.
 
+For split GDN projections with per-channel FP8 weights, token quantization
+restores QKVZ to scan order directly from the rank-major gather. The smaller
+BA projection reorders its own output. When padded reduce-scatter saves
+traffic, the BF16 output rows are quantized in their destination order, so
+the output projection feeds the collective directly.
+
 Adapter migration: a query shard no longer exposes a contiguous range
 (`local_slice`, `local_start`, `local_end`). Use `local_row_ids` for device
 row selection and `local_row_ids_cpu` for host planning. Consumers of

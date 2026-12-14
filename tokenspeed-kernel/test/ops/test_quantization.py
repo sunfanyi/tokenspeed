@@ -37,6 +37,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError
 from utils import (
     assert_fp8_same_or_adjacent_at_midpoint,
+    assert_no_triton_compile,
     kernel_supported,
     make_mxfp4_scale_ladder,
 )
@@ -153,6 +154,50 @@ def test_portable_token_quantizer_forwards_pdl(h100_platform, monkeypatch) -> No
     assert grid == (128,)
     assert options["ENABLE_PDL"] is True
     assert options["launch_pdl"] is True
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_ppu_token_quantizer_gathers_padded_and_misaligned_rows(device, index_dtype):
+    if not torch.cuda.is_available() or not kernel_supported(
+        "triton_quantize_fp8_per_token_ppu"
+    ):
+        pytest.skip("requires PPU per-token quantization")
+    x = torch.randn(9, 2048, device=device, dtype=torch.bfloat16)
+    # QueryShardPlan packs local IDs before the shared map. An odd local
+    # count shifts its int64 entries by eight bytes. Padding repeats rows.
+    rows = torch.tensor(
+        [8, 1, 4, 0, 3, 5, 2, 6, 7, 8, 8, 0], device=device, dtype=index_dtype
+    )
+    quantize_fp8(x, granularity="token", row_indices=rows)
+    for selected in (rows[1:], rows[2:5], rows[:0]):
+        with assert_no_triton_compile(quant_triton._fp8_token_quantize_kernel):
+            codes, scales = quantize_fp8(x, granularity="token", row_indices=selected)
+        expected, expected_scales = quantize_fp8(
+            x.index_select(0, selected), granularity="token"
+        )
+        assert _bitwise_equal(codes, expected)
+        assert torch.equal(scales, expected_scales)
+
+
+def test_fp8_row_indices_require_token_quantization():
+    x = torch.empty(2, 128, dtype=torch.bfloat16)
+    rows = torch.tensor([1, 0])
+    with pytest.raises(ValueError, match="row_indices"):
+        quantize_fp8(x, row_indices=rows)
+    with pytest.raises(ValueError, match="row_indices"):
+        quantize_fp8(x, granularity="token_group", group_size=128, row_indices=rows)
+    with pytest.raises(ValueError, match="row_indices"):
+        quantize_fp8(x, granularity="token", row_indices=rows.float())
+
+
+def test_fp8_row_indices_require_kernel_support():
+    with pytest.raises(NoKernelFoundError, match="row_indices"):
+        quantize_fp8(
+            torch.empty(2, 128, dtype=torch.bfloat16),
+            granularity="token",
+            row_indices=torch.tensor([1, 0]),
+            override="triton_quantize_fp8_with_scale",
+        )
 
 
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "higher_rank"])

@@ -12,6 +12,12 @@ For a 2-D input, the row count is a selection trait (`m`), so a kernel can
 bound the rows it takes (`m_max`). On NVIDIA SM100 and newer, `token`
 quantization of up to 64 rows runs the one-launch Triton per-token quantizer.
 
+On PPU, `quantize_fp8(x, granularity="token", row_indices=rows)` reads the
+requested rows during quantization. For an input matrix with K columns and
+R in-bounds indices, the result is `[R, K]` codes and `[R, 1]` FP32 scales.
+The index vector can repeat rows for padding. Selection requires the
+`row_indices` feature, including for explicit kernel overrides.
+
 Compressed-tensors W8A8 checkpoints require per-token quantization that
 preserves their minimum positive scale and rounding behavior. Token-group
 quantization is not an interchangeable substitute.
