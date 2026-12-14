@@ -825,6 +825,7 @@ def _gdn_tree_verify_chunked_kernel(
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    STATE_STAGES: tl.constexpr,
     T_BLOCK: tl.constexpr,
     HAS_REPLAY: tl.constexpr,
     HAS_RETAINED: tl.constexpr,
@@ -953,7 +954,7 @@ def _gdn_tree_verify_chunked_kernel(
     kh = tl.zeros([T_BLOCK, BV], dtype=tl.float32)
     qh = tl.zeros([T_BLOCK, BV], dtype=tl.float32)
     # Pipelined: a small grid is latency-bound on the cold state rows.
-    for kc in tl.range(0, K, BK, num_stages=3):
+    for kc in tl.range(0, K, BK, num_stages=STATE_STAGES):
         o_k = kc + tl.arange(0, BK)
         mask_qk = valid[:, None] & (o_k < K)[None, :]
         c_q = tl.load(p_q + o_k[None, :] * Q_STRIDES[3], mask=mask_qk, other=0)
@@ -1139,6 +1140,34 @@ def _launch_gdn_tree_verify_chunked(
     # Half-width V tiles (>= 16 for tl.dot) fill the SMs at a few requests, up to two programs per SM.
     if BV >= 32 and triton.cdiv(V, BV // 2) * B * HV <= 2 * current_platform().sm_count:
         BV //= 2
+    # Narrow V only while the extra programs still fit in one wave.
+    # Keep the four-warp Q/K reductions in exactly the same order.
+    fp32_tree = (
+        draft_tree
+        and current_platform().is_ppu
+        and initial_state.dtype == torch.float32
+        and q.dtype == torch.bfloat16
+    )
+    # Classify the shard once, independently of the current graph batch.
+    narrow_programs = triton.cdiv(V, 16) * HV
+    narrow_wave = fp32_tree and narrow_programs <= current_platform().sm_count
+    if fp32_tree and BV == 32 and B * narrow_programs <= current_platform().sm_count:
+        BV = 16
+
+    def state_stages(tile_v: int) -> int:
+        # Keep the original pipeline for shards that fit one wave at
+        # BV16, including their wider graph buckets and warmup launches.
+        if not fp32_tree or narrow_wave or K != 128 or V != 128:
+            return 3
+        if tile_v == 64:
+            return 2
+        if tile_v == 32 and (
+            q.stride(1) != H * K
+            or triton.cdiv(V, tile_v) * HV > current_platform().sm_count
+        ):
+            return 4
+        return 3
+
     if not 1 <= T <= GDN_TREE_VERIFY_CHUNKED_MAX_NODES:
         raise ValueError(
             f"the chunked tree verify holds 1 to {GDN_TREE_VERIFY_CHUNKED_MAX_NODES} "
@@ -1198,6 +1227,7 @@ def _launch_gdn_tree_verify_chunked(
         # Half as many K steps, in the same K order for every V tile.
         BK=key_tile if raw_dot else max(16, min(key_tile, 64 if amd_32 else 32)),
         BV=BV,
+        STATE_STAGES=state_stages(BV),
         T_BLOCK=T_BLOCK,
         HAS_REPLAY=replay_payload is not None,
         HAS_RETAINED=retained is not None,
@@ -1235,9 +1265,11 @@ def _launch_gdn_tree_verify_chunked(
         if raw_dot:
             tiles = {min(value_tile, _TREE_VERIFY_BF16_STATE_BV)}
             tiles |= {tile // 2 for tile in tiles if tile >= 32}
+        if narrow_wave:
+            tiles.add(16)
         for tile in sorted(tiles):
             _gdn_tree_verify_chunked_kernel.warmup(
-                **{**arguments, "BV": tile},
+                **{**arguments, "BV": tile, "STATE_STAGES": state_stages(tile)},
                 grid=(triton.cdiv(V, tile), B * HV),
             )
     if not compile_only:

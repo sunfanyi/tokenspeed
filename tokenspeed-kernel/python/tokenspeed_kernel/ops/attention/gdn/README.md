@@ -307,6 +307,18 @@ Compare full outputs and recurrent states against an independent recurrence;
 matching one implementation is not a substitute for that check. Kernel-level
 tolerances do not establish equivalent generated sequences or model quality.
 
+## PPU tree verification
+
+For chunked tree verification with BF16 inputs and FP32 state, use
+16-column V tiles when the expanded grid fits within one program per
+compute unit. Keep four warps per program for the original reduction
+order. Larger batches keep the ordinary tile policy. Warmup includes the
+narrow tile if a single request can select it. These shards keep three
+state-load stages across all batch sizes. For larger K=V=128 shards,
+64-column tiles use two stages. Strided or multi-wave 32-column tiles
+use four stages. Other tiles keep three. Warmup and execution use the same
+schedule and preserve the order of the four K32 reductions.
+
 ## Chain verification
 
 A ReplaySSM chain verify reads the committed state and writes none. The runtime
