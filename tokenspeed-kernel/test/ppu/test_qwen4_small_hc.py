@@ -230,7 +230,7 @@ def test_ordered_epilogue_matches_sequential_stripe_sum(width, lowrank, rows):
         )
 
 
-@pytest.mark.parametrize("rows", [1, 3, 16, 17, 32])
+@pytest.mark.parametrize("rows", [1, 3, 16, 17, 32, 4097])
 @pytest.mark.parametrize("rank", [64, 192, 256, 320, 384])
 def test_native_hc_up_prefetch_panel_boundaries(rows, rank):
     """Single, odd and even K panel counts consume only initialized storage."""

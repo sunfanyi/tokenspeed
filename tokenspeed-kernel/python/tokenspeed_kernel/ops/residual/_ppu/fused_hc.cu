@@ -40,25 +40,25 @@ __device__ __forceinline__ unsigned shared_address(void const* ptr) {
   return addr;
 }
 
-template <int Height>
+template <int Height, int Width = kGroup, int RowStep = 1>
 __device__ __forceinline__ void read_tile(BF16* dst, const BF16* src,
                                           int rows, int ld, int row, int col) {
-  const int64_t pitch = int64_t(ld) * sizeof(BF16);
+  const int64_t pitch = int64_t(ld) * RowStep * sizeof(BF16);
   asm volatile(
       "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
       "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
       :: "r"(shared_address(dst)), "l"(src), "r"(ld), "r"(rows), "r"(1),
-         "r"(kGroup), "r"(Height), "r"(1), "l"(pitch), "l"(pitch * rows),
-         "r"(col), "r"(row), "r"(0), "r"(0) : "memory");
+         "r"(Width), "r"(Height), "r"(1), "l"(pitch), "l"(pitch * rows),
+         "r"(col), "r"(row), "r"(0), "r"(Width == 32 ? 1 : 0) : "memory");
 }
 
-template <bool Transpose>
+template <bool Transpose, int Width = kGroup>
 __device__ __forceinline__ void read_fragment(unsigned addr, uint4& reg) {
   asm volatile("ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.b16 "
                "{%0,%1,%2,%3}, [%4], %5,%6,%7;"
                : "=r"(reg.x), "=r"(reg.y), "=r"(reg.z), "=r"(reg.w)
-               : "l"(static_cast<int64_t>(addr)), "r"(Transpose ? 64 : 1),
-                 "r"(Transpose ? 1 : 64), "r"(0) : "memory");
+               : "l"(static_cast<int64_t>(addr)), "r"(Transpose ? Width : 1),
+                 "r"(Transpose ? 1 : Width), "r"(Width == 32 ? 1 : 0) : "memory");
 }
 
 // PPU 1.5 tensor core, one 16 x 16 x 16 BF16 product with FP32 accumulators.
@@ -244,26 +244,29 @@ void launch_small_up(TensorView activated, TensorView normalized, TensorView up,
       static_cast<const BF16*>(up.data_ptr()), static_cast<BF16*>(mixed.data_ptr()), rows, hidden, rank);
 }
 
-// Each warp holds all four gates for the same 16 output channels.
-template <int M>
+// Warps processing adjacent channels share the same activation panel.
+template <int M, int Channels>
 __global__ void ppu_hc_large_up_and_mix(
     const BF16* activated, const BF16* up, const BF16* normalized, BF16* mixed,
     int rows, int hidden, int rank) {
-  constexpr int N = 64, warp_rows = M / 16;
-  constexpr int threads = 32 * warp_rows;
+  constexpr int N = 4 * Channels, warp_rows = M / 16;
+  constexpr bool stage_input = Channels == 32;
+  constexpr int warps = warp_rows * (Channels / 16);
   constexpr int stage_elements = (M + N) * 64;
   extern __shared__ __align__(128) uint16_t storage[];
   int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  int m = blockIdx.y * M, h = blockIdx.x * 16;
+  int m = blockIdx.y * M, h = blockIdx.x * Channels;
+  int row_tile = stage_input ? warp % warp_rows : warp;
+  int col_tile = stage_input ? warp / warp_rows : 0;
   auto a_stage = [&](int s) { return reinterpret_cast<BF16*>(storage) + s * stage_elements; };
   auto b_stage = [&](int s) { return a_stage(s) + M * 64; };
   auto load = [&](int stage, int k) {
     if (warp == 0) read_tile<M>(a_stage(stage), activated, rows, rank, m, k);
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-      if (warp == (q + 1) % (threads / 32)) {
+      if (warp == (q + 1) % warps) {
         int src_row = q * hidden + h;
-        read_tile<16>(b_stage(stage) + q * 16 * 64, up, 4 * hidden, rank, src_row, k);
+        read_tile<Channels>(b_stage(stage) + q * Channels * 64, up, 4 * hidden, rank, src_row, k);
       }
     }
     asm volatile("ppu.cp.async.commit_group;" ::: "memory");
@@ -274,33 +277,59 @@ __global__ void ppu_hc_large_up_and_mix(
     int s = (k / 64) % 2;
     asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
-    if (k + 64 < rank) load(s ^ 1, k + 64);
-    unsigned a_base = shared_address(a_stage(s)) / 16 + warp * 16 * 8;
-    unsigned b_base = shared_address(b_stage(s)) / 16;
+    if (k + 64 < rank) {
+      load(s ^ 1, k + 64);
+    } else if constexpr (stage_input) {
+      // With no next K panel, stage the four normalized branches in its
+      // place. Each 64-byte row maps to two adjacent output warps.
+      static_assert(4 * M * Channels <= stage_elements);
+      if (warp < 4) {
+        read_tile<M, Channels, 4>(a_stage(s ^ 1) + warp * M * Channels,
+                                  normalized + warp * hidden, rows, hidden, m, h);
+      }
+      asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    }
+    unsigned a_base = shared_address(a_stage(s)) / 16 + row_tile * 16 * 8;
+    unsigned b_base = shared_address(b_stage(s)) / 16 + col_tile * 16 * 8;
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
       uint4 a, b[4];
       read_fragment<false>(a_base + 2 * step, a);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) read_fragment<true>(b_base + j * 16 * 8 + 2 * step, b[j]);
+      for (int j = 0; j < 4; ++j) read_fragment<true>(b_base + j * Channels * 8 + 2 * step, b[j]);
 #pragma unroll
       for (int j = 0; j < 4; ++j) mma(accum[j], a, b[j]);
     }
     __syncthreads();
   }
+  uint4 inputs[4];
+  if constexpr (stage_input) {
+    asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    unsigned base = shared_address(a_stage(((rank + 63) / 64) % 2)) / 16 +
+                    row_tile * 16 * Channels / 8 + col_tile * 2;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      read_fragment<false, Channels>(base + j * M * Channels / 8, inputs[j]);
+  }
   // Each warp already owns every gate for a 16 x 16 output tile.
 #pragma unroll
   for (int pair = 0; pair < 4; ++pair) {
-    int row = m + warp * 16 + lane / 4 + (pair % 2) * 8;
-    int col = h + (lane % 4) * 2 + (pair / 2) * 8;
+    int row = m + row_tile * 16 + lane / 4 + (pair % 2) * 8;
+    int col = h + col_tile * 16 + (lane % 4) * 2 + (pair / 2) * 8;
     if (row < rows && col < hidden) {
       float mixed0 = 0.0f, mixed1 = 0.0f;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         float gate0 = __bfloat162float(__float2bfloat16_rn(accum[j][2 * pair]));
         float gate1 = __bfloat162float(__float2bfloat16_rn(accum[j][2 * pair + 1]));
-        float2 x = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162*>(
-            normalized + (int64_t(row) * 4 + j) * hidden + col));
+        float2 x;
+        if constexpr (stage_input) {
+          x = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&inputs[j])[pair]);
+        } else {
+          x = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162*>(
+              normalized + (int64_t(row) * 4 + j) * hidden + col));
+        }
         mixed0 = mix_branch(gate0, x.x, mixed0, hidden);
         mixed1 = mix_branch(gate1, x.y, mixed1, hidden);
       }
@@ -310,14 +339,14 @@ __global__ void ppu_hc_large_up_and_mix(
   }
 }
 
-template <int M>
+template <int M, int Channels>
 void launch_large_up(TensorView activated, TensorView normalized, TensorView up,
                      TensorView mixed, hggcStream_t stream) {
-  constexpr int shared = 2 * (M + 64) * 64 * sizeof(BF16);
-  constexpr int threads = 32 * (M / 16);
+  constexpr int shared = 2 * (M + 4 * Channels) * 64 * sizeof(BF16);
+  constexpr int threads = 32 * (M / 16) * (Channels / 16);
   const int rows = mixed.size(0), hidden = mixed.size(1), rank = activated.size(1);
-  dim3 grid(hidden / 16, (rows + M - 1) / M);
-  ppu_hc_large_up_and_mix<M><<<grid, threads, shared, stream>>>(
+  dim3 grid(hidden / Channels, (rows + M - 1) / M);
+  ppu_hc_large_up_and_mix<M, Channels><<<grid, threads, shared, stream>>>(
       static_cast<const BF16*>(activated.data_ptr()), static_cast<const BF16*>(up.data_ptr()),
       static_cast<const BF16*>(normalized.data_ptr()), static_cast<BF16*>(mixed.data_ptr()),
       rows, hidden, rank);
@@ -329,8 +358,10 @@ void fused_hc_up(TensorView activated, TensorView normalized, TensorView up, Ten
   // small-batch occupancy on PPU 1.5 without changing the ordered MMA or
   // BF16 gate rounding.
   if (mixed.size(0) <= 32) launch_small_up<32, 1>(activated, normalized, up, mixed, stream);
-  else if (mixed.size(0) <= 64) launch_large_up<64>(activated, normalized, up, mixed, stream);
-  else launch_large_up<128>(activated, normalized, up, mixed, stream);
+  else if (mixed.size(0) <= 64) launch_large_up<64, 16>(activated, normalized, up, mixed, stream);
+  // Wider tiles halve the grid, leaving too few blocks at decode sizes.
+  else if (mixed.size(0) < 4096) launch_large_up<128, 16>(activated, normalized, up, mixed, stream);
+  else launch_large_up<128, 32>(activated, normalized, up, mixed, stream);
   auto status = hggcGetLastError();
   TVM_FFI_ICHECK(status == hggcSuccess) << hggcGetErrorString(status);
 }
