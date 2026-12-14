@@ -35,7 +35,7 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
-from utils import assert_no_triton_compile, assert_warmup_covers
+from utils import assert_no_triton_compile, assert_warmup_covers, move_pages_past_int32
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
@@ -394,6 +394,59 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
             expected = dots.clamp_min_(0).view(2, width, heads, cols).sum(2)
             valid = columns < frontiers[: 2 * width].view(2, width, 1)
             torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width,page_size", [(3, 32), (4, 64), (5, 96)])
+def test_fp8_grouped_scores_replay(width, page_size):
+    pages = 37
+    cols = pages * page_size
+    query = torch.randn(2 * width, 4, 128, device="cuda").to(torch.float8_e4m3fn)
+    keys = torch.randn(2 * pages, page_size, 1, 128, device="cuda").to(query.dtype)
+    table = torch.arange(2 * pages, device="cuda", dtype=torch.int32).view(2, pages)
+    (keys,), table = move_pages_past_int32((keys,), table)
+    keys = keys.flatten(0, 1)[:-7]  # The last physical page is partial.
+    owners = torch.arange(2, device="cuda", dtype=torch.int32).repeat_interleave(width)
+    lengths = cols - 7 - torch.arange(2 * width, device="cuda", dtype=torch.int32)
+    lengths[:width] = 0
+
+    def score(solution, run=width):
+        return qsa_block_scores(
+            query,
+            keys,
+            table,
+            owners,
+            lengths,
+            page_size=page_size,
+            queries_per_request=run,
+            enable_pdl=False,
+            solution=solution,
+            override=None,
+        )
+
+    def check(actual):
+        expected = score("triton")
+        live = torch.arange(cols, device="cuda") < lengths[:, None]
+        torch.testing.assert_close(actual[live], expected[live], rtol=0, atol=0)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            score(None)
+
+    assert_warmup_covers(
+        [_qwen4_exp_qsa_score_blocks_kernel],
+        warm,
+        lambda run: score(None, run),
+        (1, None),
+    )
+    check(score("ppu"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scores = score("ppu")
+    owners.copy_(owners.flip(0))
+    lengths[:width] = 513
+    lengths[-1] = 0
+    graph.replay()
+    check(scores)
 
 
 @pytest.mark.parametrize("tile_rows", [37, 105])

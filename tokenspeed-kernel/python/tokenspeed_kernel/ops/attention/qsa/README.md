@@ -39,6 +39,12 @@ the counts.
 
 ### PPU block scoring and selection
 
+On PPU 1.5, the FP8 E4M3 logits kernel handles uniform runs of at least
+three queries per request with four 128-wide query heads, one key head and
+a page size divisible by 32. Each warp loads 32 keys once for up to four
+queries from the same request. Selection uses each row's own valid length.
+Shorter and ragged runs retain Triton scoring.
+
 For top-512 selection on FP32 logits, FP16 bins locate the cutoff.
 The selector ranks candidates in the cutoff bin with their original FP32
 scores. Strided inputs and large cutoff bins use exact selection over the

@@ -312,13 +312,8 @@ __global__ void collect(Inputs d, const float* thresholds, int cap, int* counts,
   sc.flush(mw, d.rows);
 }
 
-}  // namespace
-
-void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table, TensorView owners,
-                        TensorView frontiers, int page_size, int queries_per_request,
-                        TensorView sampled_scores, TensorView thresholds,
-                        TensorView candidate_counts, TensorView candidate_values,
-                        TensorView candidate_ids, TensorView output) {
+Inputs score_inputs(TensorView query, TensorView keys, TensorView page_table, TensorView owners,
+                    TensorView frontiers, int page_size, int queries_per_request) {
   TVM_FFI_ICHECK(query.device().device_type == kDLCUDA);  // SAIL Torch DLPack device.
   TVM_FFI_ICHECK(query.ndim() == 3 && query.size(1) == 4 && query.size(2) == 128);
   TVM_FFI_ICHECK(keys.ndim() == 3 && keys.size(1) == 1 && keys.size(2) == 128);
@@ -339,22 +334,10 @@ void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table
                  query.stride(1) % (2 * qsa_score::kPacked) == 0 && keys.stride(0) % (8 * qsa_score::kPacked) == 0 &&
                  uintptr_t(query.data_ptr()) % 4 == 0 && uintptr_t(keys.data_ptr()) % 16 == 0);
   TVM_FFI_ICHECK(rows <= INT32_MAX - 512 && page_table.size(1) <= (INT32_MAX - 512) / page_size);
-  for (const TensorView& tensor : {keys, page_table, owners, frontiers, sampled_scores, thresholds,
-                                   candidate_counts, candidate_values, candidate_ids, output})
+  for (const TensorView& tensor : {keys, page_table, owners, frontiers})
     TVM_FFI_ICHECK(tensor.device().device_type == query.device().device_type &&
                    tensor.device().device_id == query.device().device_id);
-  for (const TensorView& tensor : {sampled_scores, thresholds, candidate_values})
-    TVM_FFI_ICHECK(tensor.dtype().code == kDLFloat && tensor.dtype().bits == 32 &&
-                   tensor.dtype().lanes == 1);
-  for (const TensorView& tensor : {candidate_counts, candidate_ids, output})
-    TVM_FFI_ICHECK(tensor.dtype() == page_table.dtype());
-  for (const TensorView& tensor : {sampled_scores, candidate_values, candidate_ids, output})
-    TVM_FFI_ICHECK(tensor.ndim() == 2 && tensor.size(0) == rows && tensor.stride(1) == 1 &&
-                   tensor.stride(0) == tensor.size(1));
-  for (const TensorView& tensor : {thresholds, candidate_counts})
-    TVM_FFI_ICHECK(tensor.ndim() == 1 && tensor.size(0) == rows && tensor.stride(0) == 1);
-  TVM_FFI_ICHECK(output.size(1) == 512);
-  Inputs inputs{static_cast<const uint16_t*>(query.data_ptr()),
+  return Inputs{static_cast<const uint16_t*>(query.data_ptr()),
                 static_cast<const uint16_t*>(keys.data_ptr()),
                 static_cast<const int32_t*>(page_table.data_ptr()),
                 static_cast<const int32_t*>(owners.data_ptr()),
@@ -370,6 +353,85 @@ void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table
                 owners.stride(0),
                 frontiers.stride(0),
                 keys.size(0)};
+}
+
+#ifdef QSA_INDEX_FP8
+// A warp owns one 32-key panel and up to four queries. No inter-warp
+// barrier or intermediate slot expansion is needed.
+constexpr int kScoreWarps = 4, kScoreKeys = 32;
+__global__ void score_blocks(Inputs d, int width, float* logits) {
+  __shared__ __align__(128) uint16_t panels[kScoreWarps][kScoreKeys * qsa_score::kWords];
+  int first = qsa_score::query_group_start<4>(d, width, blockIdx.x);
+  qsa_score::QueryTile<4, kScoreWarps, 1> tile;
+  tile.init(d, first);
+  int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  auto* panel = panels[warp];
+  int row = first + (lane & 2) / 2;
+  int step = gridDim.y * kScoreWarps * kScoreKeys;
+  for (int64_t col = (blockIdx.y * kScoreWarps + warp) * kScoreKeys;
+       col < tile.max_frontier; col += step) {
+    qsa_score::stage_keys<kScoreKeys, false>(d, tile.request, col, panel);
+    asm volatile("ppu.cp.async.commit_group; ppu.cp.async.wait_group 0;" ::: "memory");
+#pragma unroll
+    for (int j = 0; j < kScoreKeys / 16; ++j) {
+      unsigned addr = qsa_score::smem_addr(panel) / 16 + j * 16 * 8;
+      auto scores = qsa_score::score_fragment<kScoreKeys>(tile.q[0], addr);
+      int idx = col + j * 16 + lane / 4 + 8 * (lane & 1);
+      // The selector bounds each row by its own frontier.
+      if (row < d.rows) logits[int64_t(row) * d.columns + idx] = scores.x;
+      if (row + 2 < d.rows) logits[int64_t(row + 2) * d.columns + idx] = scores.y;
+    }
+  }
+}
+
+void block_scores(TensorView query, TensorView keys, TensorView table, TensorView owners,
+                  TensorView lengths, int page_size, int width, int threads, TensorView logits) {
+  auto d = score_inputs(query, keys, table, owners, lengths, page_size, width);
+  TVM_FFI_ICHECK(width > 0 && d.rows > 0 && d.columns > 0 && d.rows % width == 0);
+  TVM_FFI_ICHECK(logits.device().device_type == query.device().device_type &&
+                 logits.device().device_id == query.device().device_id && logits.ndim() == 2 &&
+                 logits.size(0) == d.rows && logits.size(1) == d.columns &&
+                 logits.IsContiguous() && logits.dtype() == (DLDataType{kDLFloat, 32, 1}));
+  int groups = qsa_score::query_group_count<4>(d.rows, width);
+  int tiles = min(max(1, threads / (32 * kScoreWarps) / groups),
+                  (d.columns + kScoreWarps * kScoreKeys - 1) / (kScoreWarps * kScoreKeys));
+  auto stream = static_cast<hggcStream_t>(
+      TVMFFIEnvGetStream(query.device().device_type, query.device().device_id));
+  score_blocks<<<dim3(groups, tiles), kScoreWarps * 32, 0, stream>>>(
+      d, width, static_cast<float*>(logits.data_ptr()));
+  auto status = hggcGetLastError();
+  TVM_FFI_ICHECK(status == hggcSuccess) << hggcGetErrorString(status);
+}
+#endif
+
+}  // namespace
+
+#ifdef QSA_INDEX_FP8
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(block_scores, block_scores);
+#endif
+
+void fused_prefill_topk(TensorView query, TensorView keys, TensorView page_table, TensorView owners,
+                        TensorView frontiers, int page_size, int queries_per_request,
+                        TensorView sampled_scores, TensorView thresholds,
+                        TensorView candidate_counts, TensorView candidate_values,
+                        TensorView candidate_ids, TensorView output) {
+  auto inputs = score_inputs(query, keys, page_table, owners, frontiers, page_size, queries_per_request);
+  const int64_t rows = query.size(0);
+  for (const TensorView& tensor : {sampled_scores, thresholds, candidate_counts,
+                                   candidate_values, candidate_ids, output})
+    TVM_FFI_ICHECK(tensor.device().device_type == query.device().device_type &&
+                   tensor.device().device_id == query.device().device_id);
+  for (const TensorView& tensor : {sampled_scores, thresholds, candidate_values})
+    TVM_FFI_ICHECK(tensor.dtype().code == kDLFloat && tensor.dtype().bits == 32 &&
+                   tensor.dtype().lanes == 1);
+  for (const TensorView& tensor : {candidate_counts, candidate_ids, output})
+    TVM_FFI_ICHECK(tensor.dtype() == page_table.dtype());
+  for (const TensorView& tensor : {sampled_scores, candidate_values, candidate_ids, output})
+    TVM_FFI_ICHECK(tensor.ndim() == 2 && tensor.size(0) == rows && tensor.stride(1) == 1 &&
+                   tensor.stride(0) == tensor.size(1));
+  for (const TensorView& tensor : {thresholds, candidate_counts})
+    TVM_FFI_ICHECK(tensor.ndim() == 1 && tensor.size(0) == rows && tensor.stride(0) == 1);
+  TVM_FFI_ICHECK(output.size(1) == 512);
   TVM_FFI_ICHECK(candidate_values.size(1) <= INT32_MAX);
   int parts = (inputs.columns + kSampleSpan - 1) / kSampleSpan, capacity = candidate_values.size(1);
   TVM_FFI_ICHECK(capacity >= 1024 && sampled_scores.size(1) == parts * kSampleWidth &&

@@ -449,7 +449,7 @@ def _load_prefill_topk(device, dtype, *, required: bool = True):
     return module
 
 
-def can_use_ppu_prefill_topk(
+def _supports_score_layout(
     query: torch.Tensor,
     keys: torch.Tensor,
     table: torch.Tensor,
@@ -457,15 +457,12 @@ def can_use_ppu_prefill_topk(
     lengths: torch.Tensor,
     *,
     page_size: int,
-    block_topk: int,
-    max_partial_bytes: int,
 ) -> bool:
     cols = table.shape[1] * page_size
     platform = current_platform()
     return (
         platform.is_ppu
         and platform.arch_version >= ArchVersion(1, 5)
-        and block_topk == 512
         and query.shape[1:] == (4, 128)
         and keys.shape[1:] == (1, 128)
         and query.dtype == keys.dtype
@@ -481,10 +478,119 @@ def can_use_ppu_prefill_topk(
         and keys.data_ptr() % 16 == 0
         and page_size > 0
         and page_size % 32 == 0  # Each bulk copy reads up to 32 keys from one page.
+        and table.stride(1) == 1
         and table.shape[0] > 0
         and cols <= (1 << 31) - 1 - 512
-        and max_partial_bytes >= _prefill_row_bytes(cols, 2 * block_topk)
     )
+
+
+def can_use_ppu_prefill_topk(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    table: torch.Tensor,
+    owners: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    page_size: int,
+    block_topk: int,
+    max_partial_bytes: int,
+) -> bool:
+    return (
+        block_topk == 512
+        and _supports_score_layout(
+            query, keys, table, owners, lengths, page_size=page_size
+        )
+        and max_partial_bytes
+        >= _prefill_row_bytes(table.shape[1] * page_size, 2 * block_topk)
+    )
+
+
+def can_use_ppu_grouped_scores(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    table: torch.Tensor,
+    owners: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    page_size: int,
+    queries_per_request: int | None,
+) -> bool:
+    # With one or two queries, half-empty MMA tiles lose to the portable
+    # scorer when requests do not share key pages.
+    return (
+        queries_per_request is not None
+        and queries_per_request >= 3
+        and query.shape[0] > 0
+        and table.shape[1] > 0
+        and _supports_score_layout(
+            query, keys, table, owners, lengths, page_size=page_size
+        )
+        and _load_prefill_topk(query.device, query.dtype, required=False) is not None
+    )
+
+
+@register_kernel(
+    "attention",
+    "qsa_block_scores",
+    name="ppu_qsa_block_scores",
+    solution="ppu",
+    capability=CapabilityRequirement(vendors=frozenset({"thead"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                query=dense_tensor_format(torch.float8_e4m3fn),
+                key_cache=dense_tensor_format(torch.float8_e4m3fn),
+            )
+        }
+    ),
+    traits={"ppu_grouped_scores": frozenset({True})},
+    priority=Priority.SPECIALIZED,
+    features=frozenset({"logits"}),
+)
+def ppu_qsa_block_scores(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    page_size: int,
+    queries_per_request: int,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Score grouped FP8 queries on the current stream, retaining FP32 logits."""
+    platform = current_platform()
+    scores = query.new_empty(
+        (query.shape[0], page_table.shape[1] * page_size), dtype=torch.float32
+    )
+    if is_warming_up():
+        # Later single-row and ragged batches still use the Triton scorer.
+        from tokenspeed_kernel.ops.attention.qsa.triton import score_qsa_blocks_into
+
+        score_qsa_blocks_into(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            scores,
+            page_size=page_size,
+            queries_per_request=queries_per_request,
+            enable_pdl=enable_pdl,
+        )
+    with torch.cuda.device(query.device):
+        _load_prefill_topk(query.device, query.dtype).block_scores(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            page_size,
+            queries_per_request,
+            platform.sm_count * platform.max_threads_per_sm,
+            scores,
+        )
+    return scores
 
 
 def prefer_ppu_prefill_topk(

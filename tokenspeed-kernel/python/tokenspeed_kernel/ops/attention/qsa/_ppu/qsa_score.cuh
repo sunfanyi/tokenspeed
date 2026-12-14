@@ -315,6 +315,36 @@ __device__ __forceinline__ void fast_tile(const QueryTile<Rows, Warps, MWarps>& 
   }
 }
 
+// With keys on the left, adjacent lanes hold the four heads. Keep the
+// same FP32 reduction tree as reduce_heads when combining their results.
+__device__ __forceinline__ float reduce_transposed_heads(const float (&acc)[8], int odd, int g) {
+  const float a = fmaxf(acc[4 * g], 0.f), b = fmaxf(acc[4 * g + 1], 0.f);
+  const float c = fmaxf(acc[4 * g + 2], 0.f), e = fmaxf(acc[4 * g + 3], 0.f);
+  float u = (odd ? c : a) + __shfl_xor_sync(0xffffffff, odd ? a : c, 1);
+  float v = (odd ? e : b) + __shfl_xor_sync(0xffffffff, odd ? b : e, 1);
+  return u + v;
+}
+
+// Keep the MMA loop local to each consumer: sharing the whole fragment
+// changes HGCC's instruction scheduling in the pipelined prefill kernel.
+template <int Height>
+__device__ __forceinline__ float2 score_fragment(const uint4 (&q)[kSteps], unsigned addr) {
+  int lane = threadIdx.x % 32;
+  float scores[2];
+  float acc[8] = {};
+#pragma unroll
+  for (int k = 0; k < kSteps; ++k) {
+    uint4 b = load_key<true>(addr + (k / 4) * Height * 8, k % 4);
+    auto z = q[k];
+    mma(acc, b, make_uint4(z.x, z.z, z.y, z.w));
+  }
+#pragma unroll
+  for (int g = 0; g < 2; ++g) {
+    scores[g] = reduce_transposed_heads(acc, lane & 1, g);
+  }
+  return make_float2(scores[0], scores[1]);
+}
+
 template <int R, int MW, int Height, bool WholePowerOfTwo, bool DoubleBuffered, class Sink>
 __device__ __forceinline__ void score_and_collect(const QueryTile<R, 8, MW>& s, int start,
                                                   int count, uint16_t* stage, Sink& sink) {
@@ -358,16 +388,11 @@ __device__ __forceinline__ void score_and_collect(const QueryTile<R, 8, MW>& s, 
 #pragma unroll
       for (int g = 0; g < 2; ++g) {
         int l = lane & 1;
-        const float a = fmaxf(acc[4 * g], 0.f), b = fmaxf(acc[4 * g + 1], 0.f);
-        const float c = fmaxf(acc[4 * g + 2], 0.f), e = fmaxf(acc[4 * g + 3], 0.f);
-        float u = (l ? c : a) + __shfl_xor_sync(0xffffffff, l ? a : c, 1);
-        float v = (l ? e : b) + __shfl_xor_sync(0xffffffff, l ? b : e, 1);
-        // The transposed MMA places one query in each half warp. Neighbor
-        // lanes supply its four heads in the same FP32 tree as the reference.
+        float score = reduce_transposed_heads(acc, l, g);
         int hi = (lane & 2) / 2 + 2 * g, frontier_stride = mw * 4 + hi;
         int idx = col + (jn * N + nw) * 16 + lane / 4 + 8 * l;
         sink.consider(
-            g, frontier_stride, idx, u + v,
+            g, frontier_stride, idx, score,
             s.first + frontier_stride < s.d.rows && idx < s.frontiers[hi] && idx < start + count);
       }
     }

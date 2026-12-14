@@ -871,6 +871,24 @@ def qsa_block_scores(
         columns are unspecified; selectors must receive ``complete_blocks``.
     """
 
+    traits = {"num_heads": query.shape[1], "head_dim": query.shape[2]}
+    if current_platform().is_ppu and query.dtype == torch.float8_e4m3fn:
+        from tokenspeed_kernel.ops.attention.qsa.ppu import can_use_ppu_grouped_scores
+
+        traits["ppu_grouped_scores"] = (
+            solution in (None, "ppu")
+            and resolve_kernel_override("attention", "qsa_block_scores", override)
+            in (None, "ppu", "ppu_qsa_block_scores")
+            and can_use_ppu_grouped_scores(
+                query,
+                key_cache,
+                page_table,
+                request_indices,
+                complete_blocks,
+                page_size=page_size,
+                queries_per_request=queries_per_request,
+            )
+        )
     kernel = select_kernel(
         "attention",
         "qsa_block_scores",
@@ -878,7 +896,7 @@ def qsa_block_scores(
             query=dense_tensor_format(query.dtype),
             key_cache=dense_tensor_format(key_cache.dtype),
         ),
-        traits={"num_heads": query.shape[1], "head_dim": query.shape[2]},
+        traits=traits,
         solution=solution,
         override=override,
         features=frozenset({"logits"}),
