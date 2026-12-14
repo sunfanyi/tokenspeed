@@ -114,12 +114,9 @@ The other BF16/FP16 top-512 streaming path materializes FP32 scores in a
 reusable row tile. If neither implementation fits the workspace, the portable
 streaming kernel selects blocks without allocating a global score buffer.
 
-For half-precision Q/K with four padded index heads of width 128, PPU score
-tiles with at least 32 query rows and 4,096 block columns can share K across
-up to 32 queries. The group size divides the known request width. Groups of
-16 or 32 use equally many block columns and one pipeline stage to limit
-register pressure. Ragged requests without a known uniform width score one
-query at a time.
+On PPU, the Triton scorer can share key tiles within each request.
+The group size must divide the request width. Ragged runs with no known
+width use one query per group. Warmup covers all selectable group sizes.
 
 On gfx950 the Gluon streaming registration scores and selects row chunks that
 fit `max_partial_bytes` with the gfx950 logits kernels, so both paths select

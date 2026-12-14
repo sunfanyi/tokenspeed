@@ -387,7 +387,9 @@ def test_grouped_scores_follow_request_pages_and_row_frontiers(dtype, heads):
     reference_queries = q.cpu().float()
     frontiers = lengths.cpu()
     with assert_no_triton_compile(_qwen4_exp_qsa_score_blocks_kernel):
-        for width in (24, 48, 64):
+        # 18, 21 and 25 rows per request also exercise groups of 6, 7 and 5
+        # above the launcher's small-grid cutoff.
+        for width in (3, 4, 5, 6, 7, 8, 18, 21, 24, 25, 48, 64):
             actual = score(width).cpu().view(2, width, cols)
             queries = reference_queries[: 2 * width].reshape(2, width * heads, dim)
             dots = queries @ reference_keys

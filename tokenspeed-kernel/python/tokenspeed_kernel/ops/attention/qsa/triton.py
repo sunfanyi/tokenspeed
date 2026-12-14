@@ -1727,6 +1727,7 @@ def _qwen4_exp_qsa_score_blocks_kernel(
         tl.extra.cuda.gdc_wait()
         # Successors may prepare now; their waits still protect these outputs.
         tl.extra.cuda.gdc_launch_dependents()
+    QUERY_TILE: tl.constexpr = triton.next_power_of_2(QUERY_GROUP_SIZE)
     group_start = tl.program_id(0)
     group_step = tl.num_programs(0)
     if LOOP_QUERY_GROUPS:
@@ -1740,15 +1741,21 @@ def _qwen4_exp_qsa_score_blocks_kernel(
         # Every group stays within one request, but each query keeps its own
         # complete-block frontier and output row.
         request = tl.load(request_indices + row).to(tl.int64)
-        query_offsets = tl.arange(0, QUERY_GROUP_SIZE)
-        complete = tl.load(complete_blocks + row + query_offsets).to(tl.int64)
+        query_offsets = tl.arange(0, QUERY_TILE)
+        complete = tl.load(
+            complete_blocks + row + query_offsets,
+            mask=query_offsets < QUERY_GROUP_SIZE,
+            other=0,
+        ).to(tl.int64)
         max_complete = tl.minimum(tl.max(complete, axis=0), num_blocks)
         # The grid stays bounded during graph replay. Each CTA walks only its
         # valid tiles, reusing Q when a request outgrows the launch width.
         if tile * BLOCK_N < max_complete:
-            head_offsets = tl.arange(0, BLOCK_H * QUERY_GROUP_SIZE)
+            head_offsets = tl.arange(0, BLOCK_H * QUERY_TILE)
             dim_offsets = tl.arange(0, BLOCK_D)
             head_mask = head_offsets % BLOCK_H < num_heads
+            if QUERY_GROUP_SIZE != QUERY_TILE:
+                head_mask &= head_offsets < BLOCK_H * QUERY_GROUP_SIZE
             dim_mask = dim_offsets < head_dim
             q = tl.load(
                 query
@@ -1785,7 +1792,7 @@ def _qwen4_exp_qsa_score_blocks_kernel(
                 scores = tl.sum(
                     tl.reshape(
                         tl.where(head_mask[:, None], scores, 0.0),
-                        (QUERY_GROUP_SIZE, BLOCK_H, BLOCK_N),
+                        (QUERY_TILE, BLOCK_H, BLOCK_N),
                     ),
                     axis=1,
                 )
@@ -1933,6 +1940,16 @@ def triton_qsa_block_scores(
     return logits
 
 
+@functools.lru_cache(maxsize=None)
+def _score_groups(limit: int) -> tuple[int, ...]:
+    # Up to eight queries share a full 128-column key tile on PPU. Larger
+    # groups use narrow tiles, so keep those power-of-two shapes fully used.
+    groups = {1 << i for i in range(limit.bit_length())}
+    if _is_ppu:
+        groups.update(range(1, min(limit, 8) + 1))
+    return tuple(sorted(groups, reverse=True))
+
+
 def _score_tile(query_group_size: int) -> tuple[int, int]:
     # Grouped PPU score tiles gain occupancy with a single pipeline stage.
     # The largest groups also need narrower column tiles to bound registers.
@@ -1977,7 +1994,8 @@ def score_qsa_blocks_into(
             warm_query_group = 32
             if rows >= 32 and num_blocks >= 4096:
                 max_query_group = 32
-    query_group_size = math.gcd(queries_per_request or 1, max_query_group)
+    width = queries_per_request or 1
+    query_group_size = next(g for g in _score_groups(max_query_group) if width % g == 0)
     block_n, num_stages = _score_tile(query_group_size)
     query_groups = rows // query_group_size
     sm_count = current_platform().sm_count
@@ -2023,8 +2041,7 @@ def score_qsa_blocks_into(
             warm_args[8] = warm_args[-1] = columns * page_size
             for table_stride in (1, 16, 17):
                 warm_args[-2] = table_stride
-                for power in range(warm_query_group.bit_length()):
-                    warm_group = 1 << power
+                for warm_group in _score_groups(warm_query_group):
                     warm_block_n, warm_stages = _score_tile(warm_group)
                     for loop_groups in (False, True):
                         variant = _qwen4_exp_qsa_score_blocks_kernel.warmup(
