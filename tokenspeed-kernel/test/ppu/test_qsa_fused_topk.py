@@ -291,7 +291,7 @@ def test_tree_topk_uses_per_request_prefix_across_score_tiles():
 
 @pytest.mark.parametrize("uniform,dtype", [(6, torch.bfloat16), (None, torch.float16)])
 def test_streamed_topk_across_request_and_tile_boundaries(uniform, dtype):
-    # The ten-row tile cuts through the second request. The last tile has two rows.
+    # The ten-row budget cuts through the second request, leaving a partial tile.
     rows, pages, page_size, dim = 12, 65, 16, 64
     cols = pages * page_size
     q = torch.randn(rows, 4, dim, dtype=dtype, device="cuda")

@@ -1958,6 +1958,32 @@ def _score_tile(query_group_size: int) -> tuple[int, int]:
     return 128, 2
 
 
+def ppu_score_query_groups(
+    query: torch.Tensor, rows: int, num_blocks: int, queries_per_request: int | None
+) -> tuple[int, int]:
+    """Return the PPU score tile's group size and the largest group to warm up."""
+    block_h = triton.next_power_of_2(query.shape[1])
+    limit = max(1, min(4, 16 // block_h))
+    warm_limit = limit
+    min_rows = 1
+    if (
+        block_h == 4
+        and query.shape[2] == 128
+        and query.dtype in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+    ):
+        warm_limit = 32
+        if rows >= 32 and num_blocks >= 4096:
+            limit = min_rows = 32
+    width = queries_per_request or 1
+    # Aligning a scratch tile to whole groups must keep it in the same launch bucket.
+    group = next(
+        g
+        for g in _score_groups(limit)
+        if width % g == 0 and rows - rows % g >= min_rows
+    )
+    return group, warm_limit
+
+
 def score_qsa_blocks_into(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -1977,25 +2003,24 @@ def score_qsa_blocks_into(
     use_pdl = _is_nvidia and enable_pdl
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     block_h = triton.next_power_of_2(query.shape[1])
-    # The PPU streaming path can fit only a few hundred rows in a score tile,
-    # even for long prefill runs. Choose from this tile's rows and columns.
-    max_query_group = max(1, min(4, 16 // block_h))
-    warm_query_group = max_query_group
-    if block_h == 4 and query.shape[2] == 128:
-        if _is_nvidia:
-            warm_query_group = 32
-            if rows >= 1024:
-                max_query_group = 32
-        elif _is_ppu and query.dtype in (
-            torch.bfloat16,
-            torch.float16,
-            torch.float8_e4m3fn,
-        ):
-            warm_query_group = 32
-            if rows >= 32 and num_blocks >= 4096:
-                max_query_group = 32
-    width = queries_per_request or 1
-    query_group_size = next(g for g in _score_groups(max_query_group) if width % g == 0)
+    if _is_ppu:
+        query_group_size, warm_query_group = ppu_score_query_groups(
+            query, rows, num_blocks, queries_per_request
+        )
+    else:
+        # Long uniform runs reuse K across 32 queries. With four index heads this
+        # exposes a 128-row dot to Blackwell tensor cores instead of padding a
+        # four-row dot to mma.sync's 16-row instruction. Small/ragged batches keep
+        # their latency-oriented grouping; every group stays within one request.
+        max_query_group = max(1, min(4, 16 // block_h))
+        warm_query_group = (
+            32
+            if _is_nvidia and block_h == 4 and query.shape[2] == 128
+            else max_query_group
+        )
+        if rows >= 1024:
+            max_query_group = warm_query_group
+        query_group_size = math.gcd(queries_per_request or 1, max_query_group)
     block_n, num_stages = _score_tile(query_group_size)
     query_groups = rows // query_group_size
     sm_count = current_platform().sm_count

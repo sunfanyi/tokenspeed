@@ -31,6 +31,7 @@ from pathlib import Path
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops._ppu_native import load_hgcc
+from tokenspeed_kernel.ops.attention.qsa.metadata import PackedQSASlots
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -39,7 +40,6 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
-from tokenspeed_kernel.ops.attention.qsa.metadata import PackedQSASlots
 from tokenspeed_kernel.thirdparty.sail_attention import available, qsa_attention
 
 
@@ -594,16 +594,33 @@ def ppu_qsa_block_scores(
 
 
 def prefer_ppu_prefill_topk(
-    rows: int, cols: int, queries_per_request: int | None, num_requests: int
+    query: torch.Tensor,
+    cols: int,
+    queries_per_request: int | None,
+    num_requests: int,
+    *,
+    max_partial_bytes: int,
+    fits_logits: bool,
 ) -> bool:
+    from tokenspeed_kernel.ops.attention.qsa.triton import ppu_score_query_groups
+
+    rows = query.shape[0]
+    if fits_logits and query.dtype == torch.float8_e4m3fn:
+        # Native FP8 logits use a separate cost model based on request alignment.
+        logits_group = gcd(queries_per_request or 1, 32)
+    else:
+        tile_rows = rows if fits_logits else min(rows, max_partial_bytes // (cols * 4))
+        if tile_rows < 1:
+            return True
+        logits_group, _ = ppu_score_query_groups(
+            query, tile_rows, cols, queries_per_request
+        )
     if queries_per_request is None:
         # Tile boundaries and ownership changes each start a ragged group.
         queries_per_tile = max(1.0, rows / ((rows + 31) // 32 + num_requests - 1))
     else:
         queries_per_tile = queries_per_request / ((queries_per_request + 31) // 32)
-    # The logits scorer shares K across a power-of-two divisor of the run.
     # Account for MMA utilization, K reuse, and per-row candidate selection.
-    logits_group = gcd(queries_per_request or 1, 32)
     effective_scores = rows * cols * (queries_per_tile / 32)
     score_fraction = cols / (cols + _CANDIDATES)
     effective_scores *= score_fraction * sqrt(queries_per_tile / logits_group)
@@ -625,8 +642,13 @@ def auto_ppu_prefill_topk(
 ) -> bool:
     cols = table.shape[1] * page_size
     preferred = prefer_ppu_prefill_topk(
-        query.shape[0], cols, queries_per_request, table.shape[0]
-    ) or (not fits_logits and cols * 4 > max_partial_bytes)
+        query,
+        cols,
+        queries_per_request,
+        table.shape[0],
+        max_partial_bytes=max_partial_bytes,
+        fits_logits=fits_logits,
+    )
     if not (preferred or is_warming_up()) or not can_use_ppu_prefill_topk(
         query,
         keys,
@@ -750,7 +772,10 @@ def ppu_qsa_block_topk_stream(
     use_native_prefill: bool = True,
 ) -> torch.Tensor:
     """Select logical blocks in row tiles. See ``qsa_block_topk_stream`` for arguments and returns."""
-    from tokenspeed_kernel.ops.attention.qsa.triton import score_qsa_blocks_into
+    from tokenspeed_kernel.ops.attention.qsa.triton import (
+        ppu_score_query_groups,
+        score_qsa_blocks_into,
+    )
 
     rows = query.shape[0]
     cols = page_table.shape[1] * page_size
@@ -782,12 +807,9 @@ def ppu_qsa_block_topk_stream(
     tile_rows = min(rows, max_partial_bytes // (cols * 4))
     if tile_rows < 1:
         raise ValueError("PPU QSA selection requires scratch for one FP32 score row")
-    # Align tiles to a power-of-two divisor of the request width. An odd
-    # scratch capacity must not force independent K loads for every query.
-    run = None
-    if queries_per_request is not None:
-        run = gcd(queries_per_request, 1 << (tile_rows.bit_length() - 1))
-        tile_rows -= tile_rows % run
+    # Keep every score group within one request even when scratch splits a run.
+    run, _ = ppu_score_query_groups(query, tile_rows, cols, queries_per_request)
+    tile_rows -= tile_rows % run
     scores = query.new_empty((tile_rows, cols), dtype=torch.float32)
     for start in range(0, rows, tile_rows):
         end = min(start + tile_rows, rows)
