@@ -1559,6 +1559,8 @@ ranks.
 
 For small MXFP4 batches, compatible grouped GEMMs use a 16-row tile.
 The tile choice preserves the BF16 and MXFP4 rounding boundaries.
+For up to 16 rows and 256 local experts, the DeepGEMM provider fuses
+input quantization and local routing when using this tile.
 
 ### DeepEP
 

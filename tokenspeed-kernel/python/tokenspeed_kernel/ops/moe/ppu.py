@@ -28,12 +28,14 @@ from tokenspeed_kernel.ops.moe._ppu import (
     local_route_ids,
     quantize_mxfp4,
 )
+from tokenspeed_kernel.ops.moe._ppu_fp4 import quantize_and_route
 from tokenspeed_kernel.ops.moe._triton.bf16 import _check_route_tensors, _route_outputs
 from tokenspeed_kernel.ops.moe._triton.common import _validate_topk
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.thirdparty.sail import (
+    aligned_mxfp4_moe,
     available,
     bf16_moe,
     mxfp4_moe,
@@ -137,19 +139,31 @@ def ppu_mxfp4_precomputed_moe_apply(
         raise ValueError("PPU MoE input must be contiguous BF16")
     local_experts = w.w13_weight.shape[0]
     offset = w.ep_rank * local_experts
-    ids = local_route_ids(topk_ids, offset, local_experts)
-    if not x.shape[0]:
-        output = x.new_empty((0, x.shape[1]))
-        return output if do_finalize else (output, None, ids.flatten())
-    routes, inverse = mxfp4_moe(
-        quantize_mxfp4(x),
-        (w.w13_weight, w.w13_weight_scale),
-        (w.w2_weight, w.w2_weight_scale),
-        ids,
-    )
+    w13 = w.w13_weight, w.w13_weight_scale
+    w2 = w.w2_weight, w.w2_weight_scale
+    # Distinct top-k IDs keep each expert within one M16 tile. The routing
+    # bitmap holds 256 experts. A single plan can also serve larger prefills.
+    hidden, intermediate = w.w2_weight.shape[1], w.w2_weight.shape[2] * 2
+    if (
+        0 < x.shape[0] <= 16
+        and local_experts <= 256
+        and hidden >= 512
+        and hidden % 256 == 0
+        and intermediate >= 256
+        and intermediate % 128 == 0
+    ):
+        quantized, ids, inverse, alignment = quantize_and_route(
+            x, topk_ids, offset, local_experts
+        )
+        routes = aligned_mxfp4_moe(quantized, w13, w2, alignment, rows=ids.numel())
+    else:
+        ids = local_route_ids(topk_ids, offset, local_experts)
+        if not x.shape[0]:
+            output = x.new_empty((0, x.shape[1]))
+            return output if do_finalize else (output, None, ids.flatten())
+        routes, inverse = mxfp4_moe(quantize_mxfp4(x), w13, w2, ids)
     if not do_finalize:
-        # Native alignment writes every inverse entry, including -1 for
-        # off-shard routes. Preserve that map for deferred finalization.
+        # Both alignments mark off-shard routes with -1 in the inverse map.
         return routes, None, inverse.flatten()
     return finalize_routes(
         routes, inverse, ids, topk_weights.contiguous(), local_experts, finalize=True

@@ -82,6 +82,13 @@ def _quantize_mxfp4_kernel(
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
+    _quantize_mxfp4_block(x, codes, scales, row, block, K, SCALE_PAIRS)
+
+
+@triton.jit
+def _quantize_mxfp4_block(
+    x, codes, scales, row, block, K: tl.constexpr, SCALE_PAIRS: tl.constexpr
+):
     columns = block * 128 + tl.arange(0, 128)
     values = tl.load(x + row * K + columns, columns < K, other=0).to(tl.float32)
     groups = tl.reshape(values, (4, 32))
