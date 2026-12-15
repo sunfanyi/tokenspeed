@@ -100,6 +100,10 @@ and a workspace holding just one row: 64 bytes per 256 columns (rounded up),
 8 bytes per candidate for at least 1,024 candidates, and 8 bytes for counters
 and threshold. The output is separate. Automatic dispatch estimates the benefit
 from score volume, query-tile utilization and K reuse across a request.
+For PPU top-512 prefill in `auto` mode, when physical slots are materialized
+after selection, the 32 MiB streaming budget can grow up to the smaller of
+the logits budget and the slot matrix size. This lets more queries from
+each request share a scoring pass.
 The fused scorer reuses each query tile across eight sampling intervals and
 prefetches the next key tile while collecting candidates for the current tile.
 One thread block per row selects the final candidates. Rows whose candidate
