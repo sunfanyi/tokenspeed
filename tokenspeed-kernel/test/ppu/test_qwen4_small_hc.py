@@ -23,10 +23,10 @@
 import pytest
 import torch
 from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.gemm._ppu.striped import _striped_bf16_mm
 from tokenspeed_kernel.ops.residual import gated_residual_mix
 from tokenspeed_kernel.ops.residual._ppu.ordered_projection import (
     _ordered_hc_epilogue,
-    _striped_hc_projection,
 )
 from tokenspeed_kernel.ops.residual.ppu import _load_fused_hc
 from tokenspeed_kernel.ops.residual.triton import _launch_projection_epilogue
@@ -88,7 +88,7 @@ def test_small_hc_launches_ordered_projection(hidden, rank, width, padded_width,
     finally:
         launches.remove(record_launch)
 
-    for expected in ("_striped_hc_projection", "_ordered_hc_epilogue"):
+    for expected in ("_striped_bf16_mm", "_ordered_hc_epilogue"):
         assert any(expected in kernel for kernel in kernels), (expected, kernels)
 
 
@@ -137,7 +137,7 @@ def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
     # Warm one row count per split-K schedule.
     for rows in (4, 28, 33):
         check(rows)
-    with assert_no_triton_compile(_striped_hc_projection, _ordered_hc_epilogue):
+    with assert_no_triton_compile(_striped_bf16_mm, _ordered_hc_epilogue):
         for rows in (2, 3, 5, 7, 8, 12, 15, 16, 17, 23, 24, 31, 32, 48, 63, 64):
             check(rows)
     for rows in (1, 25, 27, 65):

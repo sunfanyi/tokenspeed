@@ -36,8 +36,10 @@ from tokenspeed_kernel.ops.moe._ppu import (
 from tokenspeed_kernel.ops.moe._triton.bf16 import _stage1_kernel, _stage2_kernel
 from tokenspeed_kernel.ops.moe._triton.common import _routing_kernel
 from tokenspeed_kernel.ops.moe.routed_norm import gather_moe_routes
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
-from utils import assert_no_triton_compile
+from tokenspeed_kernel.profiling import ShapeCapture
+from utils import assert_no_triton_compile, assert_warmup_covers
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_ppu, reason="T-HEAD PPU required"
@@ -282,6 +284,53 @@ def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution)
         do_finalize=False,
     )
     assert empty_routes.shape == (0, hidden) and empty_map.numel() == 0
+
+
+@pytest.mark.parametrize(
+    "n,k,sizes",
+    [
+        (256, 2048, (2, 28, 29, 32, 33, 96, 97, 128)),
+        (512, 2560, (2, 14, 15, 16, 17, 32, 33, 64)),
+    ],
+)
+def test_small_n_bf16_gemm(n, k, sizes):
+    from tokenspeed_kernel.ops.gemm._ppu.striped import (
+        _reduce_stripes,
+        _striped_bf16_mm,
+    )
+
+    torch.manual_seed(731)
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    x = weight.new_empty((sizes[-1] + 1, k)).normal_()
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            mm(x, weight)
+
+    def check(rows):
+        out = x.new_empty((rows, n))
+        assert mm(x[:rows], weight, out=out) is out
+        assert capture._records[-1].kernel_name == "ppu_mm_bf16_small_n"
+        torch.testing.assert_close(out, F.linear(x[:rows], weight), rtol=0, atol=0)
+
+    capture = ShapeCapture.get()
+    previous = capture.enabled
+    capture.enabled = True
+    try:
+        assert_warmup_covers((_striped_bf16_mm, _reduce_stripes), warm, check, sizes)
+    finally:
+        capture.enabled = previous
+        capture.clear()
+
+
+def test_small_n_bf16_rejects_incompatible_storage():
+    x = torch.randn(16, 2048, device="cuda", dtype=torch.bfloat16)
+    weight = x.new_empty((256, 2048))
+    with pytest.raises(ValueError, match="Unsupported small-N GEMM shapes"):
+        mm(x, weight[:, :1024].contiguous())
+    padded = x.new_empty((16, 272))
+    with pytest.raises(ValueError, match="contiguous"):
+        mm(x, weight, out=padded[:, :256], override="ppu_mm_bf16_small_n")
 
 
 @pytest.mark.parametrize("rows,n,k", [(1, 640, 2560), (17, 2560, 160)])

@@ -1171,6 +1171,7 @@ def mm(
         # when this rank's actual GEMM retains the generic biased path.
         autotune_bf16_gemm(A, B)
         if is_warming_up():
+            warm_ppu_mm_bf16_small_n(B)
             warm_tgv_decode_gemm(A, B)
             warm_gluon_mm_a16w16_skinny(A, B)
             warm_gluon_mm_a16w16_pipelined(A, B)
@@ -5803,7 +5804,7 @@ import tokenspeed_kernel.ops.gemm.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.native  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.ppu  # noqa: E402,F401
+from tokenspeed_kernel.ops.gemm.ppu import warm_ppu_mm_bf16_small_n  # noqa: E402
 import tokenspeed_kernel.ops.gemm.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.triton_fp8_channel  # noqa: E402,F401
 import tokenspeed_kernel.ops.gemm.trtllm  # noqa: E402,F401

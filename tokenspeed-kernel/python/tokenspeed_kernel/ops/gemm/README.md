@@ -550,6 +550,12 @@ and rejects unsupported scale arguments. Its cached callable uses runtime row
 counts, so changing M does not add specializations. The provider is optional;
 builds without this FlashInfer module retain the registered kernels.
 
+On T-HEAD PPU 1.5, `ppu_mm_bf16_small_n` uses the ordered BF16 projection
+shared with HC. The schedule matches the vendor's K accumulation order to
+preserve router top-k decisions. It covers 2–128 rows for [256, 2048] weights
+and 2–64 for [512, 2560]. Startup warms each schedule even when the initial
+prefill exceeds those ranges. Other shapes keep the existing GEMM selection.
+
 ## Cluster split-K projection
 
 On SM107, `cute_dsl_splitk_projection` serves two Kimi K3 MoE front

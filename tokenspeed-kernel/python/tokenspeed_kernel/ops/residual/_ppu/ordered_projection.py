@@ -22,46 +22,7 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-
-
-@triton.jit(do_not_specialize=["rows"])
-def _striped_hc_projection(
-    x,
-    weight,
-    partial,
-    rows,
-    K: tl.constexpr,
-    WIDTH: tl.constexpr,
-    SPLITS: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    STRIPE_K: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM)
-    col = tl.program_id(1) * BN + tl.arange(0, BN)
-    split = tl.program_id(2)
-    acc = tl.full((BM, BN), 0, tl.float32)
-    tiles_per_stripe: tl.constexpr = STRIPE_K // BK
-    for step in range(tl.cdiv(K, STRIPE_K * SPLITS) * tiles_per_stripe):
-        stripe = step // tiles_per_stripe * SPLITS + split
-        offset = stripe * STRIPE_K + step % tiles_per_stripe * BK
-        inner = offset + tl.arange(0, BK)
-        mask_a = row[:, None] < rows
-        mask_b = col[None, :] < WIDTH
-        if K % (STRIPE_K * SPLITS) != 0:
-            mask_a = mask_a & (inner[None, :] < K)
-            mask_b = mask_b & (inner[:, None] < K)
-        a = tl.load(x + row[:, None] * K + inner[None, :], mask=mask_a, other=0)
-        b = tl.load(
-            weight + col[None, :].to(tl.int64) * K + inner[:, None],
-            mask=mask_b,
-            cache_modifier=".cg" if STRIPE_K > BK else "",
-            other=0,
-        )
-        acc = tl.dot(a, b, acc)
-    index = (split.to(tl.int64) * rows + row[:, None]) * WIDTH + col[None, :]
-    tl.store(partial + index, acc, mask=(row[:, None] < rows) & (col[None, :] < WIDTH))
+from tokenspeed_kernel.ops.gemm._ppu.striped import _striped_bf16_mm
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -123,9 +84,7 @@ def ordered_projection(
     inject = (
         normalized.new_empty((rows, hc_count)) if projection_rows > lowrank else None
     )
-    _striped_hc_projection[
-        (triton.cdiv(rows, bm), triton.cdiv(projection_rows, bn), splits)
-    ](
+    _striped_bf16_mm[(triton.cdiv(rows, bm), triton.cdiv(projection_rows, bn), splits)](
         normalized,
         weight,
         partial,
