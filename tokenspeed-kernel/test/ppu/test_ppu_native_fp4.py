@@ -49,12 +49,9 @@ pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="PPU requi
 def test_fused_experts_retain_bf16_boundary(
     hidden, intermediate, experts, topk, solution
 ):
-    from tokenspeed_kernel.ops.moe._ppu import (
-        finalize_routes,
-        local_route_ids,
-        quantize_mxfp4,
-    )
     from tokenspeed_kernel.thirdparty.sail import mxfp4_moe
+    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import quantize_mxfp4
+    from tokenspeed_kernel_ppu.ops.moe.routing import finalize_routes, local_route_ids
 
     torch.manual_seed(731 if solution is None else 902)
     module = Experts(hidden, intermediate, experts, 0)
@@ -134,10 +131,10 @@ def test_fused_experts_retain_bf16_boundary(
 )
 def test_route_order_and_graph_specialization(num_experts, topk):
     """Check live blocks, sentinel padding and off-rank slots before either GEMM."""
-    from tokenspeed_kernel.ops.moe._ppu import quantize_mxfp4
-    from tokenspeed_kernel.ops.moe._ppu_fp4 import (
+    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import (
         _quantize_and_route_kernel,
         quantize_and_route,
+        quantize_mxfp4,
     )
     from utils import assert_no_triton_compile
 

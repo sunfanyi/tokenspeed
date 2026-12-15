@@ -325,8 +325,13 @@ def select_qsa_sparse_attention_kernel(
         "ppu_flash_attention_qsa_fp8",
     )
     if current_platform().is_ppu and not force_fa3:
-        from ._ppu_tilelang.common import MAX_SLOTS, can_group_blocks
-        from ._ppu_tilelang.heuristics import fits_prepare_workspace
+        from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.common import (
+            MAX_SLOTS,
+            can_group_blocks,
+        )
+        from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.heuristics import (
+            fits_prepare_workspace,
+        )
 
         # Long, ragged GQA8 prefills use the four-query physical-block
         # union. Single-row decode compacts slots without group metadata.
@@ -531,7 +536,9 @@ def qsa_sparse_attention(
     if is_warming_up() and max_seqlen_q is not None and current_platform().is_ppu:
         bounds = get_decode_warmup_bounds()
         if bounds is not None:
-            from ._ppu_tilelang.warmup import warmup_decode
+            from tokenspeed_kernel.ops.attention.qsa.ppu_tilelang_warmup import (
+                warmup_decode,
+            )
 
             warmup_decode(
                 q,

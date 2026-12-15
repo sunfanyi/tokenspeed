@@ -4,10 +4,14 @@
 import tilelang
 import torch
 from tilelang import language as T
-
-from .common import _SMEM_ALIGN, can_group_blocks
-from .heuristics import get_prepare_configs
-from .op import cached_build
+from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.common import (
+    _SMEM_ALIGN,
+    can_group_blocks,
+)
+from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.heuristics import (
+    get_prepare_configs,
+)
+from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.op import cached_build
 
 _PREPARE_PASS_CONFIGS = {
     # Barriers are explicit; automatic ThreadSync aborts on counts[] in shared.dyn.
@@ -485,7 +489,9 @@ def build_prepare(
 
 def prepare_slots(indices, num_slots, block_q, batches, prefill_metadata=None):
     """Group physical candidates, retaining each query's visibility mask."""
-    from .single import compact_single_row
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.single import (
+        compact_single_row,
+    )
 
     queries, width = indices.shape
     groups = tilelang.cdiv(queries, block_q)

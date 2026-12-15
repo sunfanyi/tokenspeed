@@ -27,12 +27,6 @@ from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
 from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
-from tokenspeed_kernel.ops.moe._ppu import (
-    _finalize_kernel,
-    _quantize_mxfp4_kernel,
-    finalize_routes,
-    quantize_mxfp4,
-)
 from tokenspeed_kernel.ops.moe._triton.bf16 import _stage1_kernel, _stage2_kernel
 from tokenspeed_kernel.ops.moe._triton.common import _routing_kernel
 from tokenspeed_kernel.ops.moe.routed_norm import gather_moe_routes
@@ -40,6 +34,13 @@ from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture
 from utils import assert_no_triton_compile, assert_warmup_covers
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import (
+        _quantize_mxfp4_kernel,
+        quantize_mxfp4,
+    )
+    from tokenspeed_kernel_ppu.ops.moe.routing import _finalize_kernel, finalize_routes
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_ppu, reason="T-HEAD PPU required"
@@ -294,7 +295,7 @@ def test_mxfp4_moe(rows, hidden, intermediate, experts, topk, ep_rank, solution)
     ],
 )
 def test_small_n_bf16_gemm(n, k, sizes):
-    from tokenspeed_kernel.ops.gemm._ppu.striped import (
+    from tokenspeed_kernel_ppu.ops.gemm.striped import (
         _reduce_stripes,
         _striped_bf16_mm,
     )

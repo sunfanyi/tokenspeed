@@ -3,11 +3,13 @@
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention
-from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.common import is_available
-from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.op import _cached_build
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.common import is_available
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.op import _cached_build
 
 
 @pytest.mark.skipif(
@@ -19,8 +21,9 @@ def test_max_decode_batch_warms_reachable_tilelang_variants(
     query_width, override, monkeypatch
 ):
     from tilelang import tvm
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import op, warmup
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.heuristics import (
+    from tokenspeed_kernel.ops.attention.qsa import ppu_tilelang_warmup as warmup
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang import op
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.heuristics import (
         get_optimal_configs,
     )
 

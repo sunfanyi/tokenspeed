@@ -195,12 +195,12 @@ change.
 * `tokenspeed` runtime dependencies should stay vendor-neutral.
 * Runtime code should use `tokenspeed-kernel` as its only kernel package
   boundary.
-* For multi-silicon support (CUDA, ROCm, and NPU), keep
+* For multi-silicon support (CUDA, ROCm, NPU, and PPU), keep
   `python/tokenspeed/runtime/` hardware-agnostic and portable. Avoid `if`/`else`
   branches based on device type wherever possible. Put device-specific
   branching and implementations in `tokenspeed-kernel`,
-  `tokenspeed-kernel-amd`, and `tokenspeed-kernel-npu`, behind the common
-  kernel interface.
+  `tokenspeed-kernel-amd`, `tokenspeed-kernel-npu`, and `tokenspeed-kernel-ppu`
+  behind the common kernel interface.
 * Third-party kernel libraries belong under `tokenspeed-kernel`; avoid direct
   runtime dependencies or imports that bypass it.
 * Model Hub access belongs behind `tokenspeed.runtime.model_hub`; avoid direct

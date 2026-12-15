@@ -75,6 +75,10 @@ def _load_adapter(*, is_npu, is_ppu=False):
         if is_ppu:
             modules["tokenspeed_triton"] = None
     with patch.dict(sys.modules, modules):
+        if is_ppu:
+            # Load the provider against this test's SDK even on PPU workers.
+            sys.modules.pop("tokenspeed_kernel_ppu", None)
+            sys.modules.pop("tokenspeed_kernel_ppu._triton", None)
         adapter = runpy.run_path(str(ADAPTER))
     return adapter, modules
 
@@ -131,7 +135,8 @@ class TestGluonAdapter:
         assert adapter["gl"] is modules["tokenspeed_triton.experimental.gluon.language"]
 
 
-def test_ppu_preserves_sdk_triton_imports():
+def test_ppu_preserves_sdk_triton_imports(monkeypatch):
+    monkeypatch.syspath_prepend(ROOT / "tokenspeed-kernel-ppu/python")
     adapter, modules = _load_adapter(is_npu=False, is_ppu=True)
     with patch.dict(sys.modules, modules):
         with adapter["redirect_triton_to_tokenspeed_triton"]():

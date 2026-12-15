@@ -5,8 +5,10 @@ from functools import partial
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention
-from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.common import is_available
 from tokenspeed_kernel.platform import current_platform
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.common import is_available
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_ppu or not is_available(), reason="requires PPU TileLang"
@@ -184,7 +186,7 @@ def test_misaligned_contiguous_query(dtype, heads):
 
 @pytest.mark.parametrize("pool", [1 << 26, 1 << 27, (1 << 31) - 1])
 def test_union_large_physical_addresses(pool):
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.prepare_indices import (
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.prepare_indices import (
         prepare_slots,
     )
 
@@ -283,11 +285,11 @@ def test_default_with_physical_slots_only(dtype, query_width, expected):
 
 @pytest.mark.parametrize("page_size", [16, 6])
 def test_prefill_logical_blocks_with_permuted_pages(monkeypatch, page_size):
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import prepare_indices
     from tokenspeed_kernel.ops.attention.qsa.metadata import (
         QSASparseMetadata,
         QSAWorkspace,
     )
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang import prepare_indices
 
     block_size, nrows, split = 4, 525, 258
     positions = torch.cat([torch.arange(7, split + 7), torch.arange(nrows - split)])
@@ -383,7 +385,7 @@ def test_prefill_logical_blocks_with_permuted_pages(monkeypatch, page_size):
 def test_grouped_slots_preserve_each_query_multiset(block_size):
     from types import SimpleNamespace
 
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.prepare_indices import (
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.prepare_indices import (
         prepare_slots,
     )
 
@@ -471,7 +473,7 @@ def test_ragged_prefill_provider_with_groupable_slots(heads, kv_heads, expected)
 
 
 def test_only_automatic_prelaunch_compile_errors_use_sail(monkeypatch):
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import attention_kernel, op
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang import attention_kernel, op
 
     q = torch.zeros((1, 8, 256), device="cuda", dtype=torch.bfloat16)
     k = torch.zeros((64, 1, 256), device="cuda", dtype=torch.float8_e4m3fn)
@@ -515,12 +517,12 @@ def test_only_automatic_prelaunch_compile_errors_use_sail(monkeypatch):
 @pytest.mark.parametrize("logical", [False, True], ids=["indices", "block_union"])
 def test_prepare_build_fallback_and_execution_errors(monkeypatch, logical):
     from tilelang.jit.exceptions import EagerJITBuildError
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import op, prepare_indices
     from tokenspeed_kernel.ops.attention.qsa.metadata import (
         QSASparseMetadata,
         QSAWorkspace,
     )
     from tokenspeed_kernel.ops.attention.qsa.ppu import ppu_tilelang_sparse_qsa
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang import op, prepare_indices
 
     # With 66 query rows verify processes two rows per tile.
     rows = 66
@@ -670,9 +672,9 @@ def test_packed_tree_slots_live_graph(dtype):
 def test_tree_decode_warmup(monkeypatch, query_width):
     from tilelang import tvm
     from tokenspeed_kernel.ops.attention.qsa import PackedQSASlots
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import prepare_indices
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang.op import _cached_build
     from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang import prepare_indices
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.op import _cached_build
 
     max_batch = 16
     rows = max_batch * query_width

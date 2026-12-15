@@ -23,12 +23,6 @@
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel.ops.moe._ppu import (
-    finalize_routes,
-    local_route_ids,
-    quantize_mxfp4,
-)
-from tokenspeed_kernel.ops.moe._ppu_fp4 import quantize_and_route
 from tokenspeed_kernel.ops.moe._triton.bf16 import _check_route_tensors, _route_outputs
 from tokenspeed_kernel.ops.moe._triton.common import _validate_topk
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
@@ -129,6 +123,9 @@ def ppu_mxfp4_precomputed_moe_apply(
     result is BF16 [tokens,hidden], or expert-sorted rows and their index map
     for deferred finalization. The caller owns any EP reduction.
     """
+    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import quantize_and_route, quantize_mxfp4
+    from tokenspeed_kernel_ppu.ops.moe.routing import finalize_routes, local_route_ids
+
     del router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
     if plan["activation_scale_calculation_mode"] != "ceil":
         raise ValueError("PPU W4A4 MoE requires round-up MXFP4 activation scales")
@@ -220,6 +217,8 @@ def deep_gemm_ppu_bf16_precomputed_moe_apply(
     Global top-k IDs outside the local shard contribute zero. Return weighted
     token rows, or unweighted expert-sorted rows for deferred finalization.
     """
+    from tokenspeed_kernel_ppu.ops.moe.routing import finalize_routes, local_route_ids
+
     del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
     if topk_ids is None or topk_weights is None:
         raise ValueError("PPU MoE requires precomputed expert IDs and weights")
@@ -268,6 +267,8 @@ def ppu_bf16_precomputed_moe_apply(
     enable_pdl: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
     """Run portable BF16 expert stages on PPU, with caller-owned EP reduction."""
+    from tokenspeed_kernel_ppu.ops.moe.routing import finalize_routes
+
     del router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
     if plan.get("precision_policy", "default") != "default":
         raise ValueError("PPU BF16 MoE supports the default precision policy")

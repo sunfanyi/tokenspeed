@@ -30,10 +30,14 @@ from tokenspeed_kernel.ops.attention.qsa import (
     resolve_ppu_qsa_backend,
     select_qsa_sparse_attention_kernel,
 )
-from tokenspeed_kernel.ops.attention.qsa.ppu import _prepare_qsa_metadata_kernel
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.attention.qsa.metadata import (
+        _prepare_qsa_metadata_kernel,
+    )
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_ppu, reason="T-HEAD PPU required"
@@ -168,7 +172,7 @@ def test_sail_qsa_numerics_and_graph(
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_explicit_fa3_uses_sail_without_tilelang_prepare(dtype, monkeypatch):
-    from tokenspeed_kernel.ops.attention.qsa._ppu_tilelang import heuristics
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang import heuristics
 
     def unexpected(*args):
         pytest.fail("FA3 dispatch consulted the TileLang prepare kernel")

@@ -20,7 +20,8 @@
 
 """Striped PPU BF16 projection with ordered FP32 reduction."""
 
-from tokenspeed_kernel._triton import tl, triton
+import torch
+from tokenspeed_kernel_ppu._triton import tl, triton
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -71,3 +72,38 @@ def _reduce_stripes(partial, out, rows, N: tl.constexpr, SPLITS: tl.constexpr):
     for split in tl.static_range(SPLITS):
         total += tl.load(partial + split * stride + offset)
     tl.store(out + offset, total)
+
+
+def striped_bf16_mm(
+    A: torch.Tensor, B: torch.Tensor, out: torch.Tensor | None, splits: int, stripe: int
+) -> torch.Tensor:
+    """Project A onto rows of B using the specified split-K reduction order."""
+    m, k = A.shape
+    n = B.shape[0]
+    if splits == 1:
+        bm, bn, bk, warps = 16, 16, 256, 2
+    elif stripe == 32:
+        bm, bn, bk, warps = 16, 64, 32, 4
+    else:
+        bm, bn, bk, warps = 32, 32, 128, 4
+    if out is None:
+        out = A.new_empty((m, n), dtype=A.dtype)
+    partial = out if splits == 1 else A.new_empty((splits, m, n), dtype=torch.float32)
+    _striped_bf16_mm[(triton.cdiv(m, bm), n // bn, splits)](
+        A,
+        B,
+        partial,
+        m,
+        k,
+        n,
+        splits,
+        bm,
+        bn,
+        bk,
+        stripe,
+        num_warps=warps,
+        num_stages=4,
+    )
+    if splits > 1:
+        _reduce_stripes[(m * n // 128,)](partial, out, m, n, splits, num_warps=4)
+    return out

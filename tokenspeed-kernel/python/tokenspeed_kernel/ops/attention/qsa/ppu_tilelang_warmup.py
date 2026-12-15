@@ -4,9 +4,12 @@ from functools import lru_cache
 from weakref import WeakKeyDictionary
 
 import torch
-
-from ..metadata import PackedQSASlots
-from .heuristics import fits_prepare_workspace, get_optimal_configs, get_prepare_configs
+from tokenspeed_kernel.ops.attention.qsa.metadata import PackedQSASlots
+from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.heuristics import (
+    fits_prepare_workspace,
+    get_optimal_configs,
+    get_prepare_configs,
+)
 
 # TVM links each module on its first call on each device. Keep no model or
 # tensors alive, and discard the entry when its compiled attention is evicted.
@@ -119,8 +122,14 @@ def warmup_decode(
         )
         if kernel.name != "ppu_tilelang_sparse_qsa":
             continue
-        from .op import TileLangCompileError, _build_attention, attention
-        from .prepare_indices import build_prepare
+        from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.op import (
+            TileLangCompileError,
+            _build_attention,
+            attention,
+        )
+        from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.prepare_indices import (
+            build_prepare,
+        )
 
         try:
             compiled = _build_attention(

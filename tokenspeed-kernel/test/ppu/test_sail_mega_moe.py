@@ -38,7 +38,6 @@ from tokenspeed_kernel.ops.moe import (
     moe_warmup,
 )
 from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
-from tokenspeed_kernel.ops.moe.ppu_mega_moe import _mask_routes_kernel
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.sail_mega_moe import destroy_buffers
 from tokenspeed_kernel.workspace import register_workspace_region
@@ -243,6 +242,8 @@ def test_native_mega_moe_graph_and_lifecycle(world, target_shape):
 @pytest.mark.parametrize("padded,steps", [(4, 1), (8, 4), (9, 1), (17, 4)])
 def test_sharded_graph_mask(ep_size, padded, steps):
     """One replay count pair masks the global suffix across uneven shards."""
+    from tokenspeed_kernel_ppu.ops.moe.routing import mask_routes
+
     rows, topk = padded * steps, 10
     counts = torch.tensor([padded, padded], device="cuda", dtype=torch.int32)
     ids = torch.arange(rows * topk, device="cuda", dtype=torch.int32).view(rows, topk)
@@ -252,9 +253,7 @@ def test_sharded_graph_mask(ep_size, padded, steps):
         start = 0
         for shard in torch.tensor_split(ids, ep_size):
             if shard.shape[0]:
-                _mask_routes_kernel[((shard.numel() + 255) // 256,)](
-                    shard, output[start:], counts, shard.shape[0], start, rows, topk
-                )
+                mask_routes(shard, output[start:], counts, start, rows)
                 start += shard.shape[0]
 
     mask()

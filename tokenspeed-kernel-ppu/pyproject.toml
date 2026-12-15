@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69.5.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokenspeed-kernel-ppu"
+version = "0.1.0"
+description = "TokenSpeed kernels for T-HEAD PPU."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = ["filelock"]
+
+[project.urls]
+Homepage = "https://github.com/lightseekorg/tokenspeed/tree/main/tokenspeed-kernel-ppu"
+Repository = "https://github.com/lightseekorg/tokenspeed"
+
+[tool.setuptools]
+license-files = ["LICENSE", "THIRDPARTYNOTICES"]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+"tokenspeed_kernel_ppu.ops.attention.qsa" = ["native/*.cu", "native/*.cuh"]
+"tokenspeed_kernel_ppu.ops.attention.qsa.tilelang" = ["LICENSE"]
+"tokenspeed_kernel_ppu.ops.residual" = ["*.cu"]

@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -157,10 +156,7 @@ def ppu_mm_bf16_small_n(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Project BF16 rows onto a small bank of BF16 weights, rounding once."""
-    from tokenspeed_kernel.ops.gemm._ppu.striped import (
-        _reduce_stripes,
-        _striped_bf16_mm,
-    )
+    from tokenspeed_kernel_ppu.ops.gemm.striped import striped_bf16_mm
 
     if (
         A_scales is not None
@@ -183,30 +179,4 @@ def ppu_mm_bf16_small_n(
     for limit, splits, stripe in _SMALL_N_STRIPES[n, k]:
         if m <= limit:
             break
-    if splits == 1:
-        bm, bn, bk, warps = 16, 16, 256, 2
-    elif stripe == 32:
-        bm, bn, bk, warps = 16, 64, 32, 4
-    else:
-        bm, bn, bk, warps = 32, 32, 128, 4
-    if out is None:
-        out = A.new_empty((m, n), dtype=out_dtype)
-    partial = out if splits == 1 else A.new_empty((splits, m, n), dtype=torch.float32)
-    _striped_bf16_mm[(triton.cdiv(m, bm), n // bn, splits)](
-        A,
-        B,
-        partial,
-        m,
-        k,
-        n,
-        splits,
-        bm,
-        bn,
-        bk,
-        stripe,
-        num_warps=warps,
-        num_stages=4,
-    )
-    if splits > 1:
-        _reduce_stripes[(m * n // 128,)](partial, out, m, n, splits, num_warps=4)
-    return out
+    return striped_bf16_mm(A, B, out, splits, stripe)

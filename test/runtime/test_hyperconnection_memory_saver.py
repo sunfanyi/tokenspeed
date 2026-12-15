@@ -351,9 +351,9 @@ def test_packed_prefill_weights_survive_release(hidden, rank) -> None:
 
 
 def _check_ppu_qwen_projection_release(hidden, rank):
-    from tokenspeed_kernel.ops.moe._ppu import local_route_ids
     from tokenspeed_kernel.ops.residual import gated_residual_mix
     from tokenspeed_kernel.workspace import register_workspace_region
+    from tokenspeed_kernel_ppu.ops.moe.routing import local_route_ids
 
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,

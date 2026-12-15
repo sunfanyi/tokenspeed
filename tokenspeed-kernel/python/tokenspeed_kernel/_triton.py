@@ -77,19 +77,16 @@ if _IS_NPU:
 
     gluon = _UnavailableGluon()
 elif _IS_PPU:
-    # The SDK's Triton emits PPU binaries; tokenspeed-triton targets CUDA/ROCm.
-    import triton
-    import triton.experimental.gluon.language as gl
-    from triton import language as tl
-    from triton.experimental import gluon
-    from triton.language.core import _aggregate as aggregate
-    from triton.language.extra import libdevice
-    from triton.tools.tensor_descriptor import TensorDescriptor
-
-    try:
-        import triton.profiler as proton
-    except ImportError:
-        proton = None
+    from tokenspeed_kernel_ppu._triton import (
+        TensorDescriptor,
+        aggregate,
+        gl,
+        gluon,
+        libdevice,
+        proton,
+        tl,
+        triton,
+    )
 else:
     import tokenspeed_triton as triton
     import tokenspeed_triton.experimental.gluon.language as gl

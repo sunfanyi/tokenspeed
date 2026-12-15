@@ -22,15 +22,10 @@
 
 from __future__ import annotations
 
-import logging
-import subprocess
-from functools import cache
 from math import gcd, sqrt
-from pathlib import Path
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops._ppu_native import load_hgcc
+from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.ops.attention.qsa.metadata import PackedQSASlots
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
@@ -42,54 +37,11 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.thirdparty.sail_attention import available, qsa_attention
 
-
-@triton.jit(
-    do_not_specialize=["width", "stride_row", "stride_column", "cache_slots"],
-    do_not_specialize_on_alignment=[
-        "width",
-        "stride_row",
-        "stride_column",
-        "cache_slots",
-    ],
-)
-def _prepare_qsa_metadata_kernel(
-    selected,
-    slots,
-    counts,
-    cu_seqlens_q,
-    q_descale,
-    k_descale,
-    v_descale,
-    width,
-    stride_row,
-    stride_column,
-    cache_slots,
-    k_scale,
-    v_scale,
-    KV_HEADS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    columns = tl.arange(0, BLOCK)
-    indices = tl.load(
-        selected + row * stride_row + columns.to(tl.int64) * stride_column,
-        columns < width,
-        other=-1,
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.attention.qsa import topk as ppu_topk
+    from tokenspeed_kernel_ppu.ops.attention.qsa.metadata import (
+        _prepare_qsa_metadata_kernel,
     )
-    valid = (columns < width) & (indices > 0) & (indices < cache_slots)
-    destination = tl.cumsum(valid.to(tl.int32)) - 1
-    tl.store(slots + row * width + destination, indices.to(tl.int32), valid)
-    tl.store(counts + row, tl.sum(valid.to(tl.int32)))
-    tl.store(cu_seqlens_q + row, row)
-    if row == 0:
-        rows = tl.num_programs(0).to(tl.int64)
-        tl.store(cu_seqlens_q + rows, rows)
-    if q_descale is not None:
-        heads = tl.arange(0, triton.next_power_of_2(KV_HEADS))
-        offsets = row * KV_HEADS + heads
-        tl.store(q_descale + offsets, 1.0, heads < KV_HEADS)
-        tl.store(k_descale + offsets, k_scale, heads < KV_HEADS)
-        tl.store(v_descale + offsets, v_scale, heads < KV_HEADS)
 
 
 _COMMON_TRAITS = {
@@ -270,7 +222,9 @@ def ppu_flash_attention_qsa(
 
 
 def _tilelang_available():
-    from ._ppu_tilelang.common import is_available
+    if not current_platform().is_ppu:
+        return False
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.common import is_available
 
     return is_available()
 
@@ -324,7 +278,10 @@ def ppu_tilelang_sparse_qsa(
     allow_compile_fallback=False,
 ):
     """Attend to compact tree paths or unions of physical slots."""
-    from ._ppu_tilelang.op import TileLangCompileError, attention
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.op import (
+        TileLangCompileError,
+        attention,
+    )
 
     if q_scale is not None:
         scale *= q_scale
@@ -361,12 +318,6 @@ def ppu_tilelang_sparse_qsa(
         )
 
 
-@cache
-def _load_fused_qsa_topk():
-    source = Path(__file__).with_name("_ppu") / "fused_qsa_topk.cu"
-    return load_hgcc(source, "tokenspeed_qsa_topk_")
-
-
 @register_kernel(
     "attention",
     "qsa_block_topk_select",
@@ -385,68 +336,8 @@ def ppu_qsa_block_topk_select(
     if logits.ndim != 2 or logits.dtype != torch.float32 or topk != 512:
         raise ValueError("PPU QSA top-512 requires a 2D FP32 score matrix")
     output = logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
-    _select_blocks_into(logits, lengths, output)
+    ppu_topk.select_blocks_into(logits, lengths, output)
     return output
-
-
-def _select_blocks_into(
-    logits: torch.Tensor, lengths: torch.Tensor, output: torch.Tensor
-) -> None:
-    rows, cols = logits.shape
-    if lengths.shape != (rows,) or lengths.device != logits.device:
-        raise ValueError(
-            "QSA lengths must have one element per row on the score device"
-        )
-    if lengths.dtype not in (torch.int32, torch.int64):
-        raise ValueError("QSA lengths must be int32 or int64")
-    if cols > torch.iinfo(torch.int32).max:
-        raise ValueError("QSA block IDs must fit in int32")
-    if rows == 0 or cols == 0:
-        output.fill_(-1)
-        return
-    with torch.cuda.device(logits.device):
-        _load_fused_qsa_topk().fused_qsa_topk(logits, lengths, output)
-
-
-# Each 256-key span contributes 16 samples. The fused scoring pass keeps
-# complete FP32 candidates and logical IDs. The exact repair reuses those slots.
-_CANDIDATES = 4096
-
-
-_prefill_modules = {}
-
-
-def _build_prefill_topk(dtype):
-    directory = Path(__file__).with_name("_ppu")
-    headers = tuple(sorted(directory.glob("qsa_*.cuh")))
-    try:
-        return load_hgcc(
-            directory / "fused_qsa_prefill.cu",
-            "tokenspeed_qsa_",
-            headers,
-            defines=("QSA_INDEX_FP8",) if dtype is torch.float8_e4m3fn else (),
-        )
-    except (ImportError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-        logging.getLogger(__name__).warning(
-            "PPU QSA prefill build/load failed: %s", exc
-        )
-        return exc.with_traceback(None)
-
-
-def _load_prefill_topk(device, dtype, *, required: bool = True):
-    if dtype not in _prefill_modules:
-        with torch.cuda.device(device):
-            if torch.cuda.is_current_stream_capturing():
-                if required:
-                    raise RuntimeError("Warm up PPU QSA prefill before graph capture")
-                return None
-        _prefill_modules[dtype] = _build_prefill_topk(dtype)
-    module = _prefill_modules[dtype]
-    if isinstance(module, Exception):
-        if required:
-            raise RuntimeError("Could not load PPU QSA prefill") from module
-        return None
-    return module
 
 
 def _supports_score_layout(
@@ -501,7 +392,7 @@ def can_use_ppu_prefill_topk(
             query, keys, table, owners, lengths, page_size=page_size
         )
         and max_partial_bytes
-        >= _prefill_row_bytes(table.shape[1] * page_size, 2 * block_topk)
+        >= ppu_topk.prefill_row_bytes(table.shape[1] * page_size, 2 * block_topk)
     )
 
 
@@ -525,7 +416,8 @@ def can_use_ppu_grouped_scores(
         and _supports_score_layout(
             query, keys, table, owners, lengths, page_size=page_size
         )
-        and _load_prefill_topk(query.device, query.dtype, required=False) is not None
+        and ppu_topk.load_prefill_topk(query.device, query.dtype, required=False)
+        is not None
     )
 
 
@@ -579,7 +471,7 @@ def ppu_qsa_block_scores(
             enable_pdl=enable_pdl,
         )
     with torch.cuda.device(query.device):
-        _load_prefill_topk(query.device, query.dtype).block_scores(
+        ppu_topk.load_prefill_topk(query.device, query.dtype).block_scores(
             query,
             key_cache,
             page_table,
@@ -622,7 +514,7 @@ def prefer_ppu_prefill_topk(
         queries_per_tile = queries_per_request / ((queries_per_request + 31) // 32)
     # Account for MMA utilization, K reuse, and per-row candidate selection.
     effective_scores = rows * cols * (queries_per_tile / 32)
-    score_fraction = cols / (cols + _CANDIDATES)
+    score_fraction = cols / (cols + ppu_topk.CANDIDATES)
     effective_scores *= score_fraction * sqrt(queries_per_tile / logits_group)
     return effective_scores > (4 << 20)
 
@@ -662,81 +554,10 @@ def auto_ppu_prefill_topk(
         return False
     # A short, eligible warmup prepares all tiles while still returning its usual path.
     available = (
-        _load_prefill_topk(query.device, query.dtype, required=False) is not None
+        ppu_topk.load_prefill_topk(query.device, query.dtype, required=False)
+        is not None
     )
     return preferred and available
-
-
-def _prefill_sample_count(cols: int) -> int:
-    return ((cols + 255) // 256) * 16
-
-
-def _prefill_row_bytes(cols: int, capacity: int = _CANDIDATES) -> int:
-    return _prefill_sample_count(cols) * 4 + capacity * 8 + 8
-
-
-def _fused_prefill_into(
-    query: torch.Tensor,
-    keys: torch.Tensor,
-    table: torch.Tensor,
-    owners: torch.Tensor,
-    lengths: torch.Tensor,
-    output: torch.Tensor,
-    page_size: int,
-    queries_per_request: int | None,
-    max_partial_bytes: int,
-) -> None:
-    rows = query.shape[0]
-    # A single page-table row guarantees one owner. Each query keeps its frontier.
-    if queries_per_request is None and table.shape[0] == 1:
-        queries_per_request = rows
-    cols = table.shape[1] * page_size
-    # Use spare workspace to absorb heavier score tails without an extra row tile.
-    capacity = (
-        6144
-        if rows * _prefill_row_bytes(cols, 6144) <= max_partial_bytes
-        else min(_CANDIDATES, (max_partial_bytes - _prefill_row_bytes(cols, 0)) // 8)
-    )
-    tile_rows = min(rows, max_partial_bytes // _prefill_row_bytes(cols, capacity))
-    # Each native CTA must stay inside one request. If the budget cuts a
-    # request, process aligned subruns and never cross its last row.
-    if queries_per_request is not None and tile_rows >= queries_per_request:
-        tile_rows -= tile_rows % queries_per_request
-    samples = query.new_empty(
-        (tile_rows, _prefill_sample_count(cols)), dtype=torch.float32
-    )
-    thresholds = query.new_empty((tile_rows,), dtype=torch.float32)
-    counts = query.new_empty((tile_rows,), dtype=torch.int32)
-    values = query.new_empty((tile_rows, capacity), dtype=torch.float32)
-    ids = query.new_empty((tile_rows, capacity), dtype=torch.int32)
-    with torch.cuda.device(query.device):
-        op = _load_prefill_topk(query.device, query.dtype).fused_prefill_topk
-        start = 0
-        while start < rows:
-            count = min(rows - start, tile_rows)
-            if queries_per_request is not None and tile_rows < queries_per_request:
-                count = min(count, queries_per_request - start % queries_per_request)
-            end = start + count
-            op(
-                query[start:end],
-                keys,
-                table,
-                owners[start:end],
-                lengths[start:end],
-                page_size,
-                (
-                    min(count, queries_per_request)
-                    if queries_per_request is not None
-                    else 0
-                ),
-                samples[:count],
-                thresholds[:count],
-                counts[:count],
-                values[:count],
-                ids[:count],
-                output[start:end],
-            )
-            start = end
 
 
 @register_kernel(
@@ -792,7 +613,7 @@ def ppu_qsa_block_topk_stream(
         block_topk=block_topk,
         max_partial_bytes=max_partial_bytes,
     ):
-        _fused_prefill_into(
+        ppu_topk.fused_prefill_into(
             query,
             key_cache,
             page_table,
@@ -826,5 +647,5 @@ def ppu_qsa_block_topk_stream(
             queries_per_request=run,
             enable_pdl=enable_pdl,
         )
-        _select_blocks_into(tile, lengths, selected[start:end])
+        ppu_topk.select_blocks_into(tile, lengths, selected[start:end])
     return selected

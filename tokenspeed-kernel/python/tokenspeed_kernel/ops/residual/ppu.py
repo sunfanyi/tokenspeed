@@ -20,11 +20,7 @@
 
 """PPU BF16 hyperconnection mix."""
 
-from functools import cache
-from pathlib import Path
-
 import torch
-from tokenspeed_kernel.ops._ppu_native import load_hgcc
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -33,11 +29,6 @@ from tokenspeed_kernel.thirdparty import sail
 _PPU_HC_CAPABILITY = CapabilityRequirement(
     vendors=frozenset({"thead"}), min_arch_version=ArchVersion(1, 5)
 )
-
-
-@cache
-def _load_fused_hc():
-    return load_hgcc(Path(__file__).with_name("_ppu") / "fused_hc.cu", "tokenspeed_hc_")
 
 
 def _down_projection(normalized: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -82,8 +73,9 @@ def ppu_fused_gated_residual_mix(
     packed_up_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     from tokenspeed_kernel.ops.residual.triton import _launch_projection_epilogue
+    from tokenspeed_kernel_ppu.ops.residual import load_fused_hc
 
-    native = _load_fused_hc()
+    native = load_fused_hc()
     rows = normalized.shape[0]
     with torch.cuda.device(normalized.device):
         # The packed 8192-wide GEMM changes its split-K order at 25 and 28 rows.
@@ -101,7 +93,7 @@ def ppu_fused_gated_residual_mix(
             ordered_shape
             and (normalized.data_ptr() | projection_weight.data_ptr()) % 16 == 0
         ):
-            from tokenspeed_kernel.ops.residual._ppu.ordered_projection import (
+            from tokenspeed_kernel_ppu.ops.residual.ordered_projection import (
                 ordered_projection,
             )
 

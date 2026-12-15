@@ -414,10 +414,12 @@ Capability selection must exclude them on Ascend.
 ### T-HEAD PPU source installation
 
 Use the vendor SDK's PyTorch and Triton packages. Keep `ppu-smi` on `PATH`
-for Triton device discovery. To install the kernel package from the repository root:
+for Triton device discovery. Install the [PPU kernels](../tokenspeed-kernel-ppu)
+and the shared registry from the repository root:
 
 ```bash
-TOKENSPEED_KERNEL_BACKEND=ppu pip install --no-build-isolation ./tokenspeed-kernel/python
+TOKENSPEED_KERNEL_BACKEND=ppu pip install --no-build-isolation \
+    ./tokenspeed-kernel-ppu ./tokenspeed-kernel/python
 ```
 
 For serving, install the SDK-compatible

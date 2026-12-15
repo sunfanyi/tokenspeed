@@ -31,7 +31,6 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.moe import moe_apply
-from tokenspeed_kernel.ops.moe._ppu import _finalize_kernel
 from tokenspeed_kernel.ops.moe._triton.bf16 import _stage1_kernel, _stage2_kernel
 from tokenspeed_kernel.ops.moe._triton.common import _routing_kernel
 from tokenspeed_kernel.ops.moe.routed_norm import moe_finalize_add_shared
@@ -40,6 +39,8 @@ from tokenspeed_kernel.workspace import register_workspace_region
 
 
 def _check_ppu_moe_lifecycle(bf16_backend, hidden, intermediate):
+    from tokenspeed_kernel_ppu.ops.moe.routing import _finalize_kernel
+
     from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.moe import utils as moe_utils

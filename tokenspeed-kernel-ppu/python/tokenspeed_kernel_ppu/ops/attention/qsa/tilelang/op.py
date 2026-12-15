@@ -67,7 +67,9 @@ def cached_build(factory):
 def _build_attention(
     heads, kv_heads, dim, width, scale, dtype, cfg, wide, q_dtype, packed=False
 ):
-    from .attention_kernel import sparse_qsa_attention
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.attention_kernel import (
+        sparse_qsa_attention,
+    )
 
     return sparse_qsa_attention(
         heads,
@@ -99,9 +101,15 @@ def attention(
     prefill_metadata=None,
     packed_counts=None,
 ):
-    from .attention_kernel import split_buffers
-    from .heuristics import get_optimal_configs
-    from .prepare_indices import prepare_slots
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.attention_kernel import (
+        split_buffers,
+    )
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.heuristics import (
+        get_optimal_configs,
+    )
+    from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.prepare_indices import (
+        prepare_slots,
+    )
 
     rows, width = slots.shape
     heads, dim = q.shape[1:]

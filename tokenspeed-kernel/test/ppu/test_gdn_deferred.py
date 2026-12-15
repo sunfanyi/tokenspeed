@@ -20,8 +20,6 @@
 
 """Deferred GDN verify on PPU across graph replays and state-page transitions."""
 
-from dataclasses import replace
-
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.gdn import (
@@ -30,9 +28,6 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     torch_gdn_recurrence,
 )
 from tokenspeed_kernel.ops.attention.gdn import GdnPendingReplay, gdn_decode_mtp
-from tokenspeed_kernel.ops.attention.gdn._triton.deferred_verify import (
-    gdn_deferred_verify_kernel,
-)
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile, move_pages_past_int32
@@ -53,6 +48,10 @@ pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires 
 def test_deferred_gdn_state_and_outputs(
     tokens, normalize, large_offset, vheads, state_scale
 ):
+    from tokenspeed_kernel_ppu.ops.attention.gdn.deferred_verify import (
+        gdn_deferred_verify_kernel,
+    )
+
     # Include all accepted lengths, an already committed row, and a stale page.
     batch, capacity, heads, dim = tokens + 3, tokens + 5, 2, 128
     rng = torch.Generator(device="cuda").manual_seed(173)
@@ -101,9 +100,9 @@ def test_deferred_gdn_state_and_outputs(
     indices = pages.flip(0).contiguous()
     next_bank = torch.ones(1, device="cuda", dtype=torch.int32)
     lengths = steps if large_offset else torch.zeros_like(steps[:1, :batch])
-    pending = GdnPendingReplay(payload, 1, codes, lengths, saved_pages, next_bank)
 
     def forward(rows):
+        batch_lengths = lengths[:, :rows] if lengths.shape[0] == 1 else lengths
         return gdn_decode_mtp(
             q[:rows],
             k[:rows],
@@ -124,7 +123,9 @@ def test_deferred_gdn_state_and_outputs(
             output_state=None,
             tree_ancestors=None,
             replay_payload=None,
-            pending_replay=replace(pending, rows=codes[:rows]),
+            pending_replay=GdnPendingReplay(
+                payload, 1, codes[:rows], batch_lengths, saved_pages, next_bank
+            ),
         )
 
     def reference(inputs, start):

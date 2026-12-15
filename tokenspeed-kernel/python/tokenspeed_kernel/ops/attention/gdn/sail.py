@@ -21,7 +21,7 @@
 """PPU GDN prefill and packed decode with SAIL PLA."""
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.ops.attention.gdn import GdnChunkPrefillResult
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import CapabilityRequirement
@@ -116,32 +116,6 @@ def sail_pla_gdn_chunk_prefill(
     return GdnChunkPrefillResult(
         out=out, final_state=state if output_final_state else None
     )
-
-
-@triton.jit(do_not_specialize=["B"])
-def _prepare_packed_decode(
-    bias,
-    bias_bf16,
-    reads,
-    writes,
-    slots,
-    B,
-    HV: tl.constexpr,
-    HEAD_BLOCK: tl.constexpr,
-    ROW_BLOCK: tl.constexpr,
-):
-    heads = tl.arange(0, HEAD_BLOCK)
-    original = tl.load(bias + heads, mask=heads < HV, other=0).to(tl.float32)
-    packed = original.to(tl.bfloat16)
-    # PLA consumes BF16 bias. This check also covers live FP32 weight updates
-    # in already-captured graphs, without reading a device value on the host.
-    exact = tl.sum((packed.to(tl.float32) != original).to(tl.int32), 0) == 0
-    if tl.program_id(0) == 0:
-        tl.store(bias_bf16 + heads, packed, mask=heads < HV)
-    row = tl.program_id(0) * ROW_BLOCK + tl.arange(0, ROW_BLOCK)
-    src = tl.load(reads + row, mask=row < B, other=-1)
-    dst = tl.load(writes + row, mask=row < B, other=-1)
-    tl.store(slots + row, tl.where(exact & (src == dst), dst, -1), mask=row < B)
 
 
 def packed_pla_qkv(q, k, v, a, b, A_log, dt_bias, state, reads, writes):
@@ -273,6 +247,9 @@ def sail_pla_gdn_decode_step(
     """PLA handles private live pages. Triton handles COW, missing pages and FP32 bias."""
     from tokenspeed_kernel.ops.attention.gdn.triton import (
         _launch_fused_gdn_decode_update,
+    )
+    from tokenspeed_kernel_ppu.ops.attention.gdn.packed_decode import (
+        _prepare_packed_decode,
     )
 
     if num_householder != 1 or decay_lower_bound is not None:

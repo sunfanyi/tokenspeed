@@ -27,7 +27,6 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.deep_ep import DeepEPDispatcher, DeepEPMode
-from tokenspeed_kernel.ops.moe._ppu import finalize_routes, quantize_mxfp4
 from tokenspeed_kernel.ops.moe._triton.bf16 import _route_outputs
 from tokenspeed_kernel.ops.moe._triton.common import _validate_topk
 from tokenspeed_kernel.ops.moe.ppu import ppu_mxfp4_moe_weights
@@ -74,6 +73,9 @@ def _dispatcher(plan: dict, w: torch.nn.Module) -> DeepEPDispatcher:
 
 
 def _normal_experts(x, w, ids, weights, *, mxfp4: bool):
+    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import quantize_mxfp4
+    from tokenspeed_kernel_ppu.ops.moe.routing import finalize_routes
+
     if not x.shape[0]:
         return torch.empty_like(x)
     local_experts = w.w13_weight.shape[0]
@@ -98,6 +100,8 @@ def _normal_experts(x, w, ids, weights, *, mxfp4: bool):
 def _masked_experts(x, w, counts, expected_m, *, mxfp4: bool):
     if not mxfp4:
         return masked_moe(x, w.w13_weight, w.w2_weight, counts, expected_m, mxfp4=False)
+    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import quantize_mxfp4
+
     experts, capacity, hidden = x.shape
     values, scales = quantize_mxfp4(x.reshape(-1, hidden))
     return masked_moe(

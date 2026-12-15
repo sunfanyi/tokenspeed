@@ -21,12 +21,14 @@
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling import argmax
-from tokenspeed_kernel.ops.sampling.triton.argmax import (
-    _argmax_merge_kernel,
-    _argmax_tiles_kernel,
-)
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.sampling.argmax import (
+        _argmax_merge_kernel,
+        _argmax_tiles_kernel,
+    )
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 

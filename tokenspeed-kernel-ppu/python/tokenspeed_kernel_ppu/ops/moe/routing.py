@@ -18,13 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""PPU MXFP4 input quantization and expert-route finalization."""
+"""PPU local expert routing, graph padding masks and route finalization."""
 
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.quantization._triton_mxfp4 import _e2m1_encode
+from tokenspeed_kernel_ppu._triton import tl, triton
 
 
 @triton.jit(do_not_specialize=["count", "stride_row", "stride_col"])
@@ -74,56 +73,6 @@ def local_route_ids(
             num_warps=4,
         )
     return output
-
-
-@triton.jit
-def _quantize_mxfp4_kernel(
-    x, codes, scales, K: tl.constexpr, SCALE_PAIRS: tl.constexpr
-):
-    row = tl.program_id(0).to(tl.int64)
-    block = tl.program_id(1)
-    _quantize_mxfp4_block(x, codes, scales, row, block, K, SCALE_PAIRS)
-
-
-@triton.jit
-def _quantize_mxfp4_block(
-    x, codes, scales, row, block, K: tl.constexpr, SCALE_PAIRS: tl.constexpr
-):
-    columns = block * 128 + tl.arange(0, 128)
-    values = tl.load(x + row * K + columns, columns < K, other=0).to(tl.float32)
-    groups = tl.reshape(values, (4, 32))
-    amax = tl.maximum(tl.max(tl.abs(groups), 1), 1.0e-10)
-    raw_scale = amax / 6.0
-    bits = (raw_scale.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-    scaled = tl.reshape(groups / bits.to(tl.float32, bitcast=True)[:, None], (64, 2))
-    low, high = tl.split(scaled)
-    packed = _e2m1_encode(low) | (_e2m1_encode(high) << 4)
-    packed_columns = block * 64 + tl.arange(0, 64)
-    tl.store(codes + row * (K // 2) + packed_columns, packed, packed_columns < K // 2)
-    exponents = tl.where(block * 4 + tl.arange(0, 4) < tl.cdiv(K, 32), bits >> 23, 0)
-    first, second = tl.split(tl.reshape(exponents, (2, 2)))
-    pairs = block * 2 + tl.arange(0, 2)
-    tl.store(
-        scales + row * SCALE_PAIRS + pairs,
-        (first | (second << 8)).to(tl.uint16),
-        pairs < SCALE_PAIRS,
-    )
-
-
-def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Round-up group32 E8M0, packed E2M1, and row-major uint16 scale pairs."""
-    rows, width = x.shape
-    if not x.is_contiguous() or width % 32:
-        raise ValueError("PPU MXFP4 input requires contiguous rows aligned to 32")
-    codes = torch.empty((rows, width // 2), dtype=torch.uint8, device=x.device)
-    scales = torch.empty(
-        (rows, triton.cdiv(width, 64)), dtype=torch.uint16, device=x.device
-    )
-    if rows:
-        _quantize_mxfp4_kernel[(rows, triton.cdiv(width, 128))](
-            x, codes, scales, K=width, SCALE_PAIRS=scales.shape[1], num_warps=4
-        )
-    return codes, scales
 
 
 @triton.jit
@@ -188,3 +137,40 @@ def finalize_routes(
             num_warps=4,
         )
     return output
+
+
+@triton.jit(
+    do_not_specialize=["rows", "row_start", "batch_rows"],
+    do_not_specialize_on_alignment=["rows", "row_start", "batch_rows"],
+)
+def _mask_routes_kernel(
+    ids, output, live_requests, rows, row_start, batch_rows, TOPK: tl.constexpr
+):
+    offsets = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256)
+    rows = rows.to(tl.int64)
+    live = tl.load(live_requests).to(tl.int64)
+    padded = tl.load(live_requests + 1).to(tl.int64)
+    mask = offsets < rows * TOPK
+    batch_row = row_start.to(tl.int64) + offsets // TOPK
+    valid = (batch_row + 1) * padded <= batch_rows.to(tl.int64) * live
+    value = tl.load(ids + offsets, mask=mask, other=-1)
+    tl.store(output + offsets, tl.where(valid, value, -1), mask=mask)
+
+
+def mask_routes(
+    ids: torch.Tensor,
+    output: torch.Tensor,
+    live_requests: torch.Tensor,
+    row_start: int,
+    batch_rows: int,
+) -> None:
+    """Write contiguous expert IDs to output, replacing graph padding with -1."""
+    _mask_routes_kernel[(triton.cdiv(ids.numel(), 256),)](
+        ids.contiguous(),
+        output,
+        live_requests,
+        ids.shape[0],
+        row_start,
+        batch_rows,
+        ids.shape[1],
+    )

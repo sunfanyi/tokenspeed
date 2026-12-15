@@ -23,15 +23,17 @@
 import pytest
 import torch
 from tokenspeed_kernel._triton import triton
-from tokenspeed_kernel.ops.gemm._ppu.striped import _striped_bf16_mm
 from tokenspeed_kernel.ops.residual import gated_residual_mix
-from tokenspeed_kernel.ops.residual._ppu.ordered_projection import (
-    _ordered_hc_epilogue,
-)
-from tokenspeed_kernel.ops.residual.ppu import _load_fused_hc
 from tokenspeed_kernel.ops.residual.triton import _launch_projection_epilogue
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import assert_no_triton_compile
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.gemm.striped import _striped_bf16_mm
+    from tokenspeed_kernel_ppu.ops.residual import load_fused_hc
+    from tokenspeed_kernel_ppu.ops.residual.ordered_projection import (
+        _ordered_hc_epilogue,
+    )
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_ppu
@@ -105,7 +107,7 @@ def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
     )
     up = torch.randn((4 * hidden, rank), **opts) / rank**0.5
     width = rank + 4 if inject else rank
-    native = _load_fused_hc()
+    native = load_fused_hc()
 
     def check(rows):
         projected = torch.nn.functional.linear(x[:rows], down)
@@ -153,7 +155,7 @@ def test_native_hc_up_graph_replay(hidden, rank, seed):
     activated = torch.randn((129, rank), **opts)
     normalized = torch.randn((129, 4 * hidden), **opts)
     up = torch.randn((4 * hidden, rank), **opts) / rank**0.5
-    native = _load_fused_hc()
+    native = load_fused_hc()
     # Both layouts use native up/mix across the small- and large-tile boundaries.
     row_counts = (2, 3, 4, 6, 8, 12, 16, 17, 24, 25, 31, 32, 33, 63, 64, 65, 128, 129)
     for rows in row_counts:
@@ -248,7 +250,7 @@ def test_native_hc_up_prefetch_panel_boundaries(rows, rank):
     expected = torch.empty_like(output)
     gates64 = activated.cpu().double() @ up.cpu().double().T
     gates = gates64.to(device="cuda", dtype=torch.bfloat16)
-    native = _load_fused_hc()
+    native = load_fused_hc()
     native.hc_mix_gates(gates, normalized, expected)
     native.fused_hc_up(activated, normalized, up, output)
     # FP32 MMA and FP64 products can straddle one BF16 rounding boundary.

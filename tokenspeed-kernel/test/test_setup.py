@@ -288,6 +288,7 @@ def test_npu_install_requires_use_ascend_provider(monkeypatch) -> None:
 def test_ppu_install_preserves_sdk_dependencies(monkeypatch) -> None:
     kwargs = _capture_setup_kwargs(monkeypatch, "ppu")
     requirements = _requirements_by_name(kwargs["install_requires"])
+    assert "tokenspeed-kernel-ppu" in requirements
     assert {"torch", "triton", "tokenspeed-triton", "apache-tvm-ffi"}.isdisjoint(
         requirements
     )

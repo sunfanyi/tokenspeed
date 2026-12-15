@@ -21,8 +21,8 @@
 """Striped PPU BF16 projection with ordered FP32 reduction."""
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.gemm._ppu.striped import _striped_bf16_mm
+from tokenspeed_kernel_ppu._triton import tl, triton
+from tokenspeed_kernel_ppu.ops.gemm.striped import _striped_bf16_mm
 
 
 @triton.jit(do_not_specialize=["rows"])

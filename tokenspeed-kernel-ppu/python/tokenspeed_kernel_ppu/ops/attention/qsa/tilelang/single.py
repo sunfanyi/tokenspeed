@@ -1,6 +1,6 @@
 """Compact one-query tiles, using TokenSpeed's reserved finite slot for padding."""
 
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel_ppu._triton import tl, triton
 
 
 @triton.jit

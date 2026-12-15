@@ -80,7 +80,7 @@ python3 -m pip install -r "$requirements"
 # compile the Rust host. The shared installer builds and verifies that binary.
 TOKENSPEED_ENGINE_BACKEND=ppu bash test/ci_system/install_tokenspeed_engine.sh
 TOKENSPEED_KERNEL_BACKEND=ppu python3 -m pip install --no-deps --no-build-isolation \
-    -e ./tokenspeed-kernel/python
+    -e ./tokenspeed-kernel-ppu -e ./tokenspeed-kernel/python
 python3 -m pip install --no-deps --no-build-isolation -e ./python
 
 python3 - "$constraints" <<'PYTHON'

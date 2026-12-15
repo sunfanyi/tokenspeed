@@ -1,2 +1,1 @@
-# PPU operator libraries are supplied by the T-HEAD SDK image.
-# Do not install CUDA/ROCm provider wheels over the SDK libraries.
+tokenspeed-kernel-ppu>=0.1.0

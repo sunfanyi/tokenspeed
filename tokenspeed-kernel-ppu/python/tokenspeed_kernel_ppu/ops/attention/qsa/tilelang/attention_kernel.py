@@ -10,8 +10,7 @@ from tilelang.layout import (
     make_quarter_bank_swizzled_layout,
     make_swizzled_layout,
 )
-
-from .common import (
+from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.common import (
     _SMEM_ALIGN,
     MAX_SLOTS,
     _get_ppu_backend,

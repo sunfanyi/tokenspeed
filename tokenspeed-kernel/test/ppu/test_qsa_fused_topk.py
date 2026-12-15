@@ -27,7 +27,6 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_block_topk_select,
     qwen4_exp_qsa_block_topk,
 )
-from tokenspeed_kernel.ops.attention.qsa.ppu import _fused_prefill_into
 from tokenspeed_kernel.ops.attention.qsa.tree import select_tree_blocks, tree_metadata
 from tokenspeed_kernel.ops.attention.qsa.triton import (
     _qwen4_exp_qsa_score_blocks_kernel,
@@ -36,6 +35,9 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile, assert_warmup_covers, move_pages_past_int32
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.attention.qsa.topk import fused_prefill_into
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
@@ -477,7 +479,7 @@ def test_native_prefill_ragged_groups_and_repair(tile_rows, overflow, dtype):
     budget = tile_rows * ((cols // 16) * 4 + 4096 * 8 + 8)
 
     def run():
-        _fused_prefill_into(
+        fused_prefill_into(
             q, keys, table, owners, lengths, output, page_size, None, budget
         )
 

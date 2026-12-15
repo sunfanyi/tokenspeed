@@ -26,7 +26,6 @@ from weakref import WeakSet
 
 import torch
 import torch.distributed as dist
-from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.moe.deep_gemm import (
     mega_moe_live_requests,
     mega_moe_warmup_token_counts,
@@ -40,24 +39,6 @@ from tokenspeed_kernel.weights import get_weight_broker
 from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _warmed_buffers: WeakSet = WeakSet()
-
-
-@triton.jit(
-    do_not_specialize=["rows", "row_start", "batch_rows"],
-    do_not_specialize_on_alignment=["rows", "row_start", "batch_rows"],
-)
-def _mask_routes_kernel(
-    ids, output, live_requests, rows, row_start, batch_rows, TOPK: tl.constexpr
-):
-    offsets = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256)
-    rows = rows.to(tl.int64)
-    live = tl.load(live_requests).to(tl.int64)
-    padded = tl.load(live_requests + 1).to(tl.int64)
-    mask = offsets < rows * TOPK
-    batch_row = row_start.to(tl.int64) + offsets // TOPK
-    valid = (batch_row + 1) * padded <= batch_rows.to(tl.int64) * live
-    value = tl.load(ids + offsets, mask=mask, other=-1)
-    tl.store(output + offsets, tl.where(valid, value, -1), mask=mask)
 
 
 def _buffer(plan, w):
@@ -170,17 +151,13 @@ def ppu_mxfp4_mega_moe_apply(
     buffer = _buffer(plan, w)
     ids = torch.empty(shape, device=x.device, dtype=torch.int64)
     if x.shape[0]:
+        from tokenspeed_kernel_ppu.ops.moe.routing import mask_routes
+
         row_start, batch_rows = (
             (0, x.shape[0]) if routing_prepared is None else routing_prepared
         )
-        _mask_routes_kernel[(triton.cdiv(ids.numel(), 256),)](
-            topk_ids.contiguous(),
-            ids,
-            mega_moe_live_requests(x.device),
-            x.shape[0],
-            row_start,
-            batch_rows,
-            w.top_k,
+        mask_routes(
+            topk_ids, ids, mega_moe_live_requests(x.device), row_start, batch_rows
         )
     output = torch.empty_like(x)
     sail_mega_moe.run(

@@ -7,8 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
-
-from .common import cdiv
+from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.common import cdiv
 
 
 def get_prepare_configs(

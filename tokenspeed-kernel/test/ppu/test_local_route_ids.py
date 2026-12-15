@@ -22,9 +22,14 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.moe._ppu import _local_route_ids_kernel, local_route_ids
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel_ppu.ops.moe.routing import (
+        _local_route_ids_kernel,
+        local_route_ids,
+    )
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
