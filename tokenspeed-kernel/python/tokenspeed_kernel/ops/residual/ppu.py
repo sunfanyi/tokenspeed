@@ -86,9 +86,9 @@ def ppu_fused_gated_residual_mix(
     native = _load_fused_hc()
     rows = normalized.shape[0]
     with torch.cuda.device(normalized.device):
-        # Row count and padding determine the reference GEMM reduction order.
+        # The packed 8192-wide GEMM changes its split-K order at 25 and 28 rows.
         ordered_shape = (
-            2 <= rows <= 24
+            (2 <= rows <= 24 or 28 <= rows <= 64)
             and (hidden_size, lowrank, projection_rows) == (2048, 256, 260)
             and projection_weight.shape == (264, 8192)
         ) or (

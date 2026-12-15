@@ -45,6 +45,8 @@ pytestmark = pytest.mark.skipif(
     [
         (2048, 256, 260, 264, 4),
         (2048, 256, 260, 264, 24),
+        (2048, 256, 260, 264, 28),
+        (2048, 256, 260, 264, 33),
         (2560, 320, 320, 320, 4),
         (2560, 320, 324, 328, 16),
     ],
@@ -132,11 +134,13 @@ def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
         else:
             assert actual_inject is None
 
-    check(4)
+    # Warm one row count per split-K schedule.
+    for rows in (4, 28, 33):
+        check(rows)
     with assert_no_triton_compile(_striped_hc_projection, _ordered_hc_epilogue):
-        for rows in (2, 3, 5, 7, 8, 12, 15, 16, 17, 23, 24):
+        for rows in (2, 3, 5, 7, 8, 12, 15, 16, 17, 23, 24, 31, 32, 48, 63, 64):
             check(rows)
-    for rows in (1, 25, 28, 31, 32, 48, 63, 64, 65):
+    for rows in (1, 25, 27, 65):
         check(rows)
 
 

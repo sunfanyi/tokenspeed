@@ -209,5 +209,7 @@ The SDK compiler `hgcc` builds the native kernels on first use.
 
 For eligible small batches, the down projection sums K stripes in FP32 and
 rounds once to BF16 before applying the scaled SiLU and injection epilogue.
+For the packed 264 × 8192 projection, 28–64 rows use 256-column stripes.
+Rows 25–27 use the vendor projection because its reduction order differs.
 Packed prefill projections with at least 4096 rows use SAIL DeepGEMM when
 the layout preserves the reference reduction order.
