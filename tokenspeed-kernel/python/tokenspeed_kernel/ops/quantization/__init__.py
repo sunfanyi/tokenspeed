@@ -542,6 +542,10 @@ def _quantize_fp8_dynamic(
             )
         granularity_trait = f"token_group_{group_size}"
     elif granularity == "block":
+        if x.ndim != 2:
+            raise ValueError(
+                f"block FP8 quantization requires a 2-D tensor, got {x.ndim}D"
+            )
         if block_size is None or len(block_size) != 2 or min(block_size) <= 0:
             raise ValueError("block granularity requires a positive 2-D block_size")
         granularity_trait = "block"

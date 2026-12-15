@@ -372,12 +372,16 @@ def test_token_quantization_takes_the_triton_quantizer_up_to_64_rows(
 def test_other_granularities_ignore_the_row_count(
     arch, require, monkeypatch, granularity, group_size, scale_encoding, solution
 ):
-    """No other quantization.fp8_with_scale kernel bounds rows: a 2-D input
-    (with ``m``) selects what the same row as a 3-D input (no ``m``) does."""
+    """Only per-token FP8 switches kernels across the 64-row boundary.
+
+    Block quantization requires a matrix. Token groups also accept a 3-D
+    input, which omits the row trait entirely.
+    """
     if solution is not None:
         require("quantization", "fp8_with_scale", solution, torch.bfloat16, "x")
     selections = _quantizer_selections(monkeypatch)
-    for shape in [(1, 4096), (1, 1, 4096)]:
+    other_shape = (65, 4096) if granularity == "block" else (1, 1, 4096)
+    for shape in [(1, 4096), other_shape]:
         quantize_fp8(
             torch.empty(shape, dtype=torch.bfloat16),
             granularity=granularity,
@@ -385,8 +389,10 @@ def test_other_granularities_ignore_the_row_count(
             block_size=(128, 128) if granularity == "block" else None,
             scale_encoding=scale_encoding,
         )
-    (with_m, traits), (without_m, _) = selections
-    assert traits["m"] == 1 and with_m == without_m
+    (first, traits), (other, other_traits) = selections
+    assert traits["m"] == 1
+    assert other_traits.get("m") == (65 if granularity == "block" else None)
+    assert first == other
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
