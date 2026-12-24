@@ -217,3 +217,6 @@ the layout preserves the reference reduction order.
 For projections without injection, 32 and 64 rows also use ordered
 split-K. Warmup prepares the split schedules and activation epilogue
 independently of graph capture.
+
+For large four-stream batches, the fused residual combine and norm
+schedules groups of the same row together to reuse the sublayer output.

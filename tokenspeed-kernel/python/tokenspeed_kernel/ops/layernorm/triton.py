@@ -42,7 +42,7 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enable
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.thirdparty.flashinfer import uses_default_nvfp4_recipe
-from tokenspeed_kernel.warmup import kernel_launcher
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 
 @cached_launch
@@ -627,6 +627,15 @@ def gated_residual_combine_norm_store(
     tl.store(norm_out_ptr + positions, normalized, mask=mask)
 
 
+# A prefill-only worker may warm just one side of the grid-order boundary.
+register_triton_warmup(
+    _gated_residual_combine_norm_kernel,
+    variants=lambda _: (
+        ({"GROUPS_FIRST": (False, True)},) if current_platform().is_ppu else ()
+    ),
+)
+
+
 def gated_residual_combine_norm(
     block_output: torch.Tensor,
     residual: torch.Tensor,
@@ -689,7 +698,8 @@ def gated_residual_combine_norm(
         and groups == 4
         and residual.dtype in (torch.bfloat16, torch.float16)
         and (
-            (
+            platform.is_ppu
+            or (
                 platform.is_nvidia
                 and group_size in (2048, 2560)
                 and platform.arch_version
@@ -708,12 +718,11 @@ def gated_residual_combine_norm(
     )
     # Reuse each row's block output without exceeding CUDA's grid-y limit.
     grid = (groups, rows) if groups_first else (rows, groups)
-    # Both grid orders are fixed JIT configurations; warm each before serving.
     enable_pdl = pdl_enabled()
     launch_kwargs = (
         {"launch_pdl": True} if enable_pdl and current_platform().is_nvidia else {}
     )
-    _gated_residual_combine_norm_kernel[grid](
+    kernel_launcher(_gated_residual_combine_norm_kernel, grid)(
         residual,
         block_output,
         inject_logits,
