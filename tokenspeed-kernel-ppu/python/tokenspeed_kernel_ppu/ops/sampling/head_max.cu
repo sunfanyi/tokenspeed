@@ -25,11 +25,11 @@ namespace {
 using BF = cutlass::bfloat16_t;
 using Dense =
     std::integral_constant<deep_gemm::GemmType, deep_gemm::GemmType::Normal>;
-constexpr int BM = 256, BN = 256, BK = 64, WM = 64, WN = 64, STAGES = 4;
-using Gemm =
+constexpr int BK = 64, WM = 64, WN = 64, STAGES = 4;
+template <int BM, int BN>
+using HeadGemm =
     deep_gemm::BF16GemmCuteFreeKernel<BM, BN, BK, WM, WN, BK, STAGES, true,
                                       false, false, true, Dense, BF, 1, false>;
-using ML = Gemm::Mainloop;
 using Convert = deep_gemm::epilogue::EpilogueElementTraits<BF>;
 
 // Signed high word sorts like BF16. Collapse signed zero and ignore NaNs.
@@ -41,7 +41,8 @@ __device__ __forceinline__ int pack(unsigned b, int col) {
 }
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(
+template <int BM, int BN, typename Gemm = HeadGemm<BM, BN>>
+__global__ __launch_bounds__(
     Gemm::MaxThreadsPerBlock,
     1) void head_bf16_local_max(const BF* x, const BF* w, uint16_t* out,
                                 int* keys, int m, int n, int k, int first,
@@ -54,7 +55,8 @@ extern "C" __global__ __launch_bounds__(
   const int lane = threadIdx.x % 32;
   const int u = lane / 4, v = lane % 4;
   const int lda = k, ldb = k;
-  const ML::Params p{x, w, m, n, k, lda, ldb};
+  using ML = typename Gemm::Mainloop;
+  const typename ML::Params p{x, w, m, n, k, lda, ldb};
   uint32_t bi, bj;
   while (sched.fetch_next_work(bi, bj)) {
     float acc[Gemm::kMmasPerWarpM][Gemm::kMmasPerWarpN][Gemm::kAccumPerThread] =
@@ -109,7 +111,19 @@ extern "C" int run_head_max(const BF* x, const BF* w, uint16_t* out, int* keys,
   if (n % 2 || k % BK || m <= 0 || first < 0 || first > m || rows < 0 ||
       rows > m - first)
     return -1;
-  head_bf16_local_max<<<sms, Gemm::MaxThreadsPerBlock, Gemm::SharedStorageSize,
-                        stream>>>(x, w, out, keys, m, n, k, first, rows);
+
+  // At most half a 256-row tile is live. Keep the warp MMA, K traversal
+  // and BF16-to-key conversion identical while dropping inactive M warps.
+  if (m <= 128) {
+    using Small = HeadGemm<128, 256>;
+    head_bf16_local_max<128, 256>
+        <<<sms, Small::MaxThreadsPerBlock, Small::SharedStorageSize, stream>>>(
+            x, w, out, keys, m, n, k, first, rows);
+  } else {
+    using Full = HeadGemm<256, 256>;
+    head_bf16_local_max<256, 256>
+        <<<sms, Full::MaxThreadsPerBlock, Full::SharedStorageSize, stream>>>(
+            x, w, out, keys, m, n, k, first, rows);
+  }
   return int(hggcGetLastError());
 }

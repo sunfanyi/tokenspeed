@@ -122,29 +122,60 @@ def test_project_negative_tail_winner(device, width):
     assert torch.equal(keys, expected)
 
 
-def test_project_graph_replay_and_launch_reuse(device):
+@pytest.mark.parametrize(
+    "m,n,k", [(127, 258, 128), (128, 124160, 2048), (129, 318, 128)]
+)
+def test_project_graph_replay_at_tile_boundary(device, m, n, k):
+    # Keep all FP32 partial sums exact regardless of GEMM reduction order.
+    def matrix(rows):
+        return torch.randint(
+            -3, 4, (rows, k), dtype=torch.int32, device=device
+        ).bfloat16()
+
+    x, weight = matrix(m), matrix(n)
+    weight[-1].fill_(4)
+    offset = n * 3
+    first, count = m - 16, 16
+
+    def run():
+        return try_project_bf16_max(
+            x, weight, vocab_offset=offset, first=first, rows=count
+        )
+
+    assert run() is not None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        local, keys = run()
+    for _ in range(2):
+        x.copy_(matrix(m))
+        # Force a last-column win on a remote row and the last local row.
+        x[0].fill_(1)
+        x[-1].fill_(1)
+        graph.replay()
+        logits = x @ weight.T
+        expected = torch.empty(m, dtype=torch.int64, device=device)
+        vocab_parallel_argmax_keys(logits, vocab_offset=offset, out=expected)
+        assert local.dtype == torch.bfloat16 and keys.dtype == torch.int64
+        assert torch.equal(
+            local.cpu().view(torch.int16), logits[first:].cpu().view(torch.int16)
+        )
+        assert torch.equal(keys, expected)
+        for row in (0, m - 1):
+            assert 0xFFFFFFFF - (keys[row].item() & 0xFFFFFFFF) == offset + n - 1
+
+
+def test_project_launch_reuse_and_alignment(device):
     x = torch.randn((258, 128), device=device, dtype=torch.bfloat16)
     w = torch.randn((318, 128), device=device, dtype=torch.bfloat16)
 
-    def run(t):
-        return try_project_bf16_max(t, w, vocab_offset=0, first=1, rows=len(t) - 1)
+    def run(t, weight):
+        return try_project_bf16_max(t, weight, vocab_offset=0, first=1, rows=len(t) - 1)
 
-    assert run(x[:127]) is not None
+    assert run(x[:127], w) is not None
     with assert_no_triton_compile(_merge_head_keys):
-        assert run(x) is not None
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        local, keys = run(x)
-    for _ in range(2):
-        x.normal_()
-        graph.replay()
-        ref = x @ w.T
-        expected = torch.empty_like(keys)
-        vocab_parallel_argmax_keys(ref, vocab_offset=0, out=expected)
-        torch.testing.assert_close(local, ref[1:], rtol=0, atol=0)
-        assert torch.equal(keys, expected)
-    for t, weight in ((x, w[:-1]), (x[:, :-1].contiguous(), w[:, :-1].contiguous())):
-        assert try_project_bf16_max(t, weight, vocab_offset=0, first=0, rows=1) is None
+        assert run(x, w) is not None
+    assert run(x, w[:-1]) is None
+    assert run(x[:, :-1].contiguous(), w[:, :-1].contiguous()) is None
 
 
 def test_merge_greedy_keys_large_tile_offset(device):
