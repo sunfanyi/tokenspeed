@@ -40,6 +40,7 @@ pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires 
     [(t, True, False, 4, 1.0) for t in range(2, 9)]
     + [
         (4, True, False, 32, 32.0),
+        (4, True, False, 48, 1.0),
         (4, False, True, 4, 1.0),
         (6, True, False, 32, 32.0),
         (8, False, False, 4, 1.0),

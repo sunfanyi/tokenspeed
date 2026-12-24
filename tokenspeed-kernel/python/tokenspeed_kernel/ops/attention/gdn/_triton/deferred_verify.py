@@ -90,15 +90,23 @@ def launch_gdn_deferred_verify(
         pending.steps.shape[0] == 1,
         use_qk_l2norm,
     )
-    # A head reuses the triangular solve across all its value tiles. Split
-    # small grids across four CTAs per head to keep more CUs working.
+    # Split the V axis only while more CTAs help hide state reads. Each
+    # extra CTA repeats the per-head triangular solve.
     head_tiles = dim // bv
+    heads_per_grid = batch * vheads
+    cus = current_platform().sm_count
     split_tiles = head_tiles // 4
-    tiles = (
-        split_tiles if batch * vheads < 4 * current_platform().sm_count else head_tiles
-    )
+    if heads_per_grid < 4 * cus or (tokens == 4 and heads_per_grid == 4 * cus):
+        tiles = split_tiles
+    elif tokens == 4 and heads_per_grid <= 8 * cus:
+        tiles = head_tiles // 2
+    else:
+        tiles = head_tiles
     if is_warming_up():
-        for group in (split_tiles, head_tiles):
+        groups = (split_tiles, head_tiles)
+        if tokens == 4:
+            groups += (head_tiles // 2,)
+        for group in groups:
             grid = (head_tiles // group, vheads, batch)
             compiled = gdn_deferred_verify_kernel.warmup(
                 *args, group, grid=grid, num_warps=1
