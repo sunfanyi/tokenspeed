@@ -28,6 +28,7 @@ from __future__ import annotations
 import functools
 
 import torch as _torch
+from tokenspeed_kernel._optional import has_hgcc
 from tokenspeed_kernel.ops.sampling._argmax_mask import (
     _mask_argmax_result,
     _validate_argmax_mask,
@@ -53,7 +54,7 @@ from tokenspeed_kernel.ops.sampling.synthetic import (
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -71,6 +72,7 @@ __all__ = [
     "dspark_markov_softmax",
     "dspark_markov_softmax_inplace",
     "dspark_probs_scatter_and_sample",
+    "try_project_bf16_max",
     "eagle4_candidate_supports",
     "eagle4_candidate_tail",
     "eagle4_shard_topk",
@@ -365,6 +367,42 @@ def eagle4_candidate_tail(
     )
     kernel(
         cand_logits, cand_tokens, top_k, logits_out, tokens_out, topk_probs, topk_tokens
+    )
+
+
+def try_project_bf16_max(
+    x: _torch.Tensor,
+    weight: _torch.Tensor,
+    *,
+    vocab_offset: int,
+    first: int,
+    rows: int,
+) -> tuple[_torch.Tensor, _torch.Tensor] | None:
+    """Project gathered rows and reduce each row over a vocabulary shard.
+
+    Args:
+        x: Gathered hidden states with shape [M, K].
+        weight: This rank's vocabulary shard with shape [N, K].
+        vocab_offset: Global token ID of the first column in this shard.
+        first: Index of the first row owned by the local DP rank.
+        rows: Number of local rows, possibly zero.
+
+    Returns:
+        Local BF16 logits [rows, N] and INT64 keys [M] for global MAX,
+        or None when the ordinary projection is required.
+    """
+    platform = current_platform()
+    if (
+        not platform.is_ppu
+        or platform.arch_version < ArchVersion(1, 5)
+        or x.dtype != _torch.bfloat16
+        or not has_hgcc()
+    ):
+        return None
+    from tokenspeed_kernel_ppu.ops.sampling import argmax as ppu_argmax
+
+    return ppu_argmax.try_project_bf16_max(
+        x, weight, vocab_offset=vocab_offset, first=first, rows=rows
     )
 
 

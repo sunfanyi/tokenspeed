@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Compile a TVM FFI operator with the PPU SDK and cache it across workers."""
+"""Compile native PPU operators and share the build cache across workers."""
 
 import hashlib
 import os
@@ -38,19 +38,14 @@ def load_hgcc(
 ):
     import torch
     import tvm_ffi
-    from filelock import FileLock
     from tvm_ffi.libinfo import (
         find_dlpack_include_path,
         find_include_path,
         find_libtvm_ffi,
     )
 
-    compiler = shutil.which("hgcc")
-    if compiler is None:
-        raise RuntimeError("PPU native kernels require the SDK hgcc compiler on PATH")
     library = Path(find_libtvm_ffi()).resolve()
     flags = [
-        compiler,
         "-x",
         "hg",
         "-arch=ppu_15",
@@ -72,11 +67,32 @@ def load_hgcc(
         "-Xlinker=-rpath",
         f"-Xlinker={library.parent}",
     ]
+    binary = compile_hgcc(
+        source, namespace, flags=flags, headers=headers, version=tvm_ffi.__version__
+    )
+    return tvm_ffi.load_module(str(binary))
+
+
+def compile_hgcc(
+    source: Path,
+    namespace: str,
+    *,
+    flags: list[str],
+    headers: tuple[Path, ...],
+    version: str,
+) -> Path:
+    """Build a shared library once per source, headers, compiler and ABI version."""
+    from filelock import FileLock
+
+    compiler = shutil.which("hgcc")
+    if compiler is None:
+        raise RuntimeError("PPU native kernels require the SDK hgcc compiler on PATH")
+    command = [compiler, *flags]
     key = hashlib.sha256(source.read_bytes())
     for header in headers:
         key.update(header.read_bytes())
     key.update(subprocess.check_output([compiler, "--version"]))
-    key.update(repr((flags, tvm_ffi.__version__)).encode())
+    key.update(repr((command, version)).encode())
     root = Path(os.environ.get("TVM_FFI_CACHE_DIR", Path.home() / ".cache" / "tvm-ffi"))
     folder = root / (namespace + key.hexdigest()[:24])
     folder.mkdir(parents=True, exist_ok=True)
@@ -84,6 +100,6 @@ def load_hgcc(
     with FileLock(str(folder / "build.lock")):
         if not binary.is_file():
             temporary = folder / "building.so"
-            subprocess.run([*flags, "-o", str(temporary)], check=True)
+            subprocess.run([*command, "-o", str(temporary)], check=True)
             temporary.replace(binary)
-    return tvm_ffi.load_module(str(binary))
+    return binary

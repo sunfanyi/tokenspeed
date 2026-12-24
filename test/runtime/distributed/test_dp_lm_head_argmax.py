@@ -25,6 +25,7 @@ import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import torch
@@ -56,13 +57,22 @@ def _worker():
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda", rank)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(seconds=90))
-    world = tuple(range(8))
+    world = tuple(range(dist.get_world_size()))
     process_group_manager.register_process_group("nccl", world, dist.group.WORLD)
+    set_global_backend(NcclBackend())
+    if "--ppu-head" in sys.argv:
+        try:
+            with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+                _check_ppu_head(rank, world)
+            torch.cuda.synchronize()
+        finally:
+            dist.destroy_process_group()
+        return
+
     for first in range(0, 8, 2):
         group = (first, first + 1)
         pg = dist.new_group(list(group), backend="nccl")
         process_group_manager.register_process_group("nccl", group, pg)
-    set_global_backend(NcclBackend())
     weights = (
         torch.arange(vocab * 4, device=device, dtype=torch.float32).reshape(vocab, 4)
         / (vocab / 2)
@@ -172,20 +182,189 @@ def _worker():
     dist.destroy_process_group()
 
 
+def _check_ppu_head(rank, world):
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.logits_processor import (
+        LogitsMetadata,
+        LogitsProcessor,
+    )
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    size = len(world)
+    assert size > 1
+    vocab = 512 * size
+    tp = {"tp_rank": rank, "tp_size": size, "tp_group": world}
+    with torch.device("cuda"):
+        head = ParallelLMHead(vocab, 128, params_dtype=torch.bfloat16, **tp)
+    options = dict(
+        config=PretrainedConfig(vocab_size=vocab),
+        skip_all_gather=True,
+        do_argmax=True,
+        dp_lm_head_tp=True,
+        attn_tp_size=1,
+        **tp,
+    )
+    proc = LogitsProcessor(**options)
+    proc.prepare_communication(head)
+    # Small integers give an exact reference across differently tiled GEMMs.
+    full_weight = head.weight.new_empty((vocab, 128)).random_(-3, 4)
+    dist.broadcast(full_weight, src=0)
+    head.weight.copy_(full_weight.chunk(size)[rank])
+    meta = LogitsMetadata(
+        ForwardMode.DECODE,
+        query_shard=None,
+        all_decode_or_idle=True,
+        global_num_tokens=[32] * size,
+    )
+    x = head.weight.new_empty((32, 128)).random_(-3, 4)
+    proc(None, x, head, meta)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    graph.enable_debug_mode()
+    with torch.cuda.graph(graph):
+        result = proc(None, x, head, meta)
+    graph.instantiate()
+    with TemporaryDirectory() as folder:
+        dot = Path(folder) / "head.dot"
+        graph.debug_dump(str(dot))
+        assert "head_bf16_local_max" in dot.read_text()
+
+    # A zero row ties across every shard. Other rows exercise remote winners.
+    for _ in range(2):
+        x.random_(-3, 4)
+        x[0].zero_()
+        graph.replay()
+        expected = x @ full_weight.T
+        assert torch.equal(result.next_token_logits, x @ head.weight.T)
+        assert torch.equal(result.next_token_ids, expected.argmax(dim=-1))
+        full = proc._get_logits(x, head, meta, require_full_vocab=True)
+        assert torch.equal(full, expected)
+
+    class MaskedFP32Head(LogitsProcessor):
+        def _project_logits(self, hidden_states, lm_head, embedding_bias):
+            logits = hidden_states.float() @ lm_head.weight.float().T
+            if self.tp_rank == 0:
+                logits[:, 0] = -torch.inf
+            return logits
+
+    custom = MaskedFP32Head(**options)
+    custom.prepare_communication(head)
+    masked = custom(None, x, head, meta)
+    assert masked.next_token_logits.dtype == torch.float32
+    # Row zero ties across all ranks. Masking token zero must select token one.
+    assert masked.next_token_ids[0].item() == 1
+
+
 @pytest.mark.parametrize("fused,bf16", [(False, False), (True, False), (True, True)])
 def test_dp_lm_head_argmax_nccl(fused, bf16):
     if torch.cuda.device_count() < 8:
         pytest.skip("requires eight CUDA GPUs")
+    _run_ranks(8, *(["--fused"] if fused else []), *(["--bf16"] if bf16 else []))
+
+
+def test_ppu_greedy_head():
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    platform = current_platform()
+    if (
+        not platform.is_ppu
+        or platform.arch_version < ArchVersion(1, 5)
+        or torch.cuda.device_count() < 2
+    ):
+        pytest.skip("requires at least two PPU 1.5+ devices")
+    _run_ranks(min(8, torch.cuda.device_count()), "--ppu-head")
+
+
+def _check_ppu_head_release(capture: bool):
+    import gc
+
+    from tokenspeed_kernel.ops.sampling import try_project_bf16_max
+
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("executor_inputs"):
+        x = torch.randn(259, 128, device="cuda", dtype=torch.bfloat16)
+        head = x.new_empty((320, 128)).normal_()
+    saved = [(t, t.data_ptr(), t.cpu()) for t in (x, head)]
+
+    def run(rows):
+        result = try_project_bf16_max(
+            x[:rows], head, vocab_offset=320, first=0, rows=rows
+        )
+        assert result is not None
+        return result
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), saver.named_region("workspace"):
+        for size in (1, 17, len(x)):
+            run(size)
+        reference = [v.cpu() for v in run(len(x))]
+    torch.cuda.current_stream().wait_stream(stream)
+    if capture:
+        graph = torch.cuda.CUDAGraph()
+        with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+            captured = run(len(x))
+    for _ in range(3):
+        torch.cuda.synchronize()
+        gc.collect()
+        if capture:
+            saver.pause("cuda_graph")
+        saver.pause("weights")
+        torch.cuda.empty_cache()
+        ordinary_bytes = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary_bytes == 0
+        saver.resume("weights")
+        if capture:
+            saver.resume("cuda_graph")
+        for tensor, ptr, cpu in saved:
+            assert ptr == tensor.data_ptr() and torch.equal(tensor.cpu(), cpu)
+        if capture:
+            graph.replay()
+        current = [v.cpu() for v in (captured if capture else run(len(x)))]
+        torch.testing.assert_close(current, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_ppu_greedy_head_release(capture):
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    platform = current_platform()
+    if not platform.is_ppu or platform.arch_version < ArchVersion(1, 5):
+        pytest.skip("requires PPU 1.5 or newer")
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--head-release",
+                *(["--capture"] if capture else []),
+            ],
+            check=True,
+            timeout=600,
+        )
+
+
+def _run_ranks(size, *args):
     subprocess.run(
         [
             sys.executable,
             "-m",
             "torch.distributed.run",
             "--standalone",
-            "--nproc-per-node=8",
+            f"--nproc-per-node={size}",
             str(Path(__file__).resolve()),
-            *(["--fused"] if fused else []),
-            *(["--bf16"] if bf16 else []),
+            *args,
         ],
         check=True,
         timeout=360,
@@ -193,4 +372,7 @@ def test_dp_lm_head_argmax_nccl(fused, bf16):
 
 
 if __name__ == "__main__":
-    _worker()
+    if "--head-release" in sys.argv:
+        _check_ppu_head_release("--capture" in sys.argv)
+    else:
+        _worker()

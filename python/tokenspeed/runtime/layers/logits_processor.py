@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.communication.triton import (
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import (
+    try_project_bf16_max,
     vocab_shard_topk,
     vocab_shard_topk_supports,
     vocab_topk_merge,
@@ -237,6 +238,10 @@ class VocabParallelArgmax:
     def __call__(self, logits: torch.Tensor) -> torch.Tensor:
         keys = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
         vocab_parallel_argmax_keys(logits, vocab_offset=self.vocab_offset, out=keys)
+        return self.reduce_keys(keys)
+
+    def reduce_keys(self, keys: torch.Tensor) -> torch.Tensor:
+        """Reduce packed row maxima in place and return global token IDs."""
         if not get_global_backend().try_word_max(keys, self.tp_group):
             keys = all_reduce(keys, self.tp_group, op=torch.distributed.ReduceOp.MAX)
         return argmax_key_index(keys, out=torch.empty_like(keys))
@@ -1625,7 +1630,37 @@ class LogitsProcessor(nn.Module):
         embedding_bias: torch.Tensor | None,
         plan: LogitsLayoutPlan | None,
     ) -> tuple[torch.Tensor, list[int] | None, slice | None]:
-        """Arrange the head's input rows and return raw logits with their row layout."""
+        if (
+            self._vocab_projection is not None
+            and plan is None
+            and not self.do_argmax
+            and embedding_bias is None
+            and logits_metadata is not None
+            and logits_metadata.forward_mode.is_decode()
+            and logits_metadata.all_decode_or_idle
+            and not logits_metadata.logits_rows_selected
+            and is_current_stream_capturing(hidden_states.device)
+        ):
+            counts = self._lm_head_tp_row_counts(hidden_states, logits_metadata)
+            logits = self._vocab_projection.try_project(
+                hidden_states, lm_head.weight, counts
+            )
+            if logits is not None:
+                return self._mask_logits(logits, 0), None, None
+
+        hidden_states, counts, local = self._head_input(
+            hidden_states, logits_metadata, plan
+        )
+        logits = self._project_logits(hidden_states, lm_head, embedding_bias)
+        return logits, counts, local
+
+    def _head_input(
+        self,
+        hidden_states: torch.Tensor,
+        logits_metadata: LogitsMetadata | None,
+        plan: LogitsLayoutPlan | None,
+    ) -> tuple[torch.Tensor, list[int] | None, slice | None]:
+        """Gather once for both ordinary and greedy-only projections."""
         dp_sampling = plan is not None
         if dp_sampling and not self.dp_sampling_enabled:
             raise RuntimeError(
@@ -1658,22 +1693,6 @@ class LogitsProcessor(nn.Module):
                     hidden_states, logits_metadata
                 )
                 if self._row_replicas == 1:
-                    if (
-                        self._vocab_projection is not None
-                        and not self.do_argmax
-                        and embedding_bias is None
-                        and logits_metadata.forward_mode.is_decode()
-                        and logits_metadata.all_decode_or_idle
-                        and not logits_metadata.logits_rows_selected
-                        and is_current_stream_capturing(hidden_states.device)
-                    ):
-                        logits = self._vocab_projection.try_project(
-                            hidden_states,
-                            lm_head.weight,
-                            lm_head_tp_row_counts,
-                        )
-                        if logits is not None:
-                            return self._mask_logits(logits, 0), None, None
                     hidden_states = token_all_gather(
                         hidden_states, self.tp_group, lm_head_tp_row_counts
                     )
@@ -1704,8 +1723,22 @@ class LogitsProcessor(nn.Module):
                         if gathered.shape[0]
                         else gathered
                     )
-        logits = self._project_logits(hidden_states, lm_head, embedding_bias)
-        return logits, lm_head_tp_row_counts, local_dp_rows
+        return hidden_states, lm_head_tp_row_counts, local_dp_rows
+
+    def _can_fuse_greedy_projection(self, lm_head: VocabParallelEmbedding) -> bool:
+        """The fused head implements only a plain, unscaled dense projection."""
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        return (
+            # An override may mask tokens or require FP32 logits.
+            type(self)._project_logits is LogitsProcessor._project_logits
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and type(lm_head.quant_method) is UnquantizedEmbeddingMethod
+            and not self._use_fused_lm_head
+            and self.logit_scale in (None, 1.0)
+            and not self.final_logit_softcapping
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+        )
 
     def supports_dp_topk(self, lm_head: VocabParallelEmbedding, k: int) -> bool:
         """One row owner per rank, contiguous vocabulary shards and exact fp32 IDs."""
@@ -1777,13 +1810,33 @@ class LogitsProcessor(nn.Module):
         plan: LogitsLayoutPlan | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select greedy token IDs and return this attention DP's output rows."""
-        logits, lm_head_tp_row_counts, local_dp_rows = self._compute_logits(
-            hidden_states,
-            lm_head,
-            logits_metadata,
-            embedding_bias=None,
-            plan=plan,
+        hidden_states, lm_head_tp_row_counts, local_dp_rows = self._head_input(
+            hidden_states, logits_metadata, plan
         )
+        state = self._prepared_dist_argmax_state(hidden_states.dtype)
+        if (
+            isinstance(state, VocabParallelArgmax)
+            and logits_metadata.forward_mode.is_decode()
+            and local_dp_rows is None
+            and lm_head_tp_row_counts is not None
+            and hidden_states.shape[0]
+            and self._can_fuse_greedy_projection(lm_head)
+        ):
+            first = sum(lm_head_tp_row_counts[: self.tp_rank])
+            rows = lm_head_tp_row_counts[self.tp_rank]
+            fused = try_project_bf16_max(
+                hidden_states,
+                lm_head.weight,
+                vocab_offset=state.vocab_offset,
+                first=first,
+                rows=rows,
+            )
+            if fused is not None:
+                logits, keys = fused
+                ids = state.reduce_keys(keys)
+                return logits, ids[first : first + rows]
+
+        logits = self._project_logits(hidden_states, lm_head, None)
         if self._dist_argmax_for(logits) is not None:
             if self.logit_scale is not None:
                 logits.mul_(self.logit_scale)

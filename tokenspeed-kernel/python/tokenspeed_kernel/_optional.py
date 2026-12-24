@@ -23,6 +23,14 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
+from functools import cache
+
+
+@cache
+def has_hgcc() -> bool:
+    """Check the PPU SDK compiler once, outside repeated forward calls."""
+    return shutil.which("hgcc") is not None
 
 
 def has_optional_package(*names: str) -> bool:
