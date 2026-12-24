@@ -3498,8 +3498,11 @@ updates at its next verification step when no history capacity is
 set. For BF16 K128/V128 chains, the
 runtime checks the kernel registry for an implementation that supports
 deferred replay at the configured verification width on the current device.
-Convolution commits during acceptance. Token and KV frontiers advance
-normally while recurrent state updates are pending.
+On PPU, eligible BF16 chains reuse convolution scratch as two banks of raw
+inputs. The next verify reads the matched window, and convolution and
+recurrent state commit the same selected rows. PPU trees gather the final
+taps along the accepted path. Other layouts commit convolution during
+acceptance. Token and KV frontiers advance normally.
 
 Eager and graph decode execute the same device metadata operations. Two
 maximum-decode-batch payload banks retain `[k, v, a, b]` across forwards.

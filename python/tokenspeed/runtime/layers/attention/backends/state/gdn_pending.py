@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_pending_metadata,
     gdn_replay_commit,
 )
+from tokenspeed_kernel.ops.conv import commit_conv_windows
 
 from tokenspeed.runtime.execution.slot_state import (
     pack_slot_rows,
@@ -72,6 +73,7 @@ class GdnPendingState:
         state_row_strides: torch.Tensor,
         rows_aligned: bool,
         group_indices: torch.Tensor,
+        conv_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None = None,
     ):
         layers, tokens, width = payload.shape
         self.capacity = tokens // verify_width
@@ -79,6 +81,7 @@ class GdnPendingState:
         self.geometry = geometry
         self.state_dtype = state_dtype
         self.parameters = parameters
+        self.conv_tables = conv_tables
         self.state_addresses = state_addresses
         self.state_row_strides = state_row_strides
         self.rows_aligned = rows_aligned
@@ -200,8 +203,8 @@ class GdnPendingState:
         input_writes=None,
         batch: int,
         requested: int,
-    ) -> None:
-        gdn_pending_metadata(
+    ) -> torch.Tensor | None:
+        return gdn_pending_metadata(
             operation=operation,
             buffers=self.buffers,
             input_slots=self.slots if input_slots is None else input_slots,
@@ -223,23 +226,22 @@ class GdnPendingState:
 
     def _commit(
         self,
-        selection: torch.Tensor | None,
+        selected_requests: torch.Tensor | None,
         *,
         current_pages: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> None:
+        assert selected_requests is not None
         batch = self.capacity if current_pages is None else current_pages[0].shape[1]
         for bank in range(2):
             pages = self.pages[bank]
             read_indices, write_indices = (
                 (pages, pages) if current_pages is None else current_pages
             )
-            workspace = self.request_workspaces[bank, : batch + 1]
             accepted = (
                 self.steps[bank]
                 if current_pages is None
                 else self.current_steps[:batch]
             )
-            mask = None if selection is None else selection[bank, :batch]
             gdn_replay_commit(
                 self.payload[bank],
                 self.parameters,
@@ -248,9 +250,8 @@ class GdnPendingState:
                 read_indices=read_indices,
                 write_indices=write_indices,
                 accepted_length=accepted,
-                request_mask=mask,
-                selected_requests=workspace if selection is None else None,
-                request_workspace=workspace if selection is not None else None,
+                request_mask=None,
+                selected_requests=selected_requests[bank, : batch + 1],
                 draft_token_num=self.verify_width,
                 geometry=self.geometry,
                 state_dtype=self.state_dtype,
@@ -259,18 +260,30 @@ class GdnPendingState:
                 decay_lower_bound=None,
             )
 
+        if batch and self.conv_tables is not None:
+            heads, vheads, k, v = self.geometry
+            commit_conv_windows(
+                *self.conv_tables,
+                self.pages,
+                self.steps,
+                selected_requests,
+                batch=batch,
+                channels=2 * heads * k + vheads * v,
+                tokens=self.verify_width,
+            )
+
     def materialize(self, slots: torch.Tensor | None) -> None:
         """Write pending state for unique device slots, or for all slots."""
         if slots is None:
-            self._metadata("materialize", batch=0, requested=0)
-            self._commit(self.flush, current_pages=None)
+            selected = self._metadata("materialize", batch=0, requested=0)
+            self._commit(selected, current_pages=None)
             self._metadata("retire", batch=0, requested=0)
         elif slots.numel() > 0:
             slots = slots.to(dtype=torch.int64)
-            self._metadata(
+            selected = self._metadata(
                 "select_slots", input_slots=slots, batch=0, requested=slots.numel()
             )
-            self._commit(None, current_pages=None)
+            self._commit(selected, current_pages=None)
             self.discard(slots)
 
     def discard(self, slots: torch.Tensor) -> None:
@@ -306,8 +319,8 @@ class GdnPendingState:
             batch=count,
             requested=0,
         )
-        self._metadata("dropouts", batch=count, requested=0)
-        self._commit(self.flush, current_pages=None)
+        selected = self._metadata("dropouts", batch=count, requested=0)
+        self._commit(selected, current_pages=None)
         self._metadata("retire", batch=count, requested=0)
 
     def prepare_acceptance(self, stopped: torch.Tensor, frontier: torch.Tensor) -> None:
@@ -326,7 +339,7 @@ class GdnPendingState:
         read_indices: torch.Tensor,
         write_indices: torch.Tensor,
     ) -> None:
-        self._metadata(
+        selected = self._metadata(
             "accept",
             input_accepted=accepted,
             input_reads=read_indices,
@@ -334,7 +347,7 @@ class GdnPendingState:
             batch=accepted.numel(),
             requested=0,
         )
-        self._commit(self.immediate, current_pages=(read_indices, write_indices))
+        self._commit(selected, current_pages=(read_indices, write_indices))
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
         return [self.records[slot]]

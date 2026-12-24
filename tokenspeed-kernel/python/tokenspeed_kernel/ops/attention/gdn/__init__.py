@@ -2181,7 +2181,7 @@ def gdn_pending_metadata(
     batch: int,
     requested: int,
     verify_width: int,
-) -> None:
+) -> torch.Tensor | None:
     """Dispatch stream-ordered pending ownership metadata.
 
     ``buffers`` is the stable workspace allocated by GdnPendingState; each
@@ -2207,13 +2207,16 @@ def gdn_pending_metadata(
         verify_width: Tokens in the current verify window.
 
     Returns:
-        None. Updates the workspace metadata on the current stream.
+        For dropouts, materialize, select_slots and accept, return the two
+        compact int32 request lists shared by recurrent and convolution commits.
+        Each count follows the row IDs at column B (live batch for accept,
+        bank capacity otherwise). Other operations return None.
     """
     signature = attention_format_signature(
         q=buffers["payload"], k=buffers["payload"], v=buffers["payload"]
     )
     kernel = select_kernel("attention", "gdn_pending_metadata", signature)
-    kernel(
+    return kernel(
         operation=operation,
         buffers=buffers,
         input_slots=input_slots,

@@ -34,6 +34,7 @@ that launch them live in ``tokenspeed_kernel.ops.conv.triton``.
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import pdl_enabled
 
 PAD_SLOT_ID = -1
@@ -437,7 +438,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
 
 @triton.jit
-def _load_conv_taps(base, stride: tl.constexpr, mask, count: tl.constexpr):
+def _load_conv_taps(base, stride, mask, count: tl.constexpr):
     taps = ()
     for tap in tl.static_range(count):
         taps += (tl.load(base + tap * stride, mask, other=0.0),)
@@ -469,6 +470,10 @@ def _causal_conv1d_update_kernel(
     replay_b_ptr,  # (batch * seqlen, gate heads)
     replay_bank,
     replay_bank_stride,
+    windows,
+    previous,
+    lengths,
+    capacity: tl.constexpr,
     # Matrix dimensions
     batch: int,
     dim: tl.constexpr,
@@ -547,7 +552,8 @@ def _causal_conv1d_update_kernel(
         return
 
     if replay_bank is not None:
-        replay_ptr += tl.load(replay_bank).to(tl.int64) * replay_bank_stride
+        bank = tl.load(replay_bank).to(tl.int64)
+        replay_ptr += bank * replay_bank_stride
     if HAS_REPLAY_PAYLOAD:
         # Channel block 0 copies the gates: payload row = [REPLAY_FIRST_CHANNEL on | a | b].
         if tl.program_id(1) == 0:
@@ -593,7 +599,7 @@ def _causal_conv1d_update_kernel(
         ).to(tl.int64)
     else:
         conv_state_batch_coord = idx_seq
-    if USE_PAD_SLOT:
+    if USE_PAD_SLOT and windows is None:
         if conv_state_batch_coord == pad_slot_id:
             # not processing as this is not the actual sequence
             return
@@ -625,12 +631,24 @@ def _causal_conv1d_update_kernel(
     mask_w = idx_feats < dim
 
     if not prefetch_history:
-        history = _load_conv_taps(
-            conv_states_base + conv_state_token_offset * stride_conv_state_tok,
-            stride_conv_state_tok,
-            mask_w,
-            KERNEL_WIDTH - 1,
-        )
+        prior = conv_states_base + conv_state_token_offset * stride_conv_state_tok
+        prior_stride = stride_conv_state_tok
+        history_mask = mask_w
+        if windows is not None:
+            # The accepted chain includes its first token. Keep W-1 carried
+            # taps so step s starts at offset s-1 in the raw input stream.
+            span: tl.constexpr = seqlen + KERNEL_WIDTH - 2
+            code = tl.load(previous + idx_seq).to(tl.int64)
+            start = tl.load(lengths + idx_seq) - 1
+            saved = windows + (code * span + start) * dim + idx_feats
+            prior = tl.where(code >= 0, saved, prior)
+            prior_stride = tl.where(code >= 0, dim, stride_conv_state_tok)
+            history_mask = mask_w & ((code >= 0) | (conv_state_batch_coord >= 0))
+        history = _load_conv_taps(prior, prior_stride, history_mask, KERNEL_WIDTH - 1)
+        if windows is not None:
+            target = windows + (bank * capacity + idx_seq) * span * dim + idx_feats
+            for i in tl.static_range(KERNEL_WIDTH - 2):
+                tl.store(target + i * dim, history[i + 1], mask_w)
     if KERNEL_WIDTH >= 2:
         col0 = history[0]
     if KERNEL_WIDTH >= 3:
@@ -640,7 +658,7 @@ def _causal_conv1d_update_kernel(
 
     x_base = x_ptr + (idx_seq * stride_x_seq) + (idx_feats * stride_x_dim)  # [BLOCK_N]
 
-    if not SAVE_INTERMEDIATE and not HAS_OUTPUT_STATE_INDICES:
+    if not SAVE_INTERMEDIATE and not HAS_OUTPUT_STATE_INDICES and windows is None:
         # STEP 2: update conv_state in place.  Speculative verify uses
         # SAVE_INTERMEDIATE and scatters the accepted intermediate window after
         # verification, so writing the real conv_state here is both wrong and
@@ -778,6 +796,12 @@ def _causal_conv1d_update_kernel(
                 replay_ptrs, acc, mask=mask_1d & (idx_feats >= REPLAY_FIRST_CHANNEL)
             )
 
+        if windows is not None:
+            tl.store(
+                target + (idx_token + KERNEL_WIDTH - 2) * dim,
+                x_tokens[idx_token],
+                mask_w,
+            )
         if SAVE_INTERMEDIATE:
             # Save the window state after consuming this token
             # Layout: [batch_position, step, dim, win(K-1)]
@@ -850,6 +874,7 @@ def _causal_conv1d_tree_update_kernel(
     BLOCK_N: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
     PAD_SLOT: tl.constexpr,
+    tree_scratch,
 ):
     """One (request, feature block) per program covers every tree token: a
     width-W causal conv needs only each token's last W - 1 ancestors (or the
@@ -885,7 +910,7 @@ def _causal_conv1d_tree_update_kernel(
         if d > 0:
             parent = tl.load(
                 parents + tl.maximum(node, 0) * stride_parent_step,
-                mask=token_mask & live,
+                mask=token_mask if tree_scratch is not None else token_mask & live,
                 other=-1,
             )
             past_root += (node < 0).to(tl.int32) + ((node >= 0) & (parent < 0)).to(
@@ -903,7 +928,7 @@ def _causal_conv1d_tree_update_kernel(
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
     # Padded programs still wait, so this grid never completes before its predecessor.
-    if init_row == PAD_SLOT:
+    if tree_scratch is None and init_row == PAD_SLOT:
         # not processing as this is not the actual sequence
         return
     init = (
@@ -917,7 +942,7 @@ def _causal_conv1d_tree_update_kernel(
     init_cols = ()
     for j in tl.static_range(KERNEL_WIDTH - 1):
         init_cols = init_cols + (
-            tl.load(init + j * stride_conv_state_tok, mask=mask, other=0.0),
+            tl.load(init + j * stride_conv_state_tok, mask=mask & live, other=0.0),
         )
     # Every load before any store, which the compiler cannot move loads past.
     values = ()
@@ -938,17 +963,29 @@ def _causal_conv1d_tree_update_kernel(
                     from_x,
                 )
         values = values + (from_x,)
-    out_base = (
-        conv_state_ptr
-        + out_row[:, None] * stride_conv_state_seq
-        + feats[None, :] * stride_conv_state_dim
-    )
-    out_mask = tile_mask & (out_row >= 0)[:, None]
+    if tree_scratch is not None:
+        # Same raw layout as a chain. The accepted path selects nodes at commit.
+        span: tl.constexpr = seqlen + KERNEL_WIDTH - 2
+        target = tree_scratch + idx_seq.to(tl.int64) * span * dim + feats
+        for j in tl.static_range(KERNEL_WIDTH - 2):
+            tl.store(target + j * dim, init_cols[j + 1], mask)
+        tl.store(
+            target[None, :] + (tokens[:, None] + KERNEL_WIDTH - 2) * dim,
+            values[KERNEL_WIDTH - 1],
+            tile_mask,
+        )
+    else:
+        out_base = (
+            conv_state_ptr
+            + out_row[:, None] * stride_conv_state_seq
+            + feats[None, :] * stride_conv_state_dim
+        )
+        out_mask = tile_mask & (out_row >= 0)[:, None]
     for c in tl.static_range(KERNEL_WIDTH):
         # The bf16 product, rounded once from its exact fp32 value.
         product = values[c].to(tl.float32) * weights[c][None, :].to(tl.float32)
         acc += product.to(values[c].dtype).to(tl.float32)
-        if c > 0:
+        if c > 0 and tree_scratch is None:
             tl.store(
                 out_base + (c - 1) * stride_conv_state_tok, values[c], mask=out_mask
             )
@@ -973,6 +1010,8 @@ def _causal_conv1d_tree_update(
     conv_state_indices: torch.Tensor,
     output_state_indices: torch.Tensor,
     parent_indices: torch.Tensor,
+    *,
+    tree_scratch: torch.Tensor | None,
 ) -> torch.Tensor:
     """Draft-tree causal_conv1d_update: every token in parallel, output out of place."""
     enable_pdl = pdl_enabled()
@@ -983,8 +1022,9 @@ def _causal_conv1d_tree_update(
     # elements per tile (measured best on MI355X for 4-16 tokens); narrow the
     # feature block for one or two requests so the grid still fills the GPU.
     block_t = triton.next_power_of_2(seqlen)
-    block_n = min(64, max(16, 1024 // block_t)) if batch >= 4 else 16
-    _causal_conv1d_tree_update_kernel[(batch, triton.cdiv(dim, block_n))](
+    wide = min(64, max(16, 1024 // block_t))
+    block_n = wide if batch >= 4 else 16
+    args = (
         x,
         weight,
         bias,
@@ -1001,14 +1041,82 @@ def _causal_conv1d_tree_update(
         *output_state_indices.stride(),
         *parent_indices.stride(),
         *out.stride(),
+    )
+    options = dict(
         HAS_BIAS=bias is not None,
         KERNEL_WIDTH=width,
         SILU_ACTIVATION=activation in ("silu", "swish"),
         BLOCK_T=block_t,
-        BLOCK_N=block_n,
         ENABLE_PDL=enable_pdl,
         PAD_SLOT=PAD_SLOT_ID,
+        tree_scratch=tree_scratch,
         num_warps=1,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
+    kernel = _causal_conv1d_tree_update_kernel
+    if tree_scratch is not None and wide != 16 and is_warming_up():
+        # Eager startup may only exercise one side of the batch-size split.
+        other = 16 if block_n == wide else wide
+        compiled = kernel.warmup(*args, BLOCK_N=other, grid=(1, 1), **options)
+        if compiled is not None:
+            compiled._init_handles()
+    kernel[(batch, triton.cdiv(dim, block_n))](*args, BLOCK_N=block_n, **options)
     return out
+
+
+@triton.jit(
+    do_not_specialize=["batch"],
+    do_not_specialize_on_alignment=["pages", "path"],
+)
+def _commit_conv_windows_kernel(
+    scratch,
+    conv,
+    strides,
+    pages,
+    steps,
+    selected,
+    path,
+    batch,
+    capacity: tl.constexpr,
+    layers: tl.constexpr,
+    channels: tl.constexpr,
+    taps: tl.constexpr,
+    tokens: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Each GDN selector puts its count after the live batch, even on a
+    # padded graph. Empty selections return without scanning rows or layers.
+    first = batch
+    total = batch.to(tl.int64)
+    if selected is not None:
+        first = tl.load(selected + batch).to(tl.int64)
+        total = first + tl.load(selected + capacity + 1 + batch)
+    tiles: tl.constexpr = tl.cdiv(channels, BLOCK)
+    for work in range(tl.program_id(0), total * layers * tiles, tl.num_programs(0)):
+        index = work // (layers * tiles)
+        layer = work // tiles % layers
+        row = index.to(tl.int64)
+        code = row
+        page_offset = layer.to(tl.int64) * batch + row
+        if selected is not None:
+            bank = (index >= first).to(tl.int64)
+            row = tl.load(selected + index + bank * (capacity + 1 - first)).to(tl.int64)
+            code = bank * capacity + row
+            page_offset = (bank * layers + layer) * capacity + row
+        page = tl.load(pages + page_offset).to(tl.int64)
+        count = tl.load(steps + code)
+        if (page > 0) & (count > 0):
+            src = tl.load(scratch + layer).to(tl.pointer_type(tl.bfloat16))
+            dst = tl.load(conv + layer).to(tl.pointer_type(tl.bfloat16))
+            # The shared copy table measures page strides in int32 words.
+            dst += page * tl.load(strides + layer) * 2
+            src += code * (tokens + taps - 1) * channels
+            features = (work % tiles) * BLOCK + tl.arange(0, BLOCK)
+            for i in tl.static_range(taps):
+                pos = count + i - taps
+                if path is not None:
+                    pos = tl.load(path + row * tokens + pos, pos >= 0, pos)
+                x = tl.load(
+                    src + (pos + taps - 1) * channels + features, features < channels, 0
+                )
+                tl.store(dst + features * taps + i, x, features < channels)

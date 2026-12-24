@@ -44,3 +44,5 @@ class BankedConvReplayPayload:
     b: torch.Tensor
     bank: torch.Tensor
     bank_stride: int
+    # Optional verify scratch, prior bank/row codes and current matched lengths.
+    windows: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None

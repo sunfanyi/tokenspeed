@@ -74,6 +74,7 @@ from tokenspeed_kernel.ops.conv import (
     causal_conv1d_qkv_fn,
     causal_conv1d_qkv_l2norm_supported,
     causal_conv1d_update,
+    commit_tree_conv_windows,
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
     copy_state_rows,
@@ -358,6 +359,7 @@ class MambaAttnBackend(AttentionBackend):
     # Whether a chain verify's conv update writes dense q/k/v rows and the
     # ReplaySSM payload (GDN's q | k | v channels and scalar a/b gates).
     _verify_conv_writes_rows: bool = False
+    _raw_conv_windows: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig):
         super().__init__(config, spec)
@@ -834,6 +836,23 @@ class MambaAttnBackend(AttentionBackend):
             cache[key] = rows
         return rows
 
+    def _commit_tree_conv(self, pages, steps, path) -> None:
+        tables = self._verify_copy_tables_get()
+        scratch = self._verify_scratch[self._gdn_replay.layer_ids[0]][0]
+        commit_tree_conv_windows(
+            tables["conv_scratch"],
+            tables["conv_comp"],
+            tables["conv_comp_stride"],
+            pages,
+            steps,
+            path,
+            channels=scratch.shape[1],
+            taps=scratch.shape[2],
+        )
+
+    def _defer_conv_windows(self) -> bool:
+        return False
+
     def _seed_verify_scratch_batched(
         self, bs: int, draft_token_num: int, *, reads_committed: bool
     ) -> None:
@@ -1026,6 +1045,11 @@ class MambaAttnBackend(AttentionBackend):
             return
         _, draft_token_num, read_pages_by_group = ctx
         bs = accepted_length.shape[0]
+        compact_tree = self._raw_conv_windows and self.tree_verify is not None
+        if compact_tree and (
+            accepted_path is None or accepted_path.shape != (bs, draft_token_num)
+        ):
+            raise ValueError("compact tree convolution requires the accepted path")
         group_ids = self._state_groups()
         write_stack, steps = self._resolve_verify_commit_pages(
             accepted_length, group_ids
@@ -1037,7 +1061,7 @@ class MambaAttnBackend(AttentionBackend):
             device=accepted_length.device,
         ).unbind(0)
         source_steps = steps
-        if accepted_path is not None:
+        if accepted_path is not None and not compact_tree:
             # Scratch row step s holds node s - 1: the last accepted node is path[steps - 1].
             last = (steps - 1).long().unsqueeze(1)
             source_steps = accepted_path.gather(1, last).squeeze(1) + 1
@@ -1050,15 +1074,18 @@ class MambaAttnBackend(AttentionBackend):
             num_layers=copy_tables["num_layers"],
             group_indices=copy_tables["group_sel"],
         )
-        copy_state_rows(
-            copy_tables["conv_scratch"],
-            copy_tables["conv_comp"],
-            src_tiled,
-            dst_rows,
-            row_bytes=copy_tables["conv_bytes"],
-            src_row_strides=copy_tables["conv_scratch_stride"],
-            dst_row_strides=copy_tables["conv_comp_stride"],
-        )
+        if compact_tree:
+            self._commit_tree_conv(dst_rows, steps, accepted_path)
+        elif not self._defer_conv_windows():
+            copy_state_rows(
+                copy_tables["conv_scratch"],
+                copy_tables["conv_comp"],
+                src_tiled,
+                dst_rows,
+                row_bytes=copy_tables["conv_bytes"],
+                src_row_strides=copy_tables["conv_scratch_stride"],
+                dst_row_strides=copy_tables["conv_comp_stride"],
+            )
         if self.replay_ssm:
             replay = self._gdn_replay
             self._replay_commit(
@@ -2402,24 +2429,28 @@ class MambaAttnBackend(AttentionBackend):
                     conv_rows = mixed_qkv.new_empty(mixed_qkv.shape).view(
                         batch_size, draft_token_num, -1
                     )
-                # Read the committed window and write per-position states into the
-                # verify scratch. The accepted position is committed afterward.
-                first_state_layer = layer_id == self._state_layer_ids()[0]
-                if first_state_layer:
-                    self._seed_verify_scratch_batched(
-                        batch_size,
-                        window,
-                        reads_committed=verify_traits.reads_committed_recurrent_state,
-                    )
-                # The first convolution waits for the seed of every layer.
-                # Later chain layers can read their rows during the projection.
+                defer_conv = self._defer_conv_windows()
+                compact_tree = self._raw_conv_windows and self.tree_verify is not None
                 ready_history_row_step = None
-                conv_read = None
-                if conv_rows is not None and not first_state_layer:
-                    ready_history_row_step = window + 1
+                if defer_conv or compact_tree:
+                    conv_states = conv_comp
+                    conv_read = state_in_blocks[:batch_size]
                 else:
-                    conv_read = self._verify_scratch_base_rows(batch_size, window)
-                conv_states = conv_scratch
+                    first_state_layer = layer_id == self._state_layer_ids()[0]
+                    if first_state_layer:
+                        self._seed_verify_scratch_batched(
+                            batch_size,
+                            window,
+                            reads_committed=verify_traits.reads_committed_recurrent_state,
+                        )
+                    # The first convolution waits for the seed of every layer.
+                    # Later chain layers can read their rows during the projection.
+                    conv_read = None
+                    if conv_rows is not None and not first_state_layer:
+                        ready_history_row_step = window + 1
+                    else:
+                        conv_read = self._verify_scratch_base_rows(batch_size, window)
+                    conv_states = conv_scratch
                 # shouldn't use contiguous here, because causal_conv1d_update
                 # support input non-contiguous
                 mixed_qkv_reshaped = mixed_qkv.view(
@@ -2433,8 +2464,9 @@ class MambaAttnBackend(AttentionBackend):
                     activation,
                     conv_state_indices=conv_read,
                     ready_history_row_step=ready_history_row_step,
-                    output_state_indices=conv_out,
+                    output_state_indices=None if defer_conv else conv_out,
                     parent_indices=self._tree_parents(batch_size, draft_token_num),
+                    tree_scratch=conv_scratch if compact_tree else None,
                     out=None if conv_rows is None else conv_rows.transpose(1, 2),
                     replay_payload=conv_replay,
                 )

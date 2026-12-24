@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.conv._triton.causal_conv1d import (
     _causal_conv1d_fwd_kernel,
     _causal_conv1d_tree_update,
     _causal_conv1d_update_kernel,
+    _commit_conv_windows_kernel,
 )
 from tokenspeed_kernel.ops.conv._triton.grouped import dflash2_grouped_conv
 from tokenspeed_kernel.ops.conv._triton.sconv import (
@@ -510,6 +511,7 @@ def triton_causal_conv1d_prefill_qkv_rows(
     "causal_conv1d_update",
     name="triton_causal_conv1d_update",
     solution="triton",
+    traits={"raw_windows": frozenset({True})},
     signatures=format_signatures("x", "dense", _CONV_DTYPES),
     priority=Priority.PORTABLE,
 )
@@ -529,6 +531,7 @@ def triton_causal_conv1d_update(
     *,
     parent_indices: torch.Tensor | None,
     ready_history_row_step: int | None,
+    tree_scratch: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     replay_payload: (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor] | BankedConvReplayPayload | None
@@ -569,6 +572,8 @@ def triton_causal_conv1d_update(
         conv_state_indices, parent_indices, cache_seqlens,
         num_accepted_tokens, intermediate_conv_window, and a custom
         pad_slot_id.
+    tree_scratch: Optional raw history and candidate storage for tree verification.
+        If provided, commit_tree_conv_windows publishes the accepted path.
     out: destination shaped and typed like x, not overlapping it; None writes over x.
     replay_payload: (payload, a, b), a BankedConvReplayPayload, or None;
         row i * seqlen + t saves [k/v channels | a | b]. A banked payload
@@ -576,6 +581,18 @@ def triton_causal_conv1d_update(
     returns: the output, (batch, dim) or (batch, dim, seqlen)
     """
     enable_pdl = pdl_enabled()
+    if tree_scratch is not None:
+        if (
+            parent_indices is None
+            or not tree_scratch.is_contiguous()
+            or tree_scratch.device != x.device
+            or tree_scratch.dtype != x.dtype
+            or tree_scratch.numel()
+            < x.shape[0] * (x.shape[2] + weight.shape[1] - 2) * x.shape[1]
+        ):
+            raise ValueError(
+                "tree scratch must hold the carried taps and all raw nodes"
+            )
     if ready_history_row_step is not None:
         if ready_history_row_step < 1:
             raise ValueError(
@@ -662,6 +679,7 @@ def triton_causal_conv1d_update(
             conv_state_indices,
             output_state_indices,
             parent_indices,
+            tree_scratch=tree_scratch,
         )
     unsqueeze = x.dim() == 2
     if unsqueeze:
@@ -741,6 +759,8 @@ def triton_causal_conv1d_update(
     )
     replay_bank = None
     replay_bank_stride = 0
+    windows = previous = lengths = None
+    capacity = 0
     if isinstance(replay_payload, BankedConvReplayPayload):
         replay_bank = replay_payload.bank
         replay_bank_stride = replay_payload.bank_stride
@@ -750,6 +770,37 @@ def triton_causal_conv1d_update(
             or replay_bank.device != x.device
         ):
             raise ValueError("replay bank must be a device int32 scalar")
+        if replay_payload.windows is not None:
+            windows, previous, lengths = replay_payload.windows
+            capacity = lengths.numel()
+            if (
+                width not in (3, 4)
+                or conv_state.shape[2] != width - 1
+                or conv_state.dtype != windows.dtype
+                or windows.dtype != x.dtype
+                or windows.numel() < 2 * capacity * (seqlen + width - 2) * dim
+                or batch > capacity
+                or previous.numel() < batch
+                or lengths.ndim != 1
+                or previous.dtype != torch.int32
+                or lengths.dtype != torch.int32
+                or any(
+                    not t.is_contiguous() or t.device != x.device
+                    for t in replay_payload.windows
+                )
+                or any(
+                    t is not None
+                    for t in (
+                        output_state_indices,
+                        intermediate_conv_window,
+                        num_accepted_tokens,
+                        cache_seqlens,
+                    )
+                )
+            ):
+                raise ValueError(
+                    "invalid deferred convolution window storage or indices"
+                )
         payload = replay_payload.payload
         bank_end = (
             payload.storage_offset()
@@ -815,6 +866,10 @@ def triton_causal_conv1d_update(
         replay_b,
         replay_bank,
         replay_bank_stride,
+        windows,
+        previous,
+        lengths,
+        capacity,
         # Matrix dimensions
         batch,
         dim,
@@ -869,6 +924,73 @@ def triton_causal_conv1d_update(
     if unsqueeze:
         out = out.squeeze(-1)
     return out
+
+
+def commit_conv_windows(
+    scratch: torch.Tensor,
+    conv: torch.Tensor,
+    strides: torch.Tensor,
+    taps: int,
+    pages: torch.Tensor,
+    steps: torch.Tensor,
+    selected: torch.Tensor,
+    *,
+    batch: int,
+    channels: int,
+    tokens: int,
+) -> None:
+    """Publish only requests selected for GDN replay, across both banks."""
+    _commit_conv_windows_kernel[(128,)](
+        scratch,
+        conv,
+        strides,
+        pages,
+        steps,
+        selected,
+        None,
+        batch,
+        steps.shape[1],
+        pages.shape[1],
+        channels,
+        taps,
+        tokens,
+        BLOCK=512,
+    )
+
+
+def commit_tree_conv_windows(
+    scratch: torch.Tensor,
+    conv: torch.Tensor,
+    strides: torch.Tensor,
+    pages: torch.Tensor,
+    steps: torch.Tensor,
+    path: torch.Tensor,
+    *,
+    channels: int,
+    taps: int,
+) -> None:
+    """Gather the last accepted ancestors and any remaining history in one pass."""
+    if path.dtype not in (torch.int32, torch.int64) or path.device != steps.device:
+        raise ValueError("accepted_path must be a device integer [B, T] tensor")
+    batch, tokens = path.shape
+    layers = scratch.numel()
+    block = 1024
+    _commit_conv_windows_kernel[(batch * layers * triton.cdiv(channels, block),)](
+        scratch,
+        conv,
+        strides,
+        pages,
+        steps,
+        None,
+        path.contiguous(),
+        batch,
+        0,
+        layers,
+        channels,
+        taps,
+        tokens,
+        BLOCK=block,
+    )
 
 
 @triton.jit

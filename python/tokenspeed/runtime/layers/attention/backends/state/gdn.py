@@ -41,7 +41,10 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_verify_fuses_output_norm,
 )
 from tokenspeed_kernel.ops.attention.gdn.triton import pack_gdn_projection
-from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
+from tokenspeed_kernel.ops.conv import (
+    BankedConvReplayPayload,
+    causal_conv1d_raw_windows_supported,
+)
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
@@ -190,7 +193,16 @@ class GdnAttnBackend(CapacityPrefillBackend):
             and self._stores_in_forward_state_checkpoints
             else None
         )
-        ssm_state = self._state_components(self._state_layer_ids()[0])[1]
+        conv, ssm_state = self._state_components(self._state_layer_ids()[0])
+        self._raw_conv_windows = (
+            self.replay_ssm
+            and self._history_capacity is None
+            and not self.is_draft
+            and (self.draft_tree or self._defer_recurrent_state)
+            and causal_conv1d_raw_windows_supported(
+                conv, self.dtype, tree=self.draft_tree
+            )
+        )
         ssm_dtype = ssm_state.dtype
         self._prefill_uses_state_pages = (
             self._history_capacity is None
@@ -399,6 +411,17 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
 
         tables = self._verify_copy_tables_get()
+        # Reuse the per-step scratch as two banks of flat raw input streams.
+        # With W history taps and T tokens, 2*(T+W-1) <= (T+1)*W for W >= 2.
+        conv_tables = None
+        if self._raw_conv_windows:
+            conv, _ = self._state_components(replay.layer_ids[0])
+            conv_tables = (
+                tables["conv_scratch"],
+                tables["conv_comp"],
+                tables["conv_comp_stride"],
+                conv.shape[2],
+            )
         pending = GdnPendingState(
             replay.payload,
             replay.parameters,
@@ -410,6 +433,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
             state_row_strides=tables["ssm_element_stride"],
             rows_aligned=tables["ssm_rows_aligned"],
             group_indices=tables["group_sel"],
+            conv_tables=conv_tables,
         )
         pending.warmup()
         replay.payload = pending.payload[0]
@@ -429,6 +453,16 @@ class GdnAttnBackend(CapacityPrefillBackend):
             assert history is not None
             return history.nbytes
         size = super().preallocate_verify_workspace(max_bs, draft_token_num)
+        if self._raw_conv_windows and self.draft_tree and self._gdn_replay is not None:
+            # Acceptance runs outside graph capture. A zero page makes the
+            # startup launch load the kernel without touching the pool.
+            layers = len(self._gdn_replay.layer_ids)
+            empty = torch.zeros(
+                max(layers, draft_token_num), device=self.device, dtype=torch.int32
+            )
+            self._commit_tree_conv(
+                empty[:layers], empty[:1], empty[:draft_token_num].view(1, -1)
+            )
         if self._pending_state is not None:
             size += self._pending_state.nbytes
             size -= self._gdn_replay.payload.nbytes
@@ -728,6 +762,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
         if self._pending_state is not None:
             self._pending_state.materialize(slots)
 
+    def _defer_conv_windows(self) -> bool:
+        pending = self._pending_state
+        return (
+            pending is not None and pending.enabled and pending.conv_tables is not None
+        )
+
     def _replay_inputs(self, layer_id, seq_len, a, b, *, A_log, dt_bias):
         if self._retained_history is not None:
             return None
@@ -737,7 +777,20 @@ class GdnAttnBackend(CapacityPrefillBackend):
         pending = self._pending_state
         if pending is not None and pending.enabled:
             return BankedConvReplayPayload(
-                payload, av, bv, pending.bank, pending.payload.stride(0)
+                payload,
+                av,
+                bv,
+                pending.bank,
+                pending.payload.stride(0),
+                windows=(
+                    (
+                        self._verify_scratch[layer_id][0],
+                        pending.rows,
+                        pending.current_steps,
+                    )
+                    if pending.conv_tables is not None
+                    else None
+                ),
             )
         return payload, av, bv
 

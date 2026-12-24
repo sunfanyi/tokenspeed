@@ -25,6 +25,25 @@ from tokenspeed_kernel.ops.attention.gdn._triton.fp16_history import (
     prepare_fp16_history,
     publish_fp16_history,
 )
+from tokenspeed_kernel.ops.attention.gdn.flashinfer_history import select_history_rows
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_select_history_rows_preserves_order_and_resets_count():
+    rows = 257
+    expected = torch.tensor([0, 127, 128, 256], dtype=torch.int32, device="cuda")
+    mask = torch.zeros(rows, dtype=torch.bool, device="cuda")
+    mask[expected] = True
+    selected = torch.full((rows + 2,), -1, dtype=torch.int32, device="cuda")
+
+    select_history_rows(mask, selected)
+    assert selected[rows].item() == expected.numel()
+    assert torch.equal(selected[: expected.numel()], expected)
+    assert selected[rows + 1].item() == -1
+
+    select_history_rows(mask.zero_(), selected)
+    assert selected[rows].item() == 0
+    assert selected[rows + 1].item() == -1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")

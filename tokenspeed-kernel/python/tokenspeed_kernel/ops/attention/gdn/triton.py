@@ -1847,8 +1847,11 @@ def triton_gdn_chain_verify(
 # ===-----------------------------------------------------------------------===#
 
 
-@triton.jit(do_not_specialize=["B"])
-def _gdn_selected_requests(mask, selected, B, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["B", "capacity"])
+def _gdn_selected_requests(mask, selected, B, capacity, BLOCK: tl.constexpr):
+    bank = tl.program_id(0).to(tl.int64)
+    mask += bank * capacity
+    selected += bank * (capacity + 1)
     count = tl.full((), 0, tl.int32)
     for first in range(tl.cdiv(B, BLOCK)):
         row = first.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -1920,7 +1923,7 @@ def triton_gdn_retained_commit(
         return
     if request_mask is not None:
         _gdn_selected_requests[(1,)](
-            request_mask, request_workspace, batch, BLOCK=128, num_warps=4
+            request_mask, request_workspace, batch, batch, BLOCK=128, num_warps=4
         )
     tiles, cta_budget, config = _retained_fold_tiles(
         geometry, state_dtype, records.shape[2], fp32_tile_limit=32
@@ -3014,6 +3017,7 @@ def triton_gdn_replay_commit(
             request_mask,
             selected_requests,
             accepted_length.numel(),
+            accepted_length.numel(),
             BLOCK=128,
             num_warps=4,
         )
@@ -3239,3 +3243,19 @@ def triton_gdn_pending_metadata(
         BLOCK=128,
         num_warps=4,
     )
+    # select_slots already writes the two compact lists directly. For masks,
+    # compact both banks together before either state consumer runs.
+    if operation in ("dropouts", "materialize", "accept"):
+        immediate = operation == "accept"
+        _gdn_selected_requests[(2,)](
+            buffers["immediate" if immediate else "flush"],
+            buffers["request_workspaces"],
+            batch if immediate else capacity,
+            capacity,
+            BLOCK=128,
+            num_warps=4,
+        )
+        return buffers["request_workspaces"]
+    if operation == "select_slots":
+        return buffers["request_workspaces"]
+    return None

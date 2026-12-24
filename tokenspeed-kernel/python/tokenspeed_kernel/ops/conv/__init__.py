@@ -75,11 +75,13 @@ from tokenspeed_kernel.ops.conv.triton import (
     _inkling_ring_commit_kernel,
     _inkling_ring_sconv_decode_kernel,
     _inkling_ring_sconv_prefill_kernel,
+    commit_conv_windows,
+    commit_tree_conv_windows,
     dflash2_grouped_conv,
     select_decode_config,
     select_prefill_config,
 )
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import select_kernel, spec_matches_traits
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -92,8 +94,11 @@ __all__ = [
     "causal_conv1d_fn",
     "causal_conv1d_qkv_fn",
     "causal_conv1d_qkv_l2norm_supported",
+    "causal_conv1d_raw_windows_supported",
     "causal_conv1d_update",
     "causal_conv1d_packed_verify",
+    "commit_conv_windows",
+    "commit_tree_conv_windows",
     "dflash2_grouped_conv",
     "inkling_commit_tables",
     "inkling_ring_commit",
@@ -849,6 +854,36 @@ def causal_conv1d_qkv_fn(
     )
 
 
+def causal_conv1d_raw_windows_supported(
+    conv_state: torch.Tensor, dtype: torch.dtype, *, tree: bool
+) -> bool:
+    """Whether the selected verify kernel can store compact BF16 input windows."""
+    if (
+        not current_platform().is_ppu
+        or conv_state.dtype != dtype
+        or dtype != torch.bfloat16
+        or conv_state.ndim != 3
+        or conv_state.shape[2] not in (2, 3)
+        or conv_state.stride()[1:] != (conv_state.shape[2], 1)
+    ):
+        return False
+    kernel = select_kernel(
+        "conv",
+        "causal_conv1d_update",
+        format_signature(x=dense_tensor_format(dtype)),
+        traits={
+            "width": conv_state.shape[2] + 1,
+            "tree": tree,
+            "state_layout": "channel_major",
+        },
+    )
+    return spec_matches_traits(
+        KernelRegistry.get().get_by_name(kernel.name),
+        {"raw_windows": True},
+        require_all_traits=True,
+    )
+
+
 def causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -865,6 +900,7 @@ def causal_conv1d_update(
     *,
     parent_indices: torch.Tensor | None,
     ready_history_row_step: int | None,
+    tree_scratch: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     replay_payload: (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor] | BankedConvReplayPayload | None
@@ -876,7 +912,8 @@ def causal_conv1d_update(
     tensor: request i reads state row i * step. All such rows must already
     be visible before the projection launches. The kernel may load them
     before waiting for the projection. Output indices still select the rows
-    in which to save each candidate window.
+    in which to save each candidate window. With ``tree_scratch``, save raw
+    tree inputs for ``commit_tree_conv_windows`` instead of per-node windows.
     """
     kernel = select_kernel(
         "conv",
@@ -903,6 +940,7 @@ def causal_conv1d_update(
         validate_data=validate_data,
         parent_indices=parent_indices,
         ready_history_row_step=ready_history_row_step,
+        tree_scratch=tree_scratch,
         out=out,
         replay_payload=replay_payload,
     )

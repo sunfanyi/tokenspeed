@@ -82,7 +82,8 @@ def select_history_rows(mask: torch.Tensor, selected: torch.Tensor) -> None:
     """
     from tokenspeed_kernel.ops.attention.gdn.triton import _gdn_selected_requests
 
-    _gdn_selected_requests[(1,)](mask, selected, mask.numel(), 128)
+    rows = mask.numel()
+    _gdn_selected_requests[(1,)](mask, selected, rows, capacity=rows, BLOCK=128)
 
 
 __all__ = [
