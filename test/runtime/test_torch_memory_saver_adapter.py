@@ -990,6 +990,36 @@ def test_fused_nvfp4_routing_survives_repeated_memory_release():
     _run_with_cuda_memory_saver(_check_fused_nvfp4_routing_on_cuda, timeout=300)
 
 
+@torch.inference_mode()
+def _check_w8a8_draft_head():
+    from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LMHead
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True), torch.device("cuda"):
+        target = ParallelLMHead(
+            512, 128, params_dtype=torch.bfloat16, tp_rank=1, tp_size=2, tp_group=(0, 1)
+        )
+        target.weight.normal_()
+        head = W8A8Fp8LMHead(target)
+    values = (head.weight.view(torch.uint8), head.weight_scale, target.weight)
+    _check_weights_release_and_resume(
+        saver, [(p, p.data_ptr(), p.cpu()) for p in values]
+    )
+    target.weight.neg_()
+    before = head.weight.float()
+    head.requantize()
+    torch.testing.assert_close(head.weight.float(), -before, rtol=0, atol=0)
+
+
+def test_w8a8_draft_head_survives_release():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_ppu:
+        pytest.skip("requires PPU per-channel FP8")
+    _run_with_cuda_memory_saver(_check_w8a8_draft_head)
+
+
 def _check_v41_prefill_graph_inputs_on_cuda():
     from test.runtime import test_deepseek_v41_cache as cache
     from test.runtime.test_deepseek_v41_model import _ctx

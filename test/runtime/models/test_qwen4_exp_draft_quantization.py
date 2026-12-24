@@ -18,18 +18,21 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Draft-only quantization of the Qwen3.8 MTP draft: the FP8 LM-head copy and
+"""Draft-only quantization of the Qwen3.8 and Qwen4 MTP drafts: the FP8 LM-head copy and
 the MXFP4 routed experts (--speculative-draft-lm-head-quantization,
 --speculative-draft-moe-quantization)."""
 
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.quantization import fake_quantize_mxfp4_even
+from tokenspeed_kernel.ops.quantization import quantize_fp8
 from transformers import PretrainedConfig
 
 import tokenspeed.runtime.models.qwen4_exp_nextn as qwen4_exp_nextn
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.drafter.mtp import Mtp
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.layers.dense.fp8_weight_only import (
     Fp8WeightOnlyLinearMethod,
     Fp8WeightOnlyLMHead,
@@ -259,8 +262,10 @@ def test_fp8_head_copy_refuses_a_head_it_cannot_copy():
 
 
 @_requires_cuda
+@pytest.mark.parametrize("quantization", ["fp8_weight_only", "w8a8_fp8"])
 def test_draft_projects_through_the_fp8_copy_and_the_target_head_is_unchanged(
     monkeypatch,
+    quantization,
 ):
     monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
     torch.manual_seed(4)
@@ -281,8 +286,7 @@ def test_draft_projects_through_the_fp8_copy_and_the_target_head_is_unchanged(
     source = target.weight.detach().clone()
     embed = torch.nn.Embedding(vocab, hidden, dtype=torch.bfloat16).cuda().weight
     draft.set_embed_and_head_module(embed, target)
-    draft.quantize_lm_head("fp8_weight_only")
-    assert isinstance(draft.lm_head, Fp8WeightOnlyLMHead)
+    draft.quantize_lm_head(quantization)
 
     hidden_states = torch.randn(5, hidden, device="cuda", dtype=torch.bfloat16)
     metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
@@ -290,13 +294,31 @@ def test_draft_projects_through_the_fp8_copy_and_the_target_head_is_unchanged(
         hidden_states, draft.lm_head, metadata, require_full_vocab=False
     )
     head = draft.lm_head
-    exact = (
-        hidden_states.double()
-        @ (head.weight.double() * head.weight_scale.double()[:, None]).T
-    )
+    if quantization == "w8a8_fp8":
+        codes, scales = quantize_fp8(hidden_states, granularity="token")
+        inputs = codes.double() * scales.double()
+        weights = head.weight.T.double() * head.weight_scale.double()
+    else:
+        inputs = hidden_states.double()
+        weights = head.weight.double() * head.weight_scale.double()[:, None]
+    exact = inputs @ weights.T
     torch.testing.assert_close(logits, exact.bfloat16(), rtol=2**-7, atol=1e-3)
     # The target's verify keeps its BF16 head, untouched.
     assert target.weight.dtype == torch.bfloat16 and torch.equal(target.weight, source)
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.model = draft
+    drafter = Mtp.__new__(Mtp)
+    drafter.draft_model_runner = runner
+    addresses = (head.weight.data_ptr(), head.weight_scale.data_ptr())
+    with torch.no_grad():
+        target.weight.mul_(-2)
+    drafter.on_target_weights_updated()
+    assert (head.weight.data_ptr(), head.weight_scale.data_ptr()) == addresses
+    refreshed = draft.logits_processor._get_logits(
+        hidden_states, head, metadata, require_full_vocab=False
+    )
+    torch.testing.assert_close(refreshed, -2 * logits, rtol=0, atol=0)
     with pytest.raises(ValueError, match="unknown draft LM head quantization"):
         draft.quantize_lm_head("fp4")
 
@@ -334,6 +356,11 @@ def test_draft_quantization_serves_qwen4_exp_mtp_drafts(served):
             "--speculative-draft-lm-head-quantization",
             "speculative_draft_lm_head_quantization",
             "fp8_weight_only",
+        ),
+        (
+            "--speculative-draft-lm-head-quantization",
+            "speculative_draft_lm_head_quantization",
+            "w8a8_fp8",
         ),
         (
             "--speculative-draft-moe-quantization",

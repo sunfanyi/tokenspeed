@@ -24,9 +24,35 @@ import pytest
 import torch
 
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
     VocabParallelEmbedding,
     get_masked_input_and_mask,
 )
+
+
+@torch.inference_mode()
+def test_w8a8_draft_head_preserves_shard_scales() -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LMHead
+
+    if not current_platform().is_ppu:
+        pytest.skip("requires PPU per-channel FP8")
+
+    # A single nonzero column leaves only row scales in the dot product.
+    with torch.device("cuda"):
+        target = ParallelLMHead(
+            512, 128, params_dtype=torch.bfloat16, tp_rank=1, tp_size=2, tp_group=(0, 1)
+        )
+        target.weight.zero_()
+        target.weight[:, 0] = torch.arange(1, 257)
+        rows = torch.zeros(16, 128, dtype=torch.bfloat16)
+        # Powers of two keep each scaled row exactly representable in BF16.
+        rows[:, 0] = 2.0 ** torch.arange(-8, 8)
+        expected = rows[:, :1] * target.weight[:, 0]
+        head = W8A8Fp8LMHead(target)
+        logits = head.quant_method.apply(head, rows)
+        torch.testing.assert_close(logits, expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(

@@ -47,6 +47,7 @@ from tokenspeed.runtime.execution.context import (
 from tokenspeed.runtime.layers.attention.qsa.metadata import QSADraftRows
 from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
+from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LMHead
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
 from tokenspeed.runtime.layers.linear import LinearBase, ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
@@ -472,20 +473,13 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         torch.cuda.synchronize()
 
     def quantize_lm_head(self, quantization: str) -> None:
-        """Project the draft steps through a quantized copy of the shared head.
-
-        Under ``--speculative-draft-lm-head-quantization fp8_weight_only``,
-        called once after the target shares its head
-        (``set_embed_and_head_module``): the draft's head becomes a
-        weight-only FP8 copy of it (half the bytes each draft step streams),
-        and the target's verify keeps the 16-bit head.
-
-        Args:
-            quantization: The flag's value, ``fp8_weight_only``.
-        """
-        if quantization != "fp8_weight_only":
+        """Quantize the draft's local vocabulary shard after sharing the target head."""
+        if quantization == "fp8_weight_only":
+            self.lm_head = Fp8WeightOnlyLMHead(self.lm_head)
+        elif quantization == "w8a8_fp8":
+            self.lm_head = W8A8Fp8LMHead(self.lm_head)
+        else:
             raise ValueError(f"unknown draft LM head quantization {quantization!r}")
-        self.lm_head = Fp8WeightOnlyLMHead(self.lm_head)
 
     def set_embed_and_head(self, embed, head):
         del self.model.embed_tokens.weight

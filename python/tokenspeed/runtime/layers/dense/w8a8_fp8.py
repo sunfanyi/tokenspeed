@@ -31,6 +31,10 @@ from tokenspeed.runtime.layers.parameter import (
 )
 from tokenspeed.runtime.layers.quantization.base_config import LinearMethodBase
 from tokenspeed.runtime.layers.quantization.w8a8_fp8 import W8A8Fp8Config
+from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
+)
 
 
 def w8a8_fp8_per_channel_mm(
@@ -161,3 +165,34 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
         if bias is not None:
             output = output + bias
         return output.view(*output_shape)
+
+
+class W8A8Fp8LMHead(torch.nn.Module):
+    """Draft projection with per-row FP8 weights and per-token FP8 activations.
+
+    Args:
+        head: The target's unquantized vocabulary shard.
+    """
+
+    def __init__(self, head: VocabParallelEmbedding) -> None:
+        super().__init__()
+        if (
+            not isinstance(head, VocabParallelEmbedding)
+            or not isinstance(head.quant_method, UnquantizedEmbeddingMethod)
+            or head.weight.dtype not in (torch.bfloat16, torch.float16)
+        ):
+            raise ValueError("A w8a8_fp8 draft head needs a 16-bit unquantized head")
+        self.quant_method = W8A8Fp8LinearMethod(W8A8Fp8Config())
+        self.shard_indices = head.shard_indices
+        self.num_embeddings_per_partition = head.num_embeddings_per_partition
+        self.org_vocab_size = head.org_vocab_size
+        self.source_weight = head.weight.detach()
+        codes, scales = quantize_fp8(self.source_weight, granularity="token")
+        self.register_buffer("weight", codes.t(), persistent=False)
+        self.register_buffer("weight_scale", scales, persistent=False)
+
+    def requantize(self) -> None:
+        """Refresh from the target shard without moving graph-captured buffers."""
+        codes, scales = quantize_fp8(self.source_weight, granularity="token")
+        self.weight.t().copy_(codes)
+        self.weight_scale.copy_(scales)

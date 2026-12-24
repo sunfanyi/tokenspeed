@@ -40,6 +40,7 @@ from tokenspeed.runtime.execution.slot_state import (
     unpack_slot_rows,
 )
 from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
+from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LMHead
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -782,7 +783,7 @@ class HiddenStateDrafter(BaseDrafter):
         (``--speculative-draft-lm-head-quantization``) in place."""
         super().on_target_weights_updated()
         lm_head = self.draft_model_runner.model.lm_head
-        if isinstance(lm_head, Fp8WeightOnlyLMHead):
+        if isinstance(lm_head, (Fp8WeightOnlyLMHead, W8A8Fp8LMHead)):
             lm_head.requantize()
 
     def __init__(

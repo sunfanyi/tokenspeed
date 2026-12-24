@@ -133,6 +133,7 @@ EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3", "DFLASH")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
+DRAFT_LM_HEAD_QUANTIZATIONS = ("none", "fp8_weight_only", "w8a8_fp8")
 
 
 def expert_placement_requested(server_args) -> bool:
@@ -2980,7 +2981,7 @@ class ServerArgs:
         _require_choice(
             "--speculative-draft-lm-head-quantization",
             self.speculative_draft_lm_head_quantization,
-            ("none", "fp8_weight_only"),
+            DRAFT_LM_HEAD_QUANTIZATIONS,
         )
         _require_choice(
             "--speculative-draft-moe-quantization",
@@ -3820,7 +3821,11 @@ class ServerArgs:
             (
                 "--speculative-draft-lm-head-quantization",
                 self.speculative_draft_lm_head_quantization,
-                DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES,
+                (
+                    QWEN4_TARGET_ARCHITECTURES
+                    if self.speculative_draft_lm_head_quantization == "w8a8_fp8"
+                    else DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES
+                ),
             ),
             (
                 "--speculative-draft-moe-quantization",
@@ -6392,12 +6397,11 @@ class ServerArgs:
             "--speculative-draft-lm-head-quantization",
             type=str,
             default=ServerArgs.speculative_draft_lm_head_quantization,
-            choices=["none", "fp8_weight_only"],
-            help="Qwen3.8, Qwen4 MoE and GLM-5.3-Flash MTP: the draft steps "
-            "project through a copy of the target's LM head with E4M3 rows and one FP32 scale per "
-            "vocabulary row (fp8_weight_only), made at startup; the target's "
-            "verify keeps its BF16 head. A draft numerics change. none shares "
-            "the target's head.",
+            choices=DRAFT_LM_HEAD_QUANTIZATIONS,
+            help="MTP drafts share the target LM head by default. fp8_weight_only "
+            "quantizes a draft copy per vocabulary row on Qwen3.8, Qwen4 MoE "
+            "and GLM-5.3-Flash. w8a8_fp8 also quantizes activations per token "
+            "on Qwen3.8 and Qwen4 MoE. Both can affect draft acceptance.",
         )
         parser.add_argument(
             "--speculative-draft-moe-quantization",
