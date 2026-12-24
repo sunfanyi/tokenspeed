@@ -219,14 +219,24 @@ def gdn_deferred_verify_kernel(
     # Keep the first-order residuals of both FP32 operands in the BF16 products.
     coef_hi = coef.to(tl.bfloat16)
     coef_lo = (coef - coef_hi.to(tl.float32)).to(tl.bfloat16)
-    for offset in tl.static_range(TILES):
-        values = (tl.program_id(0) * TILES + offset) * BV + tl.arange(0, BV)
+
+    # Two tiles fit in a short unrolled loop. For longer runs keep the page
+    # address invariant and pipeline the next read with this tile's products.
+    UNROLL: tl.constexpr = TILES <= 2
+    for offset in (tl.static_range if UNROLL else tl.range)(TILES):
+        tile = tl.program_id(0) * TILES
+        if UNROLL:
+            tile += offset
+        values = tile * BV + tl.arange(0, BV)
         pool = (
             state_pool
             + tl.maximum(page, 0) * state_stride
             + (hv * D + values[:, None]) * D
             + keys[None, :]
         )
+        if not UNROLL:
+            values += offset * BV
+            pool += offset * BV * D
         state = tl.load(pool, mask=page >= 0, other=0)
         products = tl.dot(state, tl.trans(basis)) * factor[None, :]
         if 3 * T <= 16:

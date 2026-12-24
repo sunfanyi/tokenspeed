@@ -102,6 +102,8 @@ def launch_gdn_deferred_verify(
         tiles = head_tiles // 2
     else:
         tiles = head_tiles
+    # Two stages prefetch one state tile. Deeper pipelines spill registers.
+    num_stages = 2
     if is_warming_up():
         groups = (split_tiles, head_tiles)
         if tokens == 4:
@@ -109,10 +111,10 @@ def launch_gdn_deferred_verify(
         for group in groups:
             grid = (head_tiles // group, vheads, batch)
             compiled = gdn_deferred_verify_kernel.warmup(
-                *args, group, grid=grid, num_warps=1
+                *args, group, grid=grid, num_warps=1, num_stages=num_stages
             )
             if compiled is not None:
                 compiled._init_handles()
     grid = (head_tiles // tiles, vheads, batch)
-    gdn_deferred_verify_kernel[grid](*args, tiles, num_warps=1)
+    gdn_deferred_verify_kernel[grid](*args, tiles, num_warps=1, num_stages=num_stages)
     return out
