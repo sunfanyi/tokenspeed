@@ -21,8 +21,10 @@
 #include <cstdint>
 #include <type_traits>
 
+#include <cooperative_groups.h>
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
+#include <tvm/ffi/container/map.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/extra/c_env_api.h>
 #include <tvm/ffi/function.h>
@@ -365,7 +367,240 @@ void fused_hc_up(TensorView activated, TensorView normalized, TensorView up, Ten
   auto status = hggcGetLastError();
   TVM_FFI_ICHECK(status == hggcSuccess) << hggcGetErrorString(status);
 }
+
+// A cooperative grid keeps the vendor K stripes intact. No CTA can wait
+// on an unscheduled producer. Both hand-offs use launch-local scratch.
+template <int M, int Splits, bool Inject>
+__global__ void ppu_hc_mono(const BF16* x, const BF16* down, const BF16* up, float* partial,
+                            BF16* act, BF16* mixed, BF16* inject, int rows, float scale) {
+  constexpr int K = 8192, R = 256, H = 2048;
+  constexpr int BM = M == 16 ? 16 : 32, BN = 1024 / BM;
+  constexpr int BK = M == 16 ? 32 : 64;
+  constexpr int Stripe = M == 16 ? 32 : 256;
+  constexpr int N = Inject ? 264 : R, W = Inject ? 260 : R;
+  constexpr int NT = (N + BN - 1) / BN;
+  // One trip covers the six 32-wide stripes for a small row tile
+  // or one 256-wide stripe for a medium tile. AIU zero-pads K tails.
+  constexpr int Panels = M == 16 ? 6 : 4;
+  constexpr int Stage = (BM + BN) * BK;
+  extern __shared__ __align__(128) uint16_t storage[];
+  auto grid = cooperative_groups::this_grid();
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int wm = (warp % (BM / 16)) * 16, wn = (warp / (BM / 16)) * 16;
+  for (int task = blockIdx.x; task < (M / BM) * NT * Splits; task += gridDim.x) {
+    int n = (task % NT) * BN, m = task / (NT * Splits) * BM;
+    int split = (task / NT) % Splits;
+    float acc[8] = {};
+    constexpr int Steps = ((K / Stripe + Splits - 1) / Splits) * (Stripe / BK);
+    auto load_stripe = [&](int step, int buffer) {
+#pragma unroll
+      for (int panel = 0; panel < Panels; ++panel) {
+        int base = (((step + panel) / (Stripe / BK)) * Splits + split) * Stripe +
+                   panel % (Stripe / BK) * BK;
+        BF16* tile = reinterpret_cast<BF16*>(storage) + (buffer * Panels + panel) * Stage;
+        if (warp == panel % 4) read_tile<BM, BK>(tile, x, rows, K, m, base);
+        if (warp == (panel + 2) % 4) read_tile<BN, BK>(tile + BM * BK, down, N, K, n, base);
+      }
+      asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    };
+    load_stripe(0, 0);
+    static_assert(Steps % Panels == 0);
+    static_assert(Panels * Stage * (M == 16 ? 1 : 2) <= (M == 16 ? 20480 : 32768));
+    for (int step = 0; step < Steps; step += Panels) {
+      int buffer = (step / Panels) % 2;
+      asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+      __syncthreads();
+      if (step + Panels < Steps) load_stripe(step + Panels, buffer ^ 1);
+#pragma unroll
+      for (int i = 0; i < Panels * (BK / 16); ++i) {
+        auto origin = shared_address(storage + (buffer * Panels + i / (BK / 16)) * Stage) / 16;
+        uint4 a, b;
+        read_fragment<false, BK>(origin + wm * BK / 8 + 2 * (i % (BK / 16)), a);
+        read_fragment<true, BK>(origin + (BM + wn) * BK / 8 + 2 * (i % (BK / 16)), b);
+        mma(acc, a, b);
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int row = m + wm + lane / 4 + (i % 2) * 8;
+      int col = n + wn + (lane % 4) * 2 + (i / 2) * 8;
+      if (row < rows && col < W) {
+        *reinterpret_cast<float2*>(partial + (split * M + row) * W + col) =
+            make_float2(acc[2 * i], acc[2 * i + 1]);
+      }
+    }
+  }
+  // Overlap the up projection's weight reads with the grid reduction.
+  // The last down-panel barrier protects this alias of the shared buffer.
+  auto* buf = reinterpret_cast<BF16*>(storage);
+  if (blockIdx.x < 128) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      read_tile<16>(buf + (j * 4 + warp) * 1024, up, K, R, warp * H + blockIdx.x * 16, j * 64);
+    }
+    asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+  }
+  // Every block participates, including those with no up projection.
+  grid.sync();
+  // Preserve the vendor stripe order, BF16 rounding and sigmoid lowering.
+  for (int i = blockIdx.x * 128 + threadIdx.x; i < rows * W; i += gridDim.x * 128) {
+    float sum = 0.f;
+#pragma unroll
+    for (int s = 0; s < Splits; ++s) {
+      float a = partial[s * M * W + i];
+      asm("ppu.add.rn.f32 %0, %1, %2;" : "=f"(sum) : "f"(sum), "f"(a));
+    }
+    float v = __bfloat162float(__float2bfloat16_rn(sum)) * scale;
+    int row = i / W, col = i % W;
+    if (col < R)
+      act[row * R + col] = __float2bfloat16_rn(v * gate_sigmoid(v));
+    else if (Inject)
+      inject[row * 4 + col - R] = __float2bfloat16_rn(v);
+  }
+  grid.sync();
+  if (blockIdx.x < 128) {
+    const int task = blockIdx.x;
+    read_tile<M>(buf + 16384 + warp * M * 64, act, rows, R, 0, warp * 64);
+    asm volatile("ppu.cp.async.commit_group; ppu.cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    // Four warps share a 16-channel tile. A warp owns M/16 of the
+    // four branches for a given group of 16 rows.
+    constexpr int MW = M / 16;
+    int mt = warp % MW, group = warp / MW;
+    float acc[MW][8] = {};
+    const unsigned base = shared_address(buf) / 16;
+#pragma unroll
+    for (int step = 0; step < 16; ++step) {
+      uint4 a, b;
+      read_fragment<false>(base + 2048 + (step / 4 * MW + mt) * 128 + 2 * (step % 4), a);
+#pragma unroll
+      for (int c = 0; c < MW; ++c) {
+        read_fragment<true>(base + (step / 4 * 4 + group * MW + c) * 128 + 2 * (step % 4), b);
+        mma(acc[c], a, b);
+      }
+    }
+    if constexpr (MW < 4) {
+      __syncthreads();
+      auto* gates = reinterpret_cast<__ppu_bfloat162*>(storage);
+#pragma unroll
+      for (int c = 0; c < MW; ++c) {
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+          gates[(((group * MW + c) * MW + mt) * 4 + pair) * 32 + lane] =
+              __floats2bfloat162_rn(acc[c][2 * pair], acc[c][2 * pair + 1]);
+        }
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int p = 0; p < MW; ++p) {
+      int pair = MW == 4 ? p : warp;
+      int row = (MW == 4 ? mt : p) * 16 + lane / 4 + (pair % 2) * 8;
+      int col = task * 16 + lane % 4 * 2 + pair / 2 * 8;
+      if (row < rows) {
+        float v0 = 0.f, v1 = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float2 gate;
+          if constexpr (MW == 4) {
+            gate = __bfloat1622float2(__floats2bfloat162_rn(acc[j][2 * p], acc[j][2 * p + 1]));
+          } else {
+            gate = __bfloat1622float2(
+                reinterpret_cast<__ppu_bfloat162*>(storage)[(j * MW + p) * 128 + threadIdx.x]);
+          }
+          auto input = __bfloat1622float2(
+              *reinterpret_cast<const __ppu_bfloat162*>(x + row * K + j * H + col));
+          v0 = mix_branch(gate.x, input.x, v0, H);
+          v1 = mix_branch(gate.y, input.y, v1, H);
+        }
+        *reinterpret_cast<__ppu_bfloat162*>(mixed + row * H + col) =
+            __floats2bfloat162_rn(v0 * .25f, v1 * .25f);
+      }
+    }
+  }
+}
+
+// A variant fixes both the vendor accumulation order and the resident grid.
+template <int M, int Splits, bool Inject>
+struct HcPlan {
+  int first_row_count;
+  static constexpr int last_row_count = M;
+  static constexpr int bytes = M == 16 ? 40960 : 65536;
+  static constexpr int columns = Inject ? 260 : 256;
+  static constexpr int blocks = M == 16 ? 215 : (M == 64 ? 144 : 128);
+  static constexpr int partials = M * columns * Splits;
+  static constexpr int workspace = partials + M * 128;  // BF16 activation follows FP32 partials.
+  static constexpr auto kernel = ppu_hc_mono<M, Splits, Inject>;
+};
+
+// Each plan handles an inclusive range ending at its tile height. Keep
+// warmup and launch on the same ranges, including gaps in the vendor schedule.
+template <class F>
+void for_each_hc_plan(bool inject, F fn) {
+  if (inject) {
+    fn(HcPlan<16, 43, true>{2});
+    fn(HcPlan<32, 8, true>{28});
+    fn(HcPlan<64, 4, true>{33});
+  } else {
+    fn(HcPlan<32, 9, false>{32});
+    fn(HcPlan<64, 4, false>{64});
+  }
+}
+
+void check_hc(hggcError_t status) {
+  TVM_FFI_ICHECK(status == hggcSuccess) << hggcGetErrorString(status);
+}
+
+// Query each specialization once before capture. Missing rows use the fallback.
+tvm::ffi::Map<int64_t, int64_t> hc_mono_workspaces(int device, bool inject) {
+  tvm::ffi::Map<int64_t, int64_t> sizes;
+  int supported = 0, units = 0;
+  check_hc(hggcDeviceGetAttribute(&supported, hggcDevAttrCooperativeLaunch, device));
+  if (!supported) return sizes;
+  check_hc(hggcDeviceGetAttribute(&units, hggcDevAttrMultiProcessorCount, device));
+  for_each_hc_plan(inject, [&](auto plan) {
+    if constexpr (plan.bytes > 49152) {
+      int capacity = 0;
+      check_hc(hggcDeviceGetAttribute(&capacity, hggcDevAttrMaxSharedMemoryPerBlockOptin, device));
+      if (capacity < plan.bytes) return;
+      check_hc(hggcFuncSetAttribute(plan.kernel, hggcFuncAttributeMaxDynamicSharedMemorySize,
+                                    plan.bytes));
+    }
+    int active = 0;
+    check_hc(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, plan.kernel, 128, plan.bytes));
+    if (active * units < plan.blocks) return;
+    for (int rows = plan.first_row_count; rows <= plan.last_row_count; ++rows) {
+      sizes.Set(rows, plan.workspace);
+    }
+  });
+  return sizes;
+}
+
+void hc_mono(TensorView normalized, TensorView weights, TensorView up_weight, TensorView workspace,
+             TensorView result, TensorView injection, double projection_scale) {
+  int rows = normalized.size(0);
+  bool launched = false;
+  for_each_hc_plan(weights.size(0) == 264, [&](auto plan) {
+    if (rows < plan.first_row_count || rows > plan.last_row_count) return;
+    TVM_FFI_ICHECK(workspace.numel() >= plan.workspace);
+    auto x = normalized.data_ptr(), down = weights.data_ptr(), up = up_weight.data_ptr();
+    auto partial = static_cast<float*>(workspace.data_ptr());
+    auto act = reinterpret_cast<BF16*>(partial + plan.partials);
+    auto mixed = result.data_ptr(), inject = injection.data_ptr();
+    float scale = projection_scale;
+    void* args[] = {&x, &down, &up, &partial, &act, &mixed, &inject, &rows, &scale};
+    check_hc(hggcLaunchCooperativeKernel(reinterpret_cast<const void*>(plan.kernel),
+                                         dim3(plan.blocks), dim3(128), args, plan.bytes,
+                                         active_stream(normalized)));
+    launched = true;
+  });
+  TVM_FFI_ICHECK(launched) << "unsupported cooperative HC layout";
+}
+
 }  // namespace
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fused_hc_up, fused_hc_up);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(hc_mix_gates, hc_mix_gates);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(hc_mono, hc_mono);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(hc_mono_workspaces, hc_mono_workspaces);

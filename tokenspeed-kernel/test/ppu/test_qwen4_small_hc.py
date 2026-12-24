@@ -33,6 +33,7 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import assert_warmup_covers
 
 if current_platform().is_ppu:
+    from tokenspeed_kernel.ops.residual.ppu import _hc_mono_workspaces
     from tokenspeed_kernel_ppu.ops.gemm.striped import _striped_bf16_mm
     from tokenspeed_kernel_ppu.ops.residual import load_fused_hc
     from tokenspeed_kernel_ppu.ops.residual.ordered_projection import (
@@ -49,12 +50,8 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize(
     "hidden,rank,width,padded_width,rows",
     [
-        (2048, 256, 260, 264, 4),
+        (2048, 256, 260, 264, 17),
         (2048, 256, 260, 264, 24),
-        (2048, 256, 260, 264, 28),
-        (2048, 256, 260, 264, 33),
-        (2048, 256, 256, 256, 32),
-        (2048, 256, 256, 256, 64),
         (2560, 320, 320, 320, 4),
         (2560, 320, 324, 328, 16),
     ],
@@ -98,6 +95,81 @@ def test_small_hc_launches_ordered_projection(hidden, rank, width, padded_width,
 
     for expected in ("_striped_bf16_mm", "_ordered_hc_epilogue"):
         assert any(expected in kernel for kernel in kernels), (expected, kernels)
+
+
+@pytest.mark.parametrize(
+    "rows,inject", [(7, True), (31, True), (33, True), (32, False), (64, False)]
+)
+def test_cooperative_hc_replay(rows, inject):
+    """A single grid must consume fresh data and preserve both BF16 boundaries."""
+    torch.manual_seed(5371 + rows)
+    opts = dict(dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(rows, 8192, **opts)
+    down = torch.randn(264 if inject else 256, 8192, **opts) / 90.5
+    up = torch.randn(8192, 256, **opts) / 16
+    width = 260 if inject else 256
+    scale = 0.625
+    native = load_fused_hc()
+
+    def run():
+        return gated_residual_mix(
+            x,
+            down,
+            up,
+            4,
+            2048,
+            256,
+            projection_rows=width,
+            projection_scale=scale,
+            weights_independent=True,
+            solution="ppu",
+            override=None,
+        )
+
+    def reference():
+        act, logits = _launch_projection_epilogue(
+            torch.nn.functional.linear(x, down)[:, :width], 256, 4, scale
+        )
+        result = x.new_empty((rows, 2048))
+        native.hc_mix_gates(torch.nn.functional.linear(act, up), x, result)
+        return result, logits
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        reference()
+        graph = torch.cuda.CUDAGraph()
+        launches = triton.knobs.runtime.launch_enter_hook
+        names = set()
+
+        def record(metadata):
+            names.add(metadata.get()["name"])
+
+        launches.add(record)
+        try:
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                mixed, logits = run()
+        finally:
+            launches.remove(record)
+        # A partition with too few resident blocks retains the ordered path.
+        if rows in _hc_mono_workspaces(x.get_device(), inject):
+            assert not names, names
+        else:
+            assert any("_ordered_hc_epilogue" in name for name in names)
+        for step in range(4):
+            x.normal_()
+            if step == 2:
+                down.neg_()
+                up.neg_()
+            graph.replay()
+            expected, expected_logits = reference()
+            torch.testing.assert_close(mixed, expected, rtol=0, atol=0)
+            if inject:
+                torch.testing.assert_close(logits, expected_logits, rtol=0, atol=0)
+            else:
+                assert logits is None
+        torch.cuda.current_stream().synchronize()
 
 
 @pytest.mark.parametrize("seed", [2609, 2026, 41, 83, 171, 901])
@@ -155,6 +227,7 @@ def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
     assert_warmup_covers(
         kernels, lambda: warm(65), check, small_rows + (31, 32, 33, 48, 63, 64, 65)
     )
+    assert_warmup_covers(kernels, lambda: warm(4), check, (17, 24))
     # A decode warmup can start in the ordered path instead.
     assert_warmup_covers(kernels, lambda: warm(32), check, (1, 4, 33, 64, 65))
 

@@ -207,8 +207,10 @@ for multirow inputs with (hidden width, projection rank) of (2048, 256) or
 single rows use the vendor projection to preserve its reduction order.
 The SDK compiler `hgcc` builds the native kernels on first use.
 
-For eligible small batches, the down projection sums K stripes in FP32 and
-rounds once to BF16 before applying the scaled SiLU and injection epilogue.
+When the entire grid can reside on the device, a cooperative kernel
+fuses both projections and residual mixing for small batches. The down
+projection sums K stripes in the vendor GEMM's order and rounds once
+to BF16 before applying the scaled SiLU and injection epilogue.
 For the packed 264 × 8192 projection, 28–64 rows use 256-column stripes.
 Rows 25–27 use the vendor projection because its reduction order differs.
 Packed prefill projections with at least 4096 rows use SAIL DeepGEMM when
