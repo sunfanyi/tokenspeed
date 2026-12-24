@@ -254,3 +254,32 @@ def test_empty_batch() -> None:
     )
     assert weights.shape == ids.shape == (0, 8)
     assert weights.dtype == torch.float32 and ids.dtype == torch.int64
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not Platform.get().is_ppu,
+    reason="PPU BF16 compact router",
+)
+@pytest.mark.parametrize(
+    "rows,experts,k,id_dtype",
+    [
+        (63, 255, 7, torch.int32),
+        (256, 256, 8, torch.int64),
+        (257, 256, 8, torch.int64),
+    ],
+)
+def test_ppu_bf16_compact_routes_match_full_width(rows, experts, k, id_dtype):
+    logits = torch.randn(rows, experts, dtype=torch.bfloat16, device="cuda")
+    logits[0].zero_()
+    logits[0, ::2] = -0.0
+    logits[1].fill_(-2.0)
+    logits[1, ::3] = -float("inf")
+    logits[1, -1] = -2.0 + torch.finfo(torch.bfloat16).eps  # Next BF16 above -2.
+
+    expected_weights, expected_ids = _softmax_topk(
+        logits.float(), k, id_dtype, True, 1.0, "triton"
+    )
+    weights, ids = _softmax_topk(logits, k, id_dtype, True, 1.0, "triton")
+    assert torch.equal(ids, expected_ids)
+    assert torch.equal(weights.view(torch.int32), expected_weights.view(torch.int32))
+    assert torch.equal(ids[0], torch.arange(k, device="cuda", dtype=id_dtype))
