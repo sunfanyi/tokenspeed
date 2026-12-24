@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     verify_rows_top_k_top_p_from_candidates,
     verify_rows_top_k_top_p_from_pools,
 )
+from tokenspeed_kernel.ops.sampling.triton.dp_gumbel import _merge
 
 _RANKS = 8
 # Wider than one 2048-column chunk, so every shard selects in several chunks
@@ -266,3 +267,14 @@ def test_shard_selection_applies_the_token_bitmask(device: str) -> None:
     )
     assert torch.equal(sharded, whole)
     assert bool(allowed[torch.arange(rows), sharded.long().cpu()].all())
+
+
+def test_dp_proposal_merge_large_rank_stride(device: str) -> None:
+    # Only the first row of each rank is read. Rank 1 starts past 2**31 elements.
+    rows = (1 << 31) // 9 + 1
+    peers = torch.empty((rows + 1, 3, 3), device=device, dtype=torch.float32)
+    peers[0].zero_()
+    peers[rows].fill_(1)
+    winners = torch.empty_like(peers[0])
+    _merge[(1, 3)](peers, winners, None, rows, False, 2, 2, 2, False)
+    torch.testing.assert_close(winners, peers[rows], rtol=0, atol=0)

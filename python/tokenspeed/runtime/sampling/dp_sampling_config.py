@@ -28,6 +28,9 @@ import torch
 logger = logging.getLogger(__name__)
 
 # Agreed by ts-control before each decode. Positive votes are finite K.
+DP_GUMBEL = -1
+DP_TOP_P = -2
+DP_MIXED = -3
 DP_CANDIDATES = 64
 
 

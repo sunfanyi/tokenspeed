@@ -1857,6 +1857,7 @@ class ModelExecutor:
             info.req_pool_indices = torch.zeros(
                 1, dtype=torch.int64, device=self.device
             )
+            backend.warmup_dp_draws(logits, info, pairs)
             backend.sample(
                 LogitsProcessorOutput(
                     next_token_logits=None,

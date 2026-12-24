@@ -60,6 +60,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     verify_rows_top_k_top_p_from_candidates,
     verify_rows_top_k_top_p_from_pools,
 )
+from tokenspeed_kernel.ops.sampling.triton.dp_gumbel import distributed_draw, pack_draws
 from tokenspeed_kernel.ops.sampling.triton.packed_rejection import (
     verify_rows_no_filter_from_pools as packed_verify_rows_no_filter_from_pools,
 )
@@ -68,6 +69,12 @@ from tokenspeed_kernel.ops.sampling.triton.packed_topk_topp import (
 )
 from tokenspeed_kernel.ops.tuning import is_warming_up
 
+from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
+from tokenspeed.runtime.distributed.comm_ops import (
+    all_gather_single,
+    all_reduce,
+    token_all_gather_rows,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.tree_verify import (
     TreeRejectionSampler,
 )
@@ -80,6 +87,9 @@ from tokenspeed.runtime.sampling.backends.base import (
 )
 from tokenspeed.runtime.sampling.dp_sampling_config import (
     DP_CANDIDATES,
+    DP_GUMBEL,
+    DP_MIXED,
+    DP_TOP_P,
     DpSamplingRuntimeConfig,
 )
 from tokenspeed.runtime.sampling.sampling_batch_info import (
@@ -129,11 +139,23 @@ _POOL_TARGET_ROUTES = (
 CUDA_GRAPH_VARIANT_TRITON_NO_FILTER = "triton_no_filter"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K = "triton_top_k"
 CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K = "triton_dp_top_k"
+_DP_GRAPHS = {
+    1: "triton_dp_argmax",
+    DP_GUMBEL: "triton_dp_gumbel",
+    DP_TOP_P: "triton_dp_top_p",
+    DP_MIXED: "triton_dp_mixed",
+}
+_DP_CAPTURE_MODES = {name: mode for mode, name in _DP_GRAPHS.items()}
+_DP_CAPTURE_MODES[CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K] = _TOP_K_TOP_P_SMALL_PAD
 CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P = "triton_top_k_top_p"
 CUDA_GRAPH_VARIANT_TRITON_TOP_P = "triton_top_p"
 CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER = "triton_verify_no_filter"
 
 _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES = {
+    _DP_GRAPHS[1]: _SAMPLE_ROUTE_GUMBEL_TOP_K,
+    _DP_GRAPHS[DP_GUMBEL]: _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
+    _DP_GRAPHS[DP_TOP_P]: _SAMPLE_ROUTE_GUMBEL_TOP_P,
+    _DP_GRAPHS[DP_MIXED]: _SAMPLE_ROUTE_GUMBEL_GENERIC,
     CUDA_GRAPH_VARIANT_TRITON_NO_FILTER: _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
     CUDA_GRAPH_VARIANT_TRITON_TOP_K: _SAMPLE_ROUTE_GUMBEL_TOP_K,
     CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K: _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P,
@@ -293,6 +315,8 @@ class TritonSamplingBackend(SamplingBackend):
         self._block_verify = (
             self._block_rejection and config.max_draft_tokens_per_req > 1
         )
+        self._dp_group = None
+        self._dp_rank = 0
         self._init_triton_pool_state(config)
         self._init_triton_buffers(config)
         self._init_vocab_shard_buffers(config)
@@ -390,6 +414,97 @@ class TritonSamplingBackend(SamplingBackend):
             return
         assert runtime.topology is not None
         self.dp_top_k_capacity = runtime.vocab_top_k
+        # Sparse draft verification can consume top-k candidates but needs
+        # the full target distribution for unbounded draws.
+        if self.config.max_draft_tokens_per_req == 1:
+            self._dp_group = runtime.topology.tp_group
+            self._dp_rank = runtime.topology.tp_rank
+
+    def set_dp_sampling_mode(self, vote: int) -> None:
+        if self._dp_group is not None and vote in _DP_GRAPHS:
+            self.dp_sampling_mode = vote
+        else:
+            super().set_dp_sampling_mode(vote)
+
+    def _dp_draw(self, shard, slots, offsets, candidates):
+        logits, counts = shard
+        group = self._dp_group
+        rank = self._dp_rank
+        assert group is not None
+        rows = counts[rank]
+        start = rank * logits.shape[1]
+        logits = logits[:, : self.config.vocab_size - start]
+        if self.dp_sampling_mode == 1:
+            from tokenspeed.runtime.layers.logits_processor import VocabParallelArgmax
+
+            chosen = VocabParallelArgmax(group, start)(logits)
+            return chosen.narrow(0, sum(counts[:rank]), rows).to(torch.int32)
+
+        meta = pack_draws(
+            slots,
+            self._temperature_pool,
+            self._top_p_pool,
+            self._seed_pool,
+            offsets,
+            self._top_k_pool if candidates is not None else None,
+        )
+        meta = token_all_gather_rows(meta, group, counts)
+
+        def reduce_max(keys):
+            if get_global_backend().try_word_max(keys, group):
+                return keys
+            return all_reduce(keys, group, op=torch.distributed.ReduceOp.MAX)
+
+        def gather(local):
+            peers = local.new_empty((len(group) * len(local), *local.shape[1:]))
+            all_gather_single(peers, local, group)
+            return peers.view(len(group), *local.shape)
+
+        chosen = distributed_draw(
+            logits,
+            meta,
+            start,
+            nucleus=self.dp_sampling_mode in (DP_TOP_P, DP_MIXED),
+            mixed=candidates is not None,
+            reduce_max=reduce_max,
+            gather=gather,
+            reduce_sum=lambda mass: all_reduce(mass, group),
+        )
+        local = chosen.narrow(0, sum(counts[:rank]), rows)
+        if candidates is None:
+            return local
+        # Mixed graphs have a fixed collective sequence. A negative result
+        # marks finite-K rows whose exact distribution is on the owner.
+        bounded = gumbel_sample_top_k_top_p_from_candidates(
+            *candidates,
+            slots,
+            self._temperature_pool,
+            self._top_k_pool,
+            self._top_p_pool,
+            self._seed_pool,
+            offsets,
+            self._gumbel_out[:rows],
+            vocab_size=self.config.vocab_size,
+            num_tokens_per_req=1,
+        )
+        return torch.where(local < 0, bounded, local)
+
+    def warmup_dp_draws(self, logits, info, pairs):
+        if self._dp_group is None:
+            return
+        previous = self.dp_sampling_mode
+        try:
+            for mode in _DP_GRAPHS:
+                self.dp_sampling_mode = mode
+                counts = [1] * len(self._dp_group)
+                self._dp_draw(
+                    (logits.repeat(len(counts), 1), counts),
+                    self._req_pool_indices_for_kernels(info.req_pool_indices, 1),
+                    self._prepare_sampling_offsets(info),
+                    pairs if mode == DP_MIXED else None,
+                )
+        finally:
+            self.dp_sampling_mode = previous
 
     def vocab_shard_top_k(self) -> int | None:
         return self._vocab_shard_top_k
@@ -881,6 +996,8 @@ class TritonSamplingBackend(SamplingBackend):
         )
         if self.dp_top_k_capacity is not None:
             variants = (*variants, CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K)
+            if self._dp_group is not None:
+                variants = (*variants, *_DP_GRAPHS.values())
         if num_tokens_per_req <= 1:
             return variants
         return (*variants, CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER)
@@ -891,11 +1008,7 @@ class TritonSamplingBackend(SamplingBackend):
         num_tokens_per_req: int,
         variant: str,
     ) -> None:
-        self.dp_sampling_mode = (
-            self.dp_top_k_capacity
-            if variant == CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K
-            else None
-        )
+        self.dp_sampling_mode = _DP_CAPTURE_MODES.get(variant)
         sample_route = _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES.get(variant)
         if sample_route is not None:
             self._sample_route = sample_route
@@ -917,7 +1030,9 @@ class TritonSamplingBackend(SamplingBackend):
 
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
         if self.dp_sampling_mode is not None:
-            return CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K
+            return _DP_GRAPHS.get(
+                self.dp_sampling_mode, CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K
+            )
         if self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER:
             if num_tokens_per_req > 1:
                 return CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER
@@ -935,6 +1050,18 @@ class TritonSamplingBackend(SamplingBackend):
         logits_output: LogitsProcessorOutput,
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if logits_output.dp_vocab_shard is not None:
+            sampled = self._dp_draw(
+                logits_output.dp_vocab_shard,
+                self._req_pool_indices_for_kernels(
+                    sampling_info.req_pool_indices,
+                    sampling_info.req_pool_indices.numel(),
+                ),
+                self._prepare_sampling_offsets(sampling_info),
+                logits_output.vocab_candidates,
+            )
+            self.maybe_broadcast(sampled)
+            return sampled, self._ones_buf[: len(sampled)]
         if (
             logits_output.vocab_candidates is not None
             or self._selects_from_vocab_shard(logits_output)

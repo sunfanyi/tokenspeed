@@ -96,6 +96,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 )
 from tokenspeed.runtime.sampling.dp_sampling_config import (
     DP_CANDIDATES,
+    DP_MIXED,
     DpSamplingRuntimeConfig,
 )
 from tokenspeed.runtime.sampling.logits_layout import (
@@ -1164,7 +1165,7 @@ class LogitsProcessor(nn.Module):
 
         # Compute logits for the sampled tokens.
         vocab_shard = None
-        vocab_candidates = None
+        vocab_candidates = dp_vocab_shard = None
         next_token_ids = None
         if logits_metadata.dp_sampling_mode is not None:
             logits_layout_plan = sampled_logits = None
@@ -1172,7 +1173,19 @@ class LogitsProcessor(nn.Module):
                 pruned_states, lm_head, logits_metadata, embedding_bias=None, plan=None
             )
             assert counts is not None and local is None
-            vocab_candidates = self.dp_topk_candidates(raw, counts, DP_CANDIDATES)
+            mode = logits_metadata.dp_sampling_mode
+            if mode > 1 or mode == DP_MIXED:
+                vocab_candidates = self.dp_topk_candidates(raw, counts, DP_CANDIDATES)
+            if mode <= 1:
+                if self.final_logit_softcapping:
+                    fused_softcap_generic(
+                        raw,
+                        self.final_logit_softcapping,
+                        1.0 if self.logit_scale is None else self.logit_scale,
+                    )
+                elif self.logit_scale is not None:
+                    raw.mul_(self.logit_scale)
+                dp_vocab_shard = raw, counts
         elif self._sampled_shard_start is not None:
             # The sampler selects per shard, or gathers whole rows itself
             # through the same tail as the whole-row path.
@@ -1244,6 +1257,7 @@ class LogitsProcessor(nn.Module):
                 else None
             ),
             vocab_candidates=vocab_candidates,
+            dp_vocab_shard=dp_vocab_shard,
             input_token_logprobs=input_token_logprobs,
             input_top_logprobs_val=None if input_top is None else input_top[0],
             input_top_logprobs_idx=None if input_top is None else input_top[1],

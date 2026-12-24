@@ -2444,7 +2444,7 @@ def test_dp_top_k_exchange(monkeypatch, rank):
     plain = TritonSamplingBackend(replace(cfg, max_draft_tokens_per_req=1))
     for backend in (sampler, plain):
         _configure_vocab_dp(model, backend)
-    for vote, mode in ((1, k), (64, k), (65, None)):
+    for vote, mode in ((1, 1), (-1, -1), (-2, -2), (-3, -3), (64, k), (65, None)):
         plain.set_dp_sampling_mode(vote)
         assert plain.dp_sampling_mode == mode
         graph = plain.cuda_graph_replay_variant(1)
@@ -2459,7 +2459,8 @@ def test_dp_top_k_exchange(monkeypatch, rank):
     sampler.prepare_step(slots, slots, params, num_tokens_per_req=4)
     # A local top-k request does not suffice to switch the exchange.
     ordinary = sampler.cuda_graph_replay_variant(4)
-    for vote, mode in ((20, k), (64, k), (0, None)):
+    # A recorded draft q needs full rows for unbounded or mixed votes.
+    for vote, mode in ((20, k), (-3, None), (64, k), (0, None)):
         sampler.set_dp_sampling_mode(vote)
         assert sampler.dp_sampling_mode == mode
     assert sampler.cuda_graph_replay_variant(4) == ordinary

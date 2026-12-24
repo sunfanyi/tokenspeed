@@ -368,7 +368,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         params.stream_interval,
         request.return_logprob,
     );
-    state.dp_sampling_mode = params.top_k;
+    state.dp_sampling_mode = sampling::dp_sampling_mode(params.top_k, params.top_p);
     state.metric_media = metric_media;
     state.reasoning_tokens = limits
         .reasoning_usage
@@ -905,7 +905,10 @@ mod tests {
             };
             assert_eq!(
                 admission.state.dp_sampling_mode,
-                admission.sampling_params.top_k
+                sampling::dp_sampling_mode(
+                    admission.sampling_params.top_k,
+                    admission.sampling_params.top_p
+                )
             );
             // Only the selected sampling backend clamps its device pool.
             assert_eq!(

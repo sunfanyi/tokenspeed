@@ -5640,12 +5640,22 @@ fn check_host_sleep_flags(
 /// Reduce requests and then ranks with the same associative rule. Zero
 /// (idle, extend or unsupported) forces the whole group onto full rows.
 fn agree_sampling_mode(votes: impl Iterator<Item = i64>, capacity: i64) -> i64 {
+    use crate::sampling::{DP_GUMBEL, DP_MIXED, DP_TOP_P};
+    if capacity == 0 {
+        return 0;
+    }
     let mut mode = 0;
     for vote in votes {
-        if !(1..=capacity).contains(&vote) {
+        if !matches!(vote, DP_GUMBEL | DP_TOP_P | DP_MIXED) && !(1..=capacity).contains(&vote) {
             return 0;
         }
-        mode = mode.max(vote);
+        mode = match (mode, vote) {
+            (0, v) => v,
+            (a, b) if a == b => a,
+            (a, b) if a > 0 && b > 0 => a.max(b),
+            (DP_GUMBEL, DP_TOP_P) | (DP_TOP_P, DP_GUMBEL) => DP_TOP_P,
+            _ => DP_MIXED,
+        };
     }
     mode
 }
@@ -5697,6 +5707,23 @@ mod tests {
             assert_eq!(batch(&[20, batch(limits), 1]), 0);
         }
         assert_eq!(agree_sampling_mode([1].into_iter(), 0), 0);
+        use crate::sampling::{dp_sampling_mode, DP_GUMBEL, DP_MIXED, DP_TOP_P, TOP_K_DISABLED};
+        let temp = dp_sampling_mode(TOP_K_DISABLED, 1.0);
+        let nucleus = dp_sampling_mode(TOP_K_DISABLED, 0.95);
+        assert_eq!(batch(&[temp, temp]), DP_GUMBEL);
+        assert_eq!(batch(&[nucleus, nucleus]), DP_TOP_P);
+        assert_eq!(batch(&[temp, nucleus]), DP_TOP_P);
+        assert_eq!(batch(&[20, temp]), DP_MIXED);
+        assert_eq!(batch(&[nucleus, batch(&[1, temp])]), DP_MIXED);
+        assert_eq!(batch(&[batch(&[20, nucleus]), 65]), 0);
+        for a in [0, 1, 20, 64, 65, temp, nucleus] {
+            for b in [0, 1, 20, 64, 65, temp, nucleus] {
+                assert_eq!(batch(&[a, b]), batch(&[b, a]));
+                for c in [0, 1, 20, 64, 65, temp, nucleus] {
+                    assert_eq!(batch(&[a, batch(&[b, c])]), batch(&[batch(&[a, b]), c]));
+                }
+            }
+        }
     }
 
     #[test]

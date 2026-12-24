@@ -1652,10 +1652,13 @@ sampling. A stochastic chain can therefore produce different fixed-seed tokens
 from plain decoding even when both sample the same target distribution.
 
 When PPU attention DP ranks share a sharded LM head, they agree on one
-Triton decode route before graph selection.
+Triton decode route before graph selection. Greedy batches can use a global max.
 For finite top-k up to 64, shards send candidates to the row owner for
 single-token decoding and sparse draft verification. Dense verification
-keeps full rows. If any rank needs full logits, all ranks transpose.
+keeps full rows. Single-token draws without a top-k limit use global
+token IDs for Gumbel noise and sum top-p mass across shards. Mixed
+batches run both collectives in the same order on every rank.
+If any rank needs full logits, all ranks transpose.
 
 With `sampling_stream=per-request`, FlashInfer and FlashInferFull route both
 `sample()` and `verify(N=1)` through the existing Gumbel pool kernel, keyed by

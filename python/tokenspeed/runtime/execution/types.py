@@ -73,7 +73,7 @@ class DpForwardMetadata:
             global_num_extends: Prefill rows in each rank's batch.
             need_idle_forward: This rank has no batch while another has one.
             prompt_logprob_ranks: World ranks scoring prompt rows this round.
-            dp_sampling_vote: Agreed finite top-k or zero for full rows.
+            dp_sampling_vote: Agreed sampling mode (positive K, -1 Gumbel, -2 nucleus, -3 mixed, 0 full).
         """
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 

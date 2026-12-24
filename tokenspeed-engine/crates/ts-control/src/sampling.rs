@@ -32,6 +32,25 @@ use ts_wire::{SamplingParams, StrOrList};
 pub const SAMPLING_EPS: f64 = 1e-6;
 /// `top_k` once disabled (the API's `-1`).
 pub const TOP_K_DISABLED: i64 = 1 << 30;
+
+/// Unfiltered, position-keyed draw over all vocabulary shards.
+pub const DP_GUMBEL: i64 = -1;
+/// Full-vocabulary nucleus draw.
+pub const DP_TOP_P: i64 = -2;
+/// Both bounded and unbounded rows participate in this round.
+pub const DP_MIXED: i64 = -3;
+
+/// DP sampling vote. Positive values specify a finite candidate count.
+pub fn dp_sampling_mode(top_k: i64, top_p: f64) -> i64 {
+    if top_k != TOP_K_DISABLED {
+        top_k
+    } else if (top_p - 1.0).abs() <= SAMPLING_EPS {
+        DP_GUMBEL
+    } else {
+        DP_TOP_P
+    }
+}
+
 /// Exclusive upper bound of an enabled `top_k`, set by the fused kernel.
 pub const TOP_K_FUSED_MAX: i64 = 128;
 

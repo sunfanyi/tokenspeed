@@ -55,6 +55,9 @@ class LogitsProcessorOutput:
     untransposed_vocab_size: int | None = None
     # Cross-DP decode: global token IDs and scores, sorted for the local rows.
     vocab_candidates: tuple[torch.Tensor, torch.Tensor] | None = None
+    # Global rows, local vocabulary, owner row counts. Sampling scalars live
+    # on the owner, so defer the Gumbel draw to the sampler.
+    dp_vocab_shard: tuple[torch.Tensor, list[int]] | None = None
 
     ## Part 2: Sampling output metadata.
     # Selected-token logprobs written by the active SamplingBackend. shape: [#seq]
