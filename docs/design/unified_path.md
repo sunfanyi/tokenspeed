@@ -27,6 +27,12 @@ and keep residuals local through MegaMoE and the next hyper-connection
 mix. Attention gathers the mixed rows. PLE and the MTP target output
 need all residual streams.
 
+For a globally sharded PLE table, the embedding lookup gathers IDs in
+attention DP rank order. When that order matches the table group and all
+physical extents are equal, reduce-scatter returns each rank's chunk.
+Each rank trims its own padding afterwards, even when it has no live rows.
+Other sharded lookups all-reduce before selecting the local rows.
+
 Uneven batches and MTP draft layers use all-reduce and split rows at
 MegaMoE. The draft layer returns all live rows. Both layouts mask graph
 padding using each shard's offset in the full batch.

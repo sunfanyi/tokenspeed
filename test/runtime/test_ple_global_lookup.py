@@ -74,6 +74,9 @@ def test_hot_cache_requires_offloading():
 
 
 def _worker(rank, rendezvous, tp_size, use_attn_tp):
+    from tokenspeed.runtime.distributed.comm_backend import set_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+
     dist.init_process_group(
         "gloo",
         init_method=rendezvous,
@@ -93,11 +96,10 @@ def _worker(rank, rendezvous, tp_size, use_attn_tp):
             groups[ranks] = dist.new_group(ranks, backend="gloo")
         groups[(0, 1, 2, 3)] = dist.group.WORLD
 
-        def gather(output, ids, group):
-            assert not use_attn_tp
-            dist.all_gather_single(output, ids, group=groups[group])
-
-        ple_lookup._all_gather_ids = gather
+        # Exercise the runtime collectives on CPU through torch.distributed.
+        for ranks, group in groups.items():
+            process_group_manager.register_process_group("nccl", ranks, group)
+        set_global_backend(NcclBackend())
         mapping = _mapping_class()(
             rank=rank,
             world_size=4,
@@ -112,16 +114,10 @@ def _worker(rank, rendezvous, tp_size, use_attn_tp):
         lookup.ngram_embedding.weight.data.zero_()
         lookup.load_shard(full_table, 0, 1, prescanned=False)
 
-        def reduce(values, group):
-            assert values.ndim == 2
-            assert group == table_group
-            dist.all_reduce(values, group=groups[group])
-            return values
-
-        ple_lookup._all_reduce = reduce
         patterns = (
             [3] + [1] * (dp_size - 1),
             [0] + [2] * (dp_size - 1),
+            [0] + [4] * (dp_size - 1),
             [2] * dp_size,
             [0] * dp_size,
         )
@@ -129,8 +125,8 @@ def _worker(rank, rendezvous, tp_size, use_attn_tp):
             for shift in (0, 63, 127, 191):
                 dp = mapping.attn.dp_rank
                 n = sizes[dp]
-                # Last pattern with live rows includes one physical padding row.
-                live = max(0, n - 1) if sizes == [2] * dp_size else n
+                # Equal physical chunks with idle, padded and full ranks.
+                live = (dp + 1) % 3 if sizes == [2] * dp_size else n
                 ids = (torch.arange(live * 2).reshape(live, 2) + dp * 63 + shift) % 256
                 counts = [sizes[r // tp_size] for r in range(4)]
                 layout = lookup.make_layout(
@@ -280,7 +276,7 @@ def test_pure_tp_has_no_ids_collective(monkeypatch):
         ple_lookup, "_all_gather_ids", lambda *a: pytest.fail("TP must not gather IDs")
     )
     ids = torch.tensor([[1, 20], [8, 31]])
-    gathered, local_slice = lookup._gather_ids(
+    gathered, local_slice, _ = lookup._gather_ids(
         ids, lookup.make_layout(None, ids.shape[0])
     )
     assert gathered is ids
@@ -304,7 +300,7 @@ def test_pipeline_stage_uses_global_rank_counts(monkeypatch):
 
     monkeypatch.setattr(ple_lookup, "_all_gather_ids", gather)
     ids = torch.tensor([[25, 26]])
-    output, local_slice = lookup._gather_ids(
+    output, local_slice, _ = lookup._gather_ids(
         ids, lookup.make_layout([9, 9, 9, 9, 3, 3, 1, 1], 1)
     )
     assert output.shape == (4, 2)
@@ -360,7 +356,9 @@ def test_lookup_rejects_invalid_physical_extents(sizes):
         ple_lookup.LookupTokenLayout(sizes)
 
 
-def _mapped_lookup_worker(rank, rendezvous):
+def _host_lookup_worker(rank, rendezvous):
+    from tokenspeed.runtime.distributed.comm_backend import set_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
 
     torch.cuda.set_device(rank)
     mapping = _mapping_class()(rank=rank, world_size=2, attn_tp_size=1, attn_dp_size=2)
@@ -369,7 +367,8 @@ def _mapped_lookup_worker(rank, rendezvous):
     )
     process_group_manager.init_process_group(mapping.attn.world_group)
     try:
-        for mode in ("shared", "peer_sharded"):
+        set_global_backend(NcclBackend())
+        for mode in ("global_sharded", "shared", "peer_sharded"):
             lookup = ple_lookup.PLELookup(
                 mapping,
                 vocab_size=250,
@@ -387,25 +386,40 @@ def _mapped_lookup_worker(rank, rendezvous):
             )
             lookup.load_shard(src, 0, 1, prescanned=False)
             lookup.load_scale(torch.tensor(0.125))
-            lookup.shared_table.publish()
-            ids = torch.tensor(
-                [[1 + rank, 139 + rank], [249, 127]], device="cuda"
-            ).repeat(65, 1)
-            layout = lookup.make_layout(None, ids.shape[0])
-            result = lookup.finish(lookup.start(ids, layout))
-            expected = (
-                (src.float()[ids.cpu()] * 0.125).bfloat16().view(ids.shape[0], 32)
-            )
-            torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+            if lookup.shared_table is not None:
+                lookup.shared_table.publish()
+            # A sharded host table has no persistent device storage. Grow the
+            # lookup after releasing its temporary buffers, then reuse it.
+            repeats = (1, 65, 1) if mode == "global_sharded" else (65,)
+            for count in repeats:
+                ids = torch.tensor(
+                    [[1 + rank, 139 + rank], [249, 127]], device="cuda"
+                ).repeat(count, 1)
+                layout = lookup.make_layout([len(ids)] * 2, len(ids))
+                expected = (
+                    (src.float()[ids.cpu()] * 0.125).bfloat16().view(len(ids), 32)
+                )
+                result = lookup.finish(lookup.start(ids, layout))
+                torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+                if mode == "global_sharded":
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        output = lookup.finish(lookup.start(ids, layout))
+                    graph.replay()
+                    torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
+                    del graph, output, result, ids
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+                    assert torch.cuda.memory_reserved() == 0
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="requires two GPUs for mapped PLE lookup"
+    torch.cuda.device_count() < 2, reason="requires two GPUs for host PLE lookup"
 )
-def test_mapped_tables_lookup_local_ids(tmp_path):
-    mp.spawn(_mapped_lookup_worker, args=((tmp_path / "mapped").as_uri(),), nprocs=2)
+def test_host_tables_lookup_local_ids(tmp_path):
+    mp.spawn(_host_lookup_worker, args=((tmp_path / "host").as_uri(),), nprocs=2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")

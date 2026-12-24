@@ -47,12 +47,6 @@ def _all_gather_ids(output, input_ids, group):
     all_gather_single(output, input_ids, group)
 
 
-def _all_reduce(values, group):
-    from tokenspeed.runtime.distributed.comm_ops import all_reduce
-
-    return all_reduce(values, group)
-
-
 @dataclass(frozen=True)
 class LookupTokenLayout:
     physical_extents: tuple[int, ...]
@@ -71,6 +65,7 @@ class LookupTokenLayout:
 class PendingLookup:
     owner: PLELookup
     embeddings: torch.Tensor
+    use_reduce_scatter: bool
     local_slice: slice
     execution_stream: torch.cuda.Stream | None
     completion: torch.cuda.Event | None
@@ -251,7 +246,9 @@ class PLELookup(nn.Module):
             tuple(global_num_tokens[rank] for rank in self.dp_group)
         )
 
-    def _gather_ids(self, ids, layout):
+    def _gather_ids(
+        self, ids: torch.Tensor, layout: LookupTokenLayout
+    ) -> tuple[torch.Tensor, slice, bool]:
         sizes = layout.physical_extents
         if len(sizes) != (len(self.dp_group) if self.gather_dp_ids else 1):
             raise ValueError("PLE token layout does not match the DP group")
@@ -259,16 +256,20 @@ class PLELookup(nn.Module):
         if ids.shape[0] > sizes[rank]:
             raise ValueError("PLE query rows exceed the DP token layout")
         if not self.gather_dp_ids:
-            return ids, slice(0, ids.shape[0])
+            return ids, slice(0, ids.shape[0]), False
         start = sum(sizes[:rank])
         local_slice = slice(start, start + ids.shape[0])
         capacity = max(sizes)
         if capacity == 0:
-            return ids, local_slice
+            return ids, local_slice, False
         padded = ids.new_zeros((capacity, self.ngram_heads))
         padded[: ids.shape[0]].copy_(ids)
         gathered = ids.new_empty((capacity * len(sizes), self.ngram_heads))
         _all_gather_ids(gathered, padded, self.dp_group)
+        if min(sizes) == capacity:
+            # Equal physical chunks can have different live counts, including
+            # zero. Scatter only if the groups also agree on chunk order.
+            return gathered, local_slice, self.dp_group == self.table_group
         return (
             torch.cat(
                 [
@@ -277,6 +278,7 @@ class PLELookup(nn.Module):
                 ]
             ),
             local_slice,
+            False,
         )
 
     def start(self, ids: torch.Tensor, layout: LookupTokenLayout) -> PendingLookup:
@@ -296,7 +298,7 @@ class PLELookup(nn.Module):
         execution_stream = (
             torch.cuda.current_stream(ids.device) if ids.is_cuda else None
         )
-        gathered_ids, local_slice = self._gather_ids(ids, layout)
+        gathered_ids, local_slice, use_reduce_scatter = self._gather_ids(ids, layout)
         completion = None
         if self.offload_embedding:
             out = self.allocate_lookup_buffer(gathered_ids.shape[0], ids.device)
@@ -338,7 +340,13 @@ class PLELookup(nn.Module):
                 completion = torch.cuda.Event()
                 completion.record(torch.cuda.current_stream(ids.device))
         pending = PendingLookup(
-            self, out, local_slice, execution_stream, completion, (ids, gathered_ids)
+            self,
+            out,
+            use_reduce_scatter,
+            local_slice,
+            execution_stream,
+            completion,
+            (ids, gathered_ids),
         )
         self._pending = pending
         return pending
@@ -356,14 +364,14 @@ class PLELookup(nn.Module):
                 pending.embeddings.record_stream(stream)
                 for tensor in pending.references:
                     tensor.record_stream(stream)
-                values = self.reduce_lookup(pending.embeddings)[pending.local_slice]
+                values = self._reduce_lookup(pending)
                 if consumer != stream:
                     ready = torch.cuda.Event()
                     ready.record(stream)
                     consumer.wait_event(ready)
             values.record_stream(consumer)
         else:
-            values = self.reduce_lookup(pending.embeddings)[pending.local_slice]
+            values = self._reduce_lookup(pending)
         pending.consumed = True
         pending.references = ()
         self._pending = None
@@ -419,16 +427,21 @@ class PLELookup(nn.Module):
         )
         return out
 
-    def reduce_lookup(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """Combine per-rank shard contributions of a gathered lookup."""
+    def _reduce_lookup(self, pending: PendingLookup) -> torch.Tensor:
+        """Combine shard contributions and return only this rank's live rows."""
+        from tokenspeed.runtime.distributed.comm_ops import all_reduce, reduce_scatter
 
+        embeddings, rows = pending.embeddings, pending.local_slice
         if (
             self.shared_table is None
             and self.ngram_embedding.tp_size > 1
             and embeddings.numel()
         ):
-            return _all_reduce(embeddings, self.ngram_embedding.tp_group)
-        return embeddings
+            if pending.use_reduce_scatter:
+                local = reduce_scatter(embeddings, self.table_group)
+                return local[: rows.stop - rows.start]
+            embeddings = all_reduce(embeddings, self.table_group)
+        return embeddings[rows]
 
     @property
     def device_table_scale(self) -> float | None:
@@ -571,8 +584,7 @@ class PLELookup(nn.Module):
         scale = float(loaded_weight.to(torch.float32).item())
         if not math.isfinite(scale) or scale <= 0:
             raise ValueError(
-                f"Qwen4-Exp PLE weight scale must be finite and positive, got "
-                f"{scale}"
+                f"Qwen4-Exp PLE weight scale must be finite and positive, got {scale}"
             )
 
         if self.embed_store_dtype is None:
