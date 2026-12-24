@@ -24,9 +24,13 @@ import pytest
 import torch
 from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.ops.residual import gated_residual_mix
-from tokenspeed_kernel.ops.residual.triton import _launch_projection_epilogue
+from tokenspeed_kernel.ops.residual.triton import (
+    _launch_projection_epilogue,
+    _projection_epilogue_kernel,
+)
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from utils import assert_no_triton_compile
+from utils import assert_warmup_covers
 
 if current_platform().is_ppu:
     from tokenspeed_kernel_ppu.ops.gemm.striped import _striped_bf16_mm
@@ -49,6 +53,8 @@ pytestmark = pytest.mark.skipif(
         (2048, 256, 260, 264, 24),
         (2048, 256, 260, 264, 28),
         (2048, 256, 260, 264, 33),
+        (2048, 256, 256, 256, 32),
+        (2048, 256, 256, 256, 64),
         (2560, 320, 320, 320, 4),
         (2560, 320, 324, 328, 16),
     ],
@@ -109,15 +115,8 @@ def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
     width = rank + 4 if inject else rank
     native = load_fused_hc()
 
-    def check(rows):
-        projected = torch.nn.functional.linear(x[:rows], down)
-        act, expected_inject = _launch_projection_epilogue(
-            projected[:, :width], rank, 4, 1.0
-        )
-        gates = torch.nn.functional.linear(act, up)
-        expected = torch.empty((rows, hidden), **opts)
-        native.hc_mix_gates(gates, x[:rows], expected)
-        actual, actual_inject = gated_residual_mix(
+    def run(rows):
+        return gated_residual_mix(
             x[:rows],
             down,
             up,
@@ -130,20 +129,34 @@ def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
             solution="ppu",
             override=None,
         )
+
+    def check(rows):
+        projected = torch.nn.functional.linear(x[:rows], down)
+        act, expected_inject = _launch_projection_epilogue(
+            projected[:, :width], rank, 4, 1.0
+        )
+        gates = torch.nn.functional.linear(act, up)
+        expected = torch.empty((rows, hidden), **opts)
+        native.hc_mix_gates(gates, x[:rows], expected)
+        actual, actual_inject = run(rows)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         if inject:
             torch.testing.assert_close(actual_inject, expected_inject, atol=0, rtol=0)
         else:
             assert actual_inject is None
 
-    # Warm one row count per split-K schedule.
-    for rows in (4, 28, 33):
-        check(rows)
-    with assert_no_triton_compile(_striped_bf16_mm, _ordered_hc_epilogue):
-        for rows in (2, 3, 5, 7, 8, 12, 15, 16, 17, 23, 24, 31, 32, 48, 63, 64):
-            check(rows)
-    for rows in (1, 25, 27, 65):
-        check(rows)
+    def warm(start_rows):
+        # Simulate a single startup forward, without warming the reference.
+        with kernel_warmup(enabled=True):
+            run(start_rows)
+
+    kernels = (_striped_bf16_mm, _ordered_hc_epilogue, _projection_epilogue_kernel)
+    small_rows = (1, 2, 3, 4, 5, 7, 8, 12, 15, 16, 17, 23, 24, 25, 27, 28)
+    assert_warmup_covers(
+        kernels, lambda: warm(65), check, small_rows + (31, 32, 33, 48, 63, 64, 65)
+    )
+    # A decode warmup can start in the ordered path instead.
+    assert_warmup_covers(kernels, lambda: warm(32), check, (1, 4, 33, 64, 65))
 
 
 @pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])

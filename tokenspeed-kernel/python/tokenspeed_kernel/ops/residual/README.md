@@ -213,3 +213,7 @@ For the packed 264 × 8192 projection, 28–64 rows use 256-column stripes.
 Rows 25–27 use the vendor projection because its reduction order differs.
 Packed prefill projections with at least 4096 rows use SAIL DeepGEMM when
 the layout preserves the reference reduction order.
+
+For projections without injection, 32 and 64 rows also use ordered
+split-K. Warmup prepares the split schedules and activation epilogue
+independently of graph capture.

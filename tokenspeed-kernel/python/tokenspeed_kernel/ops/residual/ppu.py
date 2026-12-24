@@ -21,6 +21,7 @@
 """PPU BF16 hyperconnection mix."""
 
 import torch
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -74,29 +75,56 @@ def ppu_fused_gated_residual_mix(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     from tokenspeed_kernel.ops.residual.triton import _launch_projection_epilogue
     from tokenspeed_kernel_ppu.ops.residual import load_fused_hc
+    from tokenspeed_kernel_ppu.ops.residual.ordered_projection import ordered_projection
 
     native = load_fused_hc()
     rows = normalized.shape[0]
     with torch.cuda.device(normalized.device):
-        # The packed 8192-wide GEMM changes its split-K order at 25 and 28 rows.
-        ordered_shape = (
-            (2 <= rows <= 24 or 28 <= rows <= 64)
-            and (hidden_size, lowrank, projection_rows) == (2048, 256, 260)
-            and projection_weight.shape == (264, 8192)
-        ) or (
-            2 <= rows <= 16
-            and (hidden_size, lowrank) == (2560, 320)
+        # One representative per split-K schedule, including when the startup
+        # forward uses the vendor projection and never sees a small batch.
+        layout = (hidden_size, lowrank, projection_rows)
+        if layout == (2048, 256, 260) and projection_weight.shape == (264, 8192):
+            ordered_shape = 2 <= rows <= 24 or 28 <= rows <= 64
+            warm_rows = (4, 28, 33)
+        elif layout == (2048, 256, 256) and projection_weight.shape == (256, 8192):
+            warm_rows = (32, 64)
+            ordered_shape = rows in warm_rows
+        elif (
+            (hidden_size, lowrank) == (2560, 320)
             and projection_rows in (320, 324)
             and projection_weight.shape in ((320, 10240), (328, 10240))
-        )
-        if (
-            ordered_shape
-            and (normalized.data_ptr() | projection_weight.data_ptr()) % 16 == 0
         ):
-            from tokenspeed_kernel_ppu.ops.residual.ordered_projection import (
-                ordered_projection,
-            )
+            ordered_shape = 2 <= rows <= 16
+            warm_rows = (4,)
+        else:
+            ordered_shape = False
+            warm_rows = ()
 
+        warming = is_warming_up() and bool(warm_rows)
+        aligned = (ordered_shape or warming) and (
+            normalized.data_ptr() | projection_weight.data_ptr()
+        ) % 16 == 0
+        if warming and aligned:
+            sample = normalized
+            if rows < warm_rows[-1]:
+                sample = normalized.new_zeros((warm_rows[-1], normalized.shape[1]))
+            for count in warm_rows:
+                if count != rows:
+                    ordered_projection(
+                        sample[:count],
+                        projection_weight,
+                        lowrank,
+                        hc_count,
+                        projection_rows,
+                        projection_scale,
+                    )
+            if ordered_shape:
+                # A small startup batch can also miss the vendor epilogue.
+                projected = normalized.new_zeros((1, projection_weight.shape[0]))
+                _launch_projection_epilogue(
+                    projected[:, :projection_rows], lowrank, hc_count, projection_scale
+                )
+        if ordered_shape and aligned:
             activated, inject = ordered_projection(
                 normalized,
                 projection_weight,

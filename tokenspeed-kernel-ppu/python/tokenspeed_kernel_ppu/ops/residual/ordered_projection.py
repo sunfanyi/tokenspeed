@@ -72,7 +72,12 @@ def ordered_projection(
     """
     rows, k = normalized.shape
     # Match the reference GEMM's FP32 accumulation order before BF16 rounding.
-    if rows <= 24:
+    if projection_rows == lowrank and k == 8192 and rows in (32, 64):
+        # Without injection the 32-row reference has eight output tiles,
+        # and partitions K nine ways. At 64 rows both layouts use four.
+        bm, bn, bk, stripe_k, stages = 32, 32, 128 if rows == 32 else 64, 256, 4
+        splits = 9 if rows == 32 else 4
+    elif rows <= 24:
         bm, bn, bk, stripe_k, stages = 16, 64, 32, 32, 2
         splits = triton.cdiv(k, 6 * stripe_k)
     else:
