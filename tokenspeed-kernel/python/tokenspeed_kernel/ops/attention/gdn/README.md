@@ -451,6 +451,8 @@ previous accepted prefix while reading the recurrent state. The kernel
 registry determines which implementations are available on the device.
 
 - Triton (`triton_gdn_deferred_mtp`) supports verification widths of 2–8 tokens.
+- PPU HGCC (`ppu_hgcc_gdn_deferred_mtp`) supports normalized four-token chains.
+  Eligible grids use it when native residency saves enough waves.
 - CuTe DSL (`cute_dsl_gdn_deferred_mtp`) supports a verification width of 4 tokens.
 
 Pass `pending_replay` explicitly to `gdn_decode_mtp`. The descriptor

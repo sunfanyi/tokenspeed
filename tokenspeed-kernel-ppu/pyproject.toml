@@ -22,6 +22,7 @@ license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 where = ["python"]
 
 [tool.setuptools.package-data]
+"tokenspeed_kernel_ppu.ops.attention.gdn" = ["*.cu"]
 "tokenspeed_kernel_ppu.ops.attention.qsa" = ["native/*.cu", "native/*.cuh"]
 "tokenspeed_kernel_ppu.ops.attention.qsa.tilelang" = ["LICENSE"]
 "tokenspeed_kernel_ppu.ops.residual" = ["*.cu"]

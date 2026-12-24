@@ -1268,8 +1268,10 @@ def gdn_pending_replay_supported(
         )
     except NoKernelFoundError:
         return False
-    return True in KernelRegistry.get().get_by_name(kernel.name).traits.get(
-        "pending_replay", ()
+    # An explicit kernel override bypasses registry filtering.
+    traits = KernelRegistry.get().get_by_name(kernel.name).traits
+    return True in traits.get("pending_replay", ()) and verify_width in traits.get(
+        "verify_tokens", (verify_width,)
     )
 
 
@@ -1692,6 +1694,37 @@ def gdn_decode_mtp(
         validate = _validate_retained_replay if retained else _validate_pending_replay
         validate(pending_replay, q, k, v, a, b, initial_state, initial_state_indices)
         extra["pending_replay"] = pending_replay
+        if (
+            not retained
+            and q.shape[1] == 4
+            and use_qk_l2norm
+            and solution in (None, "ppu")
+            and current_platform().is_ppu
+            and resolve_kernel_override("attention", "gdn_decode_mtp", override) is None
+        ):
+            from tokenspeed_kernel_ppu.ops.attention.gdn.hgcc_verify import (
+                hgcc_library_for,
+            )
+
+            # Include layout, occupancy and capture readiness in the selection key.
+            traits["hgcc_ready"] = (
+                hgcc_library_for(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    initial_state,
+                    initial_state_indices,
+                    pending_replay,
+                    current_platform(),
+                    force=solution == "ppu",
+                    warming=is_warming_up(),
+                )
+                is not None
+            )
     if output_norm is not None:
         if output_norm.gate.shape != (
             q.shape[0] * q.shape[1],
@@ -2727,6 +2760,7 @@ def gdn_replay_commit_supported(
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.gdn.ppu  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.sail  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401

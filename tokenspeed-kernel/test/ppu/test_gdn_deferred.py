@@ -20,6 +20,10 @@
 
 """Deferred GDN verify on PPU across graph replays and state-page transitions."""
 
+import json
+import shutil
+from dataclasses import replace
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.gdn import (
@@ -30,37 +34,50 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
 from tokenspeed_kernel.ops.attention.gdn import GdnPendingReplay, gdn_decode_mtp
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.profiling import shape_capture
+from tokenspeed_kernel.selection import NoKernelFoundError, kernel_override
 from utils import assert_no_triton_compile, move_pages_past_int32
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
 
+requires_hgcc = pytest.mark.skipif(shutil.which("hgcc") is None, reason="requires hgcc")
+
+
 @pytest.mark.parametrize(
-    ("tokens", "normalize", "large_offset", "vheads", "state_scale"),
-    [(t, True, False, 4, 1.0) for t in range(2, 9)]
+    "tokens,normalize,large_offset,vheads,state_scale,native",
+    [(t, True, False, 4, 1.0, False) for t in range(2, 9)]
     + [
-        (4, True, False, 32, 32.0),
-        (4, True, False, 48, 1.0),
-        (4, False, True, 4, 1.0),
-        (6, True, False, 32, 32.0),
-        (8, False, False, 4, 1.0),
+        (4, True, False, 32, 32.0, False),
+        (4, True, False, 48, 1.0, False),
+        (4, False, True, 4, 1.0, False),
+        (6, True, False, 32, 32.0, False),
+        (8, False, False, 4, 1.0, False),
+        pytest.param(4, True, False, 32, 8.0, True, marks=requires_hgcc),
+        pytest.param(4, True, True, 32, 1.0, True, marks=requires_hgcc),
     ],
 )
 def test_deferred_gdn_state_and_outputs(
-    tokens, normalize, large_offset, vheads, state_scale
+    tokens, normalize, large_offset, vheads, state_scale, native
 ):
     from tokenspeed_kernel_ppu.ops.attention.gdn.deferred_verify import (
         gdn_deferred_verify_kernel,
     )
 
     # Include all accepted lengths, an already committed row, and a stale page.
-    batch, capacity, heads, dim = tokens + 3, tokens + 5, 2, 128
+    batch, capacity, dim = tokens + 3, tokens + 5, 128
+    heads = vheads // 2 if native else 2
     rng = torch.Generator(device="cuda").manual_seed(173)
 
     def rand(*shape):
         return (torch.randn(shape, device="cuda", generator=rng) * 0.125).bfloat16()
 
     def window():
+        if native:
+            qkv = rand(batch, tokens, 2 * heads + vheads, dim)
+            q, k, v = qkv.split((heads, heads, vheads), dim=2)
+            b, a = rand(batch, tokens, 2 * vheads).chunk(2, dim=-1)
+            return q, k, v, a, b
         q, k = [rand(batch, tokens, heads, dim * 2)[..., ::2] for _ in range(2)]
         return (
             q,
@@ -119,6 +136,7 @@ def test_deferred_gdn_state_and_outputs(
             scale=0.0625,
             disable_state_update=True,
             use_qk_l2norm=normalize,
+            solution="ppu" if native else "triton",
             intermediate_states_buffer=None,
             output_state_indices=None,
             output_state=None,
@@ -178,3 +196,117 @@ def test_deferred_gdn_state_and_outputs(
             state[live], accepted.bfloat16(), atol=5e-4, rtol=8e-3
         )
         assert torch.equal(state[live][~owns], before.bfloat16()[~owns])
+
+
+@pytest.fixture
+def hgcc_chain():
+    from tokenspeed_kernel_ppu.ops.attention.gdn.hgcc_verify import (
+        _library,
+        _prefer_native,
+    )
+
+    platform = current_platform()
+    device = torch.cuda.current_device()
+    lib = _library(device)
+    assert lib is not None
+    heads, vheads, dim = 16, 32, 128
+    batch = 48 * platform.sm_count // vheads
+    if not _prefer_native(batch * vheads, platform.sm_count, lib[1]):
+        pytest.skip("device residency favors Triton")
+    generator = torch.Generator(device="cuda").manual_seed(462)
+
+    def rand(*dims):
+        return (
+            torch.randn(*dims, generator=generator, device="cuda") * 0.125
+        ).bfloat16()
+
+    q, k = (rand(batch, 4, heads, dim) for _ in range(2))
+    v = rand(batch, 4, vheads, dim)
+    a, b = (rand(batch, 4, vheads) for _ in range(2))
+    loga, bias = (rand(vheads).float() for _ in range(2))
+    state = rand(1, vheads, dim, dim)
+    ids = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    width = (heads + vheads) * dim + 2 * vheads
+    pending = GdnPendingReplay(
+        torch.full(
+            (2, 1, batch * 4, width), float("nan"), device="cuda", dtype=q.dtype
+        ),
+        0,
+        torch.full_like(ids, -1),
+        torch.zeros((2, batch), dtype=torch.int32, device="cuda"),
+        torch.zeros((2, 1, batch), dtype=torch.int32, device="cuda"),
+        torch.zeros(1, dtype=torch.int32, device="cuda"),
+    )
+
+    def launch(query, **kwargs):
+        n = query.shape[0]
+        return gdn_decode_mtp(
+            query,
+            k[:n],
+            v[:n],
+            a=a[:n],
+            b=b[:n],
+            A_log=loga,
+            dt_bias=bias,
+            initial_state=state,
+            initial_state_indices=ids[:n],
+            num_householder=1,
+            decay_lower_bound=None,
+            tree_ancestors=None,
+            pending_replay=replace(pending, rows=pending.rows[:n]),
+            **kwargs,
+        )
+
+    return launch, q, state
+
+
+@requires_hgcc
+def test_hgcc_reused_null_page(hgcc_chain):
+    launch, q, state = hgcc_chain
+    original = state.clone()
+    expected = launch(q, solution="ppu")
+    assert torch.isfinite(expected).all()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = launch(q)
+    # Many readers of page zero stress the handoff between the AIU and TC02.
+    for _ in range(64):
+        graph.replay()
+        assert torch.equal(expected.view(torch.int16), out.view(torch.int16))
+    assert torch.equal(state.view(torch.int16), original.view(torch.int16))
+
+
+@requires_hgcc
+def test_deferred_registry_dispatch(hgcc_chain, tmp_path):
+    launch, q, state = hgcc_chain
+    original = state.clone()
+    triton = "triton_gdn_deferred_mtp"
+    hgcc = "ppu_hgcc_gdn_deferred_mtp"
+    # Same shape, different vector alignment. The registry must not reuse the winner.
+    bad = q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q)
+    trace = tmp_path / "kernels.json"
+    with shape_capture(trace):
+        native = launch(q)
+        baseline = launch(q, solution="triton")
+        by_name = launch(q, override=triton)
+        with kernel_override("attention", "gdn_decode_mtp", triton):
+            by_context = launch(q)
+        fallback = launch(bad)
+        launch(q[:1])
+        launch(q[:1], solution="ppu")
+        again = launch(q)
+    names = [
+        r["kernel_name"]
+        for r in json.loads(trace.read_text())
+        if r["mode"] == "gdn_decode_mtp"
+    ]
+    assert names == [hgcc, triton, triton, triton, triton, triton, hgcc, hgcc]
+    for actual in (native, by_name, by_context, fallback, again):
+        torch.testing.assert_close(actual, baseline, atol=5e-4, rtol=8e-3)
+    with pytest.raises(NoKernelFoundError):
+        launch(bad, solution="ppu")
+    with pytest.raises(ValueError, match="HGCC"):
+        launch(bad, override=hgcc)
+    with pytest.raises(ValueError, match="HGCC"):
+        launch(q, override=hgcc, use_qk_l2norm=False)
+    assert torch.equal(state, original)
