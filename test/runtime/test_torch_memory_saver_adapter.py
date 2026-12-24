@@ -991,6 +991,32 @@ def test_fused_nvfp4_routing_survives_repeated_memory_release():
 
 
 @torch.inference_mode()
+def _check_draft_projections():
+    from test.runtime.test_qwen4_exp import _draft_projections
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True), torch.device("cuda"):
+        layer = _draft_projections(2048, 16)
+        layer.pack_draft_qkv()
+    weights = (
+        layer.qkv_proj.weight,
+        layer.indexer.index_qk_proj.weight,
+        layer.draft_qkv_weight,
+    )
+    _check_weights_release_and_resume(
+        saver, [(p, p.data_ptr(), p.cpu()) for p in weights]
+    )
+
+
+def test_packed_mtp_projections_survive_release():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_ppu:
+        pytest.skip("requires PPU draft projections")
+    _run_with_cuda_memory_saver(_check_draft_projections)
+
+
+@torch.inference_mode()
 def _check_w8a8_draft_head():
     from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LMHead
     from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead

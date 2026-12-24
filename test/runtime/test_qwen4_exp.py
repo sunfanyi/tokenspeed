@@ -713,9 +713,8 @@ def test_qsa_dispatch_uses_router_slots_and_records_one_pd_step(
             query_lengths=[query_width] * len(lengths),
         )
         kv_width = 1
-    attention = (
-        HybridLinearAttnBackend(router, SimpleNamespace(), [3]) if hybrid else router
-    )
+    linear = SimpleNamespace(register_step_counter=lambda counter: None)
+    attention = HybridLinearAttnBackend(router, linear, [3]) if hybrid else router
     backend = Qwen4ExpBackend(
         _qsa_config(kernel_page_size=64, max_bs=4, spec=4), attention, None, None
     )
@@ -1254,6 +1253,105 @@ def test_qwen4_exp_qsa_pure_verify_skips_recent_write(monkeypatch) -> None:
     assert len(compression_calls) == 1
 
 
+def _draft_projections(hidden, heads):
+    from tokenspeed.runtime.layers.linear import QKVParallelLinear, ReplicatedLinear
+
+    layer = object.__new__(qwen4_exp_nextn.Qwen4ExpDraftAttentionDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.register_buffer("draft_qkv_weight", None, persistent=False)
+    layer.attn_output_gate = True
+    layer.head_dim = 256
+    layer.num_heads = heads
+    layer.q_size = heads * 256
+    layer.kv_size = 512
+    layer.qkv_proj = QKVParallelLinear(
+        hidden,
+        256,
+        2 * heads,
+        2,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+    )
+    layer.indexer = object.__new__(QSAIndexer)
+    torch.nn.Module.__init__(layer.indexer)
+    layer.indexer.index_n_heads = 4
+    layer.indexer.index_kv_heads = 1
+    layer.indexer.index_head_dim = 128
+    layer.indexer.index_qk_proj = ReplicatedLinear(
+        hidden, 640, bias=False, params_dtype=torch.bfloat16
+    )
+    for proj in (layer.qkv_proj, layer.indexer.index_qk_proj):
+        proj.weight.normal_(std=hidden**-0.5)
+    return layer
+
+
+@pytest.mark.skipif(
+    not qsa_indexer_module.current_platform().is_ppu, reason="PPU draft projections"
+)
+@pytest.mark.parametrize("hidden,heads", [(2048, 16), (2560, 24)])
+@torch.no_grad()
+def test_qwen4_exp_draft_query_rows(hidden, heads):
+    torch.manual_seed(71)
+    with torch.device("cuda"):
+        layer = _draft_projections(hidden, heads)
+        x = torch.randn(16, hidden, dtype=torch.bfloat16)
+        ids = torch.tensor([3, 4, 10, 13], dtype=torch.int64)
+    # Small integral products sum exactly in FP32 for either GEMM tiling.
+    # A single shifted column, stale query or missing KV row must be visible.
+    for proj in (layer.qkv_proj, layer.indexer.index_qk_proj):
+        proj.weight.copy_(torch.randint_like(proj.weight, -3, 4)).mul_(1.0 / 128)
+    x.copy_(torch.randint_like(x, -2, 3))
+    q, k, v, gate = layer._project_qkv(x)
+    iq, ik = layer.indexer._project_qk_raw(x)
+    original = layer.qkv_proj.weight.clone()
+    layer.pack_draft_qkv()
+    assert layer.draft_qkv_weight is not None
+    torch.testing.assert_close(layer.qkv_proj.weight, original, atol=0, rtol=0)
+    for rows in (None, ids):
+        expected = (q, k, v, gate, iq, ik)
+        if rows is not None:
+            expected = (q[rows], k, v, gate[rows], iq[rows], ik)
+        actual = layer._project_draft_qkv(x, rows)
+        for got, ref in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not qsa_indexer_module.current_platform().is_ppu, reason="PPU draft projections"
+)
+@torch.no_grad()
+def test_qwen4_exp_draft_query_rows_refresh():
+    model = object.__new__(qwen4_exp_nextn.Qwen4ExpForCausalLMNextN)
+    torch.nn.Module.__init__(model)
+    model.config = model.mapping = SimpleNamespace()
+    model.quant_config = None
+    model.moe_quantization = "bf16"
+    model.model = torch.nn.Module()
+    with torch.device("cuda"):
+        layer = _draft_projections(2048, 16)
+        x = torch.randn(8, 2048, dtype=torch.bfloat16)
+        ids = torch.tensor([1, 6])
+    model.model.layers = torch.nn.ModuleList([layer])
+    layer.pack_draft_qkv()
+    ptr = layer.draft_qkv_weight.data_ptr()
+    graph = torch.cuda.CUDAGraph()
+    layer._project_draft_qkv(x, ids)
+    with torch.cuda.graph(graph):
+        *_, iq, ik = layer._project_draft_qkv(x, ids)
+    weight = torch.zeros_like(layer.indexer.index_qk_proj.weight)
+    weight[:, 0] = 1
+    model.load_weights(
+        [("mtp.layers.0.self_attn.indexer.index_qk_proj.weight", weight)]
+    )
+    assert layer.draft_qkv_weight.data_ptr() == ptr
+    graph.replay()
+    torch.testing.assert_close(iq, x[ids, :1].expand_as(iq), atol=0, rtol=0)
+    torch.testing.assert_close(ik, x[:, :1, None].expand_as(ik), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("sparse", [False, True])
 @pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize(
@@ -1262,6 +1360,7 @@ def test_qwen4_exp_qsa_pure_verify_skips_recent_write(monkeypatch) -> None:
 def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
     sparse, narrow, mode
 ) -> None:
+    from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
     from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
     layer = object.__new__(qwen4_exp_nextn.Qwen4ExpDraftAttentionDecoderLayer)
@@ -1274,7 +1373,7 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
     topk = torch.arange(12, dtype=torch.int32).reshape(6, 2)
     events = []
     ctx = ForwardContext(
-        attn_backend=None,
+        attn_backend=SimpleNamespace(sparse_topk=SparseTopKShare()),
         token_to_kv_pool=None,
         bs=2,
         num_extends=2 if mode.is_extend() else (1 if mode.is_mixed() else 0),
@@ -3693,6 +3792,8 @@ def test_ple_online_fp8_checkpoint_prescan(tmp_path, draft, offload):
     model.config = SimpleNamespace(num_experts=None, split_ngram_parts=2)
     model.mapping = Mapping(rank=0, world_size=1)
     model.quant_config = None
+    if draft:
+        model.moe_quantization = "bf16"
     model.model = torch.nn.Module()
     model.model.ple = ple
 

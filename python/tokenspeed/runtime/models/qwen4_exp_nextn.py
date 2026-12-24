@@ -29,6 +29,7 @@ from typing import Any
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
     qwen4_exp_mtp_fuse_inputs,
     select_qwen4_exp_mtp_fuse_inputs_kernel,
@@ -37,12 +38,16 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel.triton import (
     MTP_FUSE_INPUTS_MAX_ROWS,
 )
 from tokenspeed_kernel.ops.sampling import logprob_topk_shard_supports
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
     ForwardContext,
     report_collective_sizing,
+)
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
+    qwen4_exp_backend,
 )
 from tokenspeed.runtime.layers.attention.qsa.metadata import QSADraftRows
 from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
@@ -236,6 +241,85 @@ def _build_mtp_lm_head(config, mapping: Mapping, quant_config, prefix: str):
 
 class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
     """Qwen4-Exp draft attention that removes dead catch-up rows on step zero."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.register_buffer("draft_qkv_weight", None, persistent=False)
+
+    @torch.no_grad()
+    def pack_draft_qkv(self) -> None:
+        """Keep the original QKV as a view between index Q and index K."""
+        if self.indexer is None or not self.attn_output_gate:
+            return
+        index = self.indexer.index_qk_proj
+        if not all(
+            isinstance(proj.quant_method, UnquantizedLinearMethod)
+            and not proj.quant_method.batch_invariant
+            and proj.bias is None
+            and proj.weight.dtype == torch.bfloat16
+            for proj in (self.qkv_proj, index)
+        ):
+            return
+        iq_size = self.indexer.index_n_heads * self.indexer.index_head_dim
+        weight = self.qkv_proj.weight
+        iq, ik = index.weight.split([iq_size, self.indexer.index_head_dim])
+        if self.draft_qkv_weight is not None:
+            # Weight refresh writes QKV through its view. Update the two
+            # copied slices without invalidating captured graph addresses.
+            self.draft_qkv_weight[:iq_size].copy_(iq)
+            self.draft_qkv_weight[-ik.shape[0] :].copy_(ik)
+            return
+        packed = torch.cat((iq, weight, ik))
+        weight.set_(packed.narrow(0, iq_size, weight.shape[0]))
+        self.draft_qkv_weight = packed
+
+    def _project_draft_qkv(self, hidden_states, rows):
+        """Project all keys, but only the queries needed by this step."""
+        iq_size = self.indexer.index_n_heads * self.indexer.index_head_dim
+        q_width = iq_size + 2 * self.q_size
+        weight = self.draft_qkv_weight
+        if rows is None:
+            projected = mm(hidden_states, weight)
+            queries, keys = projected[:, :q_width], projected[:, q_width:]
+        else:
+            queries = mm(hidden_states.index_select(0, rows), weight[:q_width])
+            keys = mm(hidden_states, weight[q_width:])
+        raw_q, q_gate = queries.split([iq_size, 2 * self.q_size], dim=-1)
+        q, gate = q_gate.view(-1, self.num_heads, 2, self.head_dim).unbind(2)
+        k, v, token_k = keys.split(
+            [self.kv_size, self.kv_size, self.indexer.index_head_dim], dim=-1
+        )
+        return q, k, v, gate, raw_q, token_k.unsqueeze(1)
+
+    def self_attention(self, positions, hidden_states, ctx):
+        if (
+            not ctx.forward_mode.is_decode()
+            or hidden_states.dtype != torch.bfloat16
+            or self.draft_qkv_weight is None
+            or not hidden_states.shape[0]
+            or ctx.query_shard is not None
+        ):
+            return super().self_attention(positions, hidden_states, ctx)
+        backend = qwen4_exp_backend(ctx.attn_backend).indexer_backend
+        if backend.tree_verify is not None or backend.tree_draft is not None:
+            return super().self_attention(positions, hidden_states, ctx)
+        rows = None
+        if ctx.draft_narrowing is not None:
+            rows = ctx.gather_ids.to(torch.int64).contiguous()
+        q, k, v, gate, raw_q, token_k = self._project_draft_qkv(hidden_states, rows)
+        selected = self.indexer.forward_projected(
+            raw_q, token_k, positions, ctx, projected_query_rows=rows
+        )
+        if rows is not None:
+            # The indexer has published the accepted prefix. RoPE still uses
+            # positions in the original window for both the live Q and all K.
+            q = self.attn.prologue(
+                q, k, v, positions, ctx, sparse=True, query_row_ids=rows
+            ).q
+            k = v = positions = None
+        # Packed queries and gates already contain only the live rows.
+        output = super()._attn(positions, q, k, v, gate, ctx, topk_indices=selected)
+        return self._project_output(output, None)
 
     def _attn(
         self,
@@ -439,6 +523,8 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         # The draft layer is a monokernel layer unless the draft steps reuse
         # the first step's top-k (Qwen4ExpDraftModel._decode_monokernel).
         enable_decode_monokernels(self.model)
+        if current_platform().is_ppu and self.model.monokernel_state is None:
+            self.model.layers[0].pack_draft_qkv()
         if self.model.monokernel_state is not None and self._can_fuse_inputs():
             self.fuse_inputs_kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(
                 MTP_FUSE_INPUTS_MAX_ROWS
@@ -643,7 +729,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
             weights = quantize_mtp_experts_to_mxfp4(
                 weights, self.model.layers[0].mlp.experts.w13_weight.device
             )
-        return load_qwen4_exp_weights(
+        loaded = load_qwen4_exp_weights(
             self,
             self.config,
             self.mapping,
@@ -652,6 +738,11 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
             include_visual=False,
             remap_name=remap,
         )
+        if "model.layers.0.indexer.index_qk_proj.weight" in loaded:
+            layer = self.model.layers[0]
+            if layer.draft_qkv_weight is not None:
+                layer.pack_draft_qkv()
+        return loaded
 
 
 EntryClass = [Qwen4ExpForCausalLMNextN]

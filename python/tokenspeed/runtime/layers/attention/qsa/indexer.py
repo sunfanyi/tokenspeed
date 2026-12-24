@@ -550,6 +550,8 @@ class QSAIndexer(nn.Module):
         token_k: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
+        *,
+        projected_query_rows: torch.Tensor | None = None,
     ) -> torch.Tensor | DeferredQSASlots:
         """Write index keys and select slots from already projected rows.
 
@@ -656,7 +658,9 @@ class QSAIndexer(nn.Module):
         # of each request feeds the next draft token's sparse attention.
         live_rows = ctx.gather_ids if is_draft_first_step and tree is None else None
         query_row_ids = plan.local_row_ids if plan is not None else None
-        if prepare_query and live_rows is not None:
+        if projected_query_rows is not None:
+            live_rows = query_row_ids = projected_query_rows
+        elif prepare_query and live_rows is not None:
             raw_q = raw_q.index_select(0, live_rows)
             query_row_ids = live_rows.to(torch.int64).contiguous()
         q = self._write_and_compress(

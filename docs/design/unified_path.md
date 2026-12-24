@@ -1445,6 +1445,11 @@ carries no drafter tensors: `accept_lengths` and `draft_seq_lens_buf` are
 gone, the handle's presence is the step-0 discriminator, and no model
 computes or edits seq_lens.
 
+At step 0, packed Qwen4 QSA draft projections compute gated Q and index Q
+only at `gather_ids`. K, V and index K still cover the full window. Both
+prologues use the original positions, and the indexer builds the full
+layout before publishing the accepted prefix.
+
 Both steps run unconditionally — there is no per-drafter opt-out. What makes
 that safe is the slot discipline: init writes prefill-slot metadata, refresh
 writes decode-slot metadata, and forwards read the slot matching their mode
