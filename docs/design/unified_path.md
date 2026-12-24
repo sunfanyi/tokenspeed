@@ -3506,7 +3506,7 @@ state. Query capacity does not shorten the scheduler's reserved write extent.
 
 `--enable-deferred-gdn-state` lets each layer replay accepted recurrent
 updates at its next verification step when no history capacity is
-set. For BF16 K128/V128 chains, the
+set. For BF16 chains with equal key and value widths, the
 runtime checks the kernel registry for an implementation that supports
 deferred replay at the configured verification width on the current device.
 On PPU, eligible BF16 chains reuse convolution scratch as two banks of raw

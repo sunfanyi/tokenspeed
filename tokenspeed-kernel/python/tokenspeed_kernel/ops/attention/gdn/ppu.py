@@ -42,8 +42,8 @@ from tokenspeed_kernel.signature import format_signatures
     priority=Priority.SPECIALIZED + 3,
     traits={
         "problem_filter": frozenset({lambda traits: traits.get("hgcc_ready", False)}),
-        "head_dim": frozenset({128}),
-        "value_head_dim": frozenset({128}),
+        "head_dim": frozenset({64, 128}),
+        "value_head_dim": frozenset({64, 128}),
         "verify_tokens": frozenset({4}),
         "num_householder": frozenset({1}),
         "decay_lower_bound": frozenset({False}),

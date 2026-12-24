@@ -31,7 +31,11 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     gdn_l2norm,
     torch_gdn_recurrence,
 )
-from tokenspeed_kernel.ops.attention.gdn import GdnPendingReplay, gdn_decode_mtp
+from tokenspeed_kernel.ops.attention.gdn import (
+    GdnPendingReplay,
+    gdn_decode_mtp,
+    gdn_pending_replay_supported,
+)
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import shape_capture
@@ -45,28 +49,39 @@ requires_hgcc = pytest.mark.skipif(shutil.which("hgcc") is None, reason="require
 
 
 @pytest.mark.parametrize(
-    "tokens,normalize,large_offset,vheads,state_scale,native",
-    [(t, True, False, 4, 1.0, False) for t in range(2, 9)]
+    "dim,tokens,normalize,large_offset,vheads,state_scale,native",
+    [(128, t, True, False, 4, 1.0, False) for t in range(2, 9)]
     + [
-        (4, True, False, 32, 32.0, False),
-        (4, True, False, 48, 1.0, False),
-        (4, False, True, 4, 1.0, False),
-        (6, True, False, 32, 32.0, False),
-        (8, False, False, 4, 1.0, False),
-        pytest.param(4, True, False, 32, 8.0, True, marks=requires_hgcc),
-        pytest.param(4, True, True, 32, 1.0, True, marks=requires_hgcc),
+        (64, 2, True, False, 4, 1.0, False),
+        (64, 8, False, False, 4, 1.0, False),
+        pytest.param(64, 4, True, False, 32, 8.0, True, marks=requires_hgcc),
+        (128, 4, True, False, 32, 32.0, False),
+        (128, 4, True, False, 48, 1.0, False),
+        (128, 4, False, True, 4, 1.0, False),
+        (128, 6, True, False, 32, 32.0, False),
+        (128, 8, False, False, 4, 1.0, False),
+        pytest.param(128, 4, True, False, 32, 8.0, True, marks=requires_hgcc),
+        pytest.param(128, 4, True, True, 32, 1.0, True, marks=requires_hgcc),
     ],
 )
 def test_deferred_gdn_state_and_outputs(
-    tokens, normalize, large_offset, vheads, state_scale, native
+    dim, tokens, normalize, large_offset, vheads, state_scale, native
 ):
     from tokenspeed_kernel_ppu.ops.attention.gdn.deferred_verify import (
         gdn_deferred_verify_kernel,
     )
 
     # Include all accepted lengths, an already committed row, and a stale page.
-    batch, capacity, dim = tokens + 3, tokens + 5, 128
+    batch, capacity = tokens + 3, tokens + 5
     heads = vheads // 2 if native else 2
+    assert gdn_pending_replay_supported(
+        torch.bfloat16,
+        geometry=(heads, vheads, dim, dim),
+        state_dtype=torch.bfloat16,
+        num_householder=1,
+        decay_lower_bound=None,
+        verify_width=tokens,
+    )
     rng = torch.Generator(device="cuda").manual_seed(173)
 
     def rand(*shape):
@@ -198,8 +213,8 @@ def test_deferred_gdn_state_and_outputs(
         assert torch.equal(state[live][~owns], before.bfloat16()[~owns])
 
 
-@pytest.fixture
-def hgcc_chain():
+@pytest.fixture(params=[64, 128])
+def hgcc_chain(request):
     from tokenspeed_kernel_ppu.ops.attention.gdn.hgcc_verify import (
         _library,
         _prefer_native,
@@ -207,11 +222,13 @@ def hgcc_chain():
 
     platform = current_platform()
     device = torch.cuda.current_device()
-    lib = _library(device)
+    dim = request.param
+    lib = _library(device, dim)
     assert lib is not None
-    heads, vheads, dim = 16, 32, 128
-    batch = 48 * platform.sm_count // vheads
-    if not _prefer_native(batch * vheads, platform.sm_count, lib[1]):
+    heads, vheads = 16, 32
+    waves = 1 if dim == 64 else 2
+    batch = waves * lib[1] * platform.sm_count // vheads
+    if not _prefer_native(batch * vheads, platform.sm_count, lib[1], dim):
         pytest.skip("device residency favors Triton")
     generator = torch.Generator(device="cuda").manual_seed(462)
 

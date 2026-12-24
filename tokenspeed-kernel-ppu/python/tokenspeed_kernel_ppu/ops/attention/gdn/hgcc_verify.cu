@@ -100,7 +100,7 @@ __device__ __forceinline__ unsigned shared_address(void const* ptr) {
       : "l"(ptr));
   return addr;
 }
-constexpr int LD = 136;  // 128 BF16 values plus one 16-byte bank offset.
+
 __device__ __forceinline__ uint4 ldm(const U* p) {
   uint4 b;
   asm volatile("ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -134,14 +134,23 @@ __device__ __forceinline__ void read_fragment(unsigned addr, uint4& reg) {
       : "memory");
 }
 
+template <int D>
 __device__ __forceinline__ void stage(U* smem, const U* src, bool valid) {
 #pragma unroll
-  for (int l = 0; l < 2; l++)
+  for (int l = 0; l < D / 64; l++)
     read_tile<16>(reinterpret_cast<BF16*>(smem) + l * 1024, reinterpret_cast<const BF16*>(src), 16,
-                  128, valid ? 0 : 16, l * 64);
+                  D, valid ? 0 : 16, l * 64);
   asm volatile("ppu.cp.async.commit_group;" ::: "memory");
 }
+template <int D>
 __global__ void verify(Args a) {
+  static_assert(D == 64 || D == 128);
+  constexpr int LD = D + 8;
+  constexpr int Lanes = D / 8, Rows = 32 / Lanes, Tiles = D / 16;
+  // The 16x64 state transpose and four output rows are live alongside V.
+  constexpr int StateScratch = 16 * 64, Scratch = StateScratch + 4 * 16;
+  // Each lane group normalizes one row per iteration and elects lane j in iteration j.
+  auto norm_lane = [](int i) { return (i % Rows) * Lanes + i / Rows; };
   const int lane = threadIdx.x, r = lane / 4, c = (lane % 4) * 2;
   const int hv = blockIdx.y, h = hv / a.group, row = blockIdx.z;
   // Pending codes index two banks, each sized by capacity, independent
@@ -154,31 +163,30 @@ __global__ void verify(Args a) {
   const int count = valid && page > 0 && matched
                         ? min(4, max(0, a.steps[a.prepared_lengths ? row : safe]))
                         : 0;
-  const int width = (a.H + a.V) * 128 + 2 * a.V;
+  const int width = (a.H + a.V) * D + 2 * a.V;
   const U* base = a.payload + bank * a.bank_stride + int64_t(old) * 4 * width;
-  static_assert(8 * LD == 1024 + 64);
-  __shared__ __align__(128) U sm[16 * LD];
-  // Lanes 0..5 own the even row norms and lanes 16..21 the odd ones.
+  static_assert(16 * LD <= Scratch + 8 * LD);
+  __shared__ __align__(128) U sm[Scratch + 8 * LD];
   float local_norm = 0.f;
-  __shared__ __align__(128) U slot[16 * 128];
+  __shared__ __align__(128) U slot[16 * D];
   U* store = sm;
   // Widen the page index before multiplying by the interleaved layer stride.
-  U* pool = a.state + int64_t(max(page, 0)) * a.page_stride + hv * 128 * 128;
-  stage(slot, pool, page >= 0);
-  const int x = 8 * (lane % 16);
+  U* pool = a.state + int64_t(max(page, 0)) * a.page_stride + hv * D * D;
+  stage<D>(slot, pool, page >= 0);
+  const int x = 8 * (lane % Lanes);
   // Fetch old and new values early, while the warp builds the solve.
-  uint4 vreg[4];
+  uint4 vreg[8 / Rows];
 #pragma unroll
-  for (int q = 0; q < 4; q++) {
-    int t = lane / 16 + q * 2;
-    const U* from = t < 4 ? base + t * width + (a.H + hv) * 128
-                          : a.v + (int64_t(row) * 4 + (t & 3)) * a.vs + hv * 128;
+  for (int q = 0; q < 8 / Rows; q++) {
+    int t = lane / Lanes + q * Rows;
+    const U* from = t < 4 ? base + t * width + (a.H + hv) * D
+                          : a.v + (int64_t(row) * 4 + (t & 3)) * a.vs + hv * D;
     vreg[q] =
         (t < count || t >= 4) ? *reinterpret_cast<const uint4*>(from + x) : make_uint4(0, 0, 0, 0);
   }
   const int tok = r & 3;
   const int64_t t = int64_t(row) * 4 + tok;
-  const U* gate = base + tok * width + (a.H + a.V) * 128 + hv;
+  const U* gate = base + tok * width + (a.H + a.V) * D + hv;
   bool active = r < count || r >= 4;
   float ga = fp(r < 4 ? (active ? gate[0] : 0) : a.a[t * a.as + hv]) + a.bias[hv];
   float gb = fp(r < 4 ? (active ? gate[a.V] : 0) : a.b[t * a.bs + hv]);
@@ -187,14 +195,14 @@ __global__ void verify(Args a) {
   float beta = active ? gate_sigmoid(gb) : 0.f;
 
 // Basis rows 0..3 are accepted keys, 4..7 new keys, 8..11 queries.
-// Match the original eight-element sum and 16-lane XOR reduction.
+// Match the original eight-element sum and per-row XOR reduction.
 #pragma unroll
-  for (int j = 0; j < 6; j++) {
-    int i = lane / 16 + 2 * j;
+  for (int j = 0; j < 12 / Rows; j++) {
+    int i = lane / Lanes + Rows * j;
     int64_t ix = int64_t(row) * 4 + (i & 3);
     const U* src = i < 4 ? base + i * width : (i < 8 ? a.k + ix * a.ks : a.q + ix * a.qs);
     uint4 val = make_uint4(0, 0, 0, 0);
-    if (i < count || j >= 2) val = *reinterpret_cast<const uint4*>(src + h * 128 + x);
+    if (i < count || i >= 4) val = *reinterpret_cast<const uint4*>(src + h * D + x);
     *reinterpret_cast<uint4*>(sm + i * LD + x) = val;
     float sum = 0;
 #pragma unroll
@@ -203,14 +211,14 @@ __global__ void verify(Args a) {
       sum += f * f;
     }
 #pragma unroll
-    for (int d = 8; d > 0; d /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, d);
-    if (j == (lane % 16)) local_norm = rsqrtf(sum + 1.e-6f) * (i >= 8 ? a.scale : 1.f);
+    for (int d = Lanes / 2; d > 0; d /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (j == (lane % Lanes)) local_norm = rsqrtf(sum + 1.e-6f) * (i >= 8 ? a.scale : 1.f);
   }
   __syncwarp();
-  uint4 basis[8], keys_t[8];
+  uint4 basis[Tiles], keys_t[Tiles];
   float gram[8] = {};
 #pragma unroll
-  for (int z = 0; z < 8; z++) {
+  for (int z = 0; z < Tiles; z++) {
     // Columns of the product for basis rows 12..15 are unused. Duplicate
     // the last query for those lanes to keep every matrix load initialized.
     basis[z] = ldm(sm + min(lane & 15, 11) * LD + 16 * z + 8 * (lane >> 4));
@@ -241,10 +249,10 @@ __global__ void verify(Args a) {
 #pragma unroll
   for (int i = 0; i < 2; i++) {
     int j = c + i;
-    f[i] = broadcast(local_norm, j / 2 + 16 * (j & 1));
-    fq[i] = broadcast(local_norm, 4 + (j & 3) / 2 + 16 * (j & 1));
-    float rf = broadcast(local_norm, r / 2 + 16 * (r & 1));
-    float rq = broadcast(local_norm, 4 + (r & 3) / 2 + 16 * (r & 1));
+    f[i] = broadcast(local_norm, norm_lane(j));
+    fq[i] = broadcast(local_norm, norm_lane(8 + (j & 3)));
+    float rf = broadcast(local_norm, norm_lane(r));
+    float rq = broadcast(local_norm, norm_lane(8 + (r & 3)));
     p[i] = broadcast(decay, j * 4);
     pq[i] = broadcast(decay, ((j + 4) & 7) * 4);
     m[i] = r > j ? beta * exp_ppu(seg[i]) * (gram[i] * rf * f[i]) : 0.f;
@@ -274,32 +282,31 @@ __global__ void verify(Args a) {
   uint4 coeff_lo = make_uint4(low(s[0], s[1], coeff_hi.x), 0, low(u[0], u[1], coeff_hi.z), 0);
 
   __syncwarp();
-  // The basis now lives in registers. Reuse the top eight shared rows
-  // for state output plus four query vectors, the remaining rows for V.
-  U* values_smem = sm + 8 * LD;
+  // Once the basis is in registers, reuse its storage for scratch and V.
+  U* values_smem = sm + Scratch;
 #pragma unroll
-  for (int q = 0; q < 4; q++) {
-    int t = lane / 16 + q * 2;
+  for (int q = 0; q < 8 / Rows; q++) {
+    int t = lane / Lanes + q * Rows;
     *reinterpret_cast<uint4*>(values_smem + t * LD + x) = vreg[q];
   }
   __syncwarp();
-// One outstanding AIU group. Load both 16x64 panels into registers
+// One outstanding AIU group. Load all 16x64 panels into registers
 // before the next state read overwrites the shared slot.
 #pragma unroll 1
-  for (int ofs = 0; ofs < 8; ofs++) {
+  for (int ofs = 0; ofs < Tiles; ofs++) {
     int val = ofs * 16 + r;
     asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
-    uint4 state[8];
+    uint4 state[Tiles];
     float y[8] = {};
 #pragma unroll
-    for (int z = 0; z < 8; z++) {
+    for (int z = 0; z < Tiles; z++) {
       read_fragment<false>(shared_address(slot) / 16 + (z / 4) * 128 + (z % 4) * 2, state[z]);
     }
     // AIU may overwrite the same slot as soon as the copy is issued.
     // A warp fence alone is insufficient on PPU 1.5, even in a one-warp CTA.
     __syncthreads();
-    if (ofs + 1 < 8) stage(slot, pool + (ofs + 1) * 16 * 128, page >= 0);
+    if (ofs + 1 < Tiles) stage<D>(slot, pool + (ofs + 1) * 16 * D, page >= 0);
     unsigned values[2];
     asm volatile(
         "ppu.tc02.ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0,%1}, [%2];"
@@ -307,7 +314,7 @@ __global__ void verify(Args a) {
         : "r"(shared_address(values_smem + (lane & 7) * LD + ofs * 16 + 8 * ((lane >> 3) & 1)))
         : "memory");
 #pragma unroll
-    for (int z = 0; z < 8; z++) mma(y, state[z], as_rhs(basis[z]));
+    for (int z = 0; z < Tiles; z++) mma(y, state[z], as_rhs(basis[z]));
     float delta[4];
 #pragma unroll
     for (int i = 0; i < 2; i++) {
@@ -325,7 +332,7 @@ __global__ void verify(Args a) {
     mma(terms, delta_hi, coeff_lo);
     mma(terms, delta_lo, coeff_hi);
     mma(terms, delta_hi, coeff_hi);
-    U* output_smem = store + 1024;  // 64 values, ending exactly at 8 * LD.
+    U* output_smem = store + StateScratch;
     if (c < 4) {
 #pragma unroll
       for (int i = 0; i < 2; i++) {
@@ -337,7 +344,7 @@ __global__ void verify(Args a) {
       }
     }
     __syncwarp();
-    put(a.out + ((int64_t(row) * 4 + lane / 8) * a.V + hv) * 128 + val - r + 2 * (lane % 8),
+    put(a.out + ((int64_t(row) * 4 + lane / 8) * a.V + hv) * D + val - r + 2 * (lane % 8),
         get(output_smem + 2 * lane));
     if (count) {
       float up[4];
@@ -346,9 +353,9 @@ __global__ void verify(Args a) {
       uint4 update_hi = make_uint4(pack(up[0], up[1]), pack(up[2], up[3]), 0, 0);
       uint4 update_lo =
           make_uint4(low(up[0], up[1], update_hi.x), low(up[2], up[3], update_hi.y), 0, 0);
-      float state_acc[8][8];
+      float state_acc[Tiles][8];
 #pragma unroll
-      for (int z = 0; z < 8; z++) {
+      for (int z = 0; z < Tiles; z++) {
 #pragma unroll
         for (int i = 0; i < 8; i++)
           state_acc[z][i] = old_decay * fp(reinterpret_cast<U*>(&state[z])[i]);
@@ -358,7 +365,7 @@ __global__ void verify(Args a) {
       // memory. XOR both indices identically to reduce bank conflicts.
       uint4 buf[2];
 #pragma unroll
-      for (int z = 0; z < 8; z++) {
+      for (int z = 0; z < Tiles; z++) {
         float (&w)[8] = state_acc[z];
         mma(w, update_lo, keys_t[z]);
 #pragma unroll
@@ -388,7 +395,7 @@ __global__ void verify(Args a) {
               uint4 v = ldm(store + k * 256 + j * 8);
               int rx = r + 8 * (k & 1);
               int cx = (z / 2 - 1 + k / 2) * 32 + (lane & 3) * 8;
-              *reinterpret_cast<uint4*>(pool + (ofs * 16 + rx) * 128 + cx) = v;
+              *reinterpret_cast<uint4*>(pool + (ofs * 16 + rx) * D + cx) = v;
             }
             __syncwarp();
           }
@@ -399,14 +406,23 @@ __global__ void verify(Args a) {
 }
 }  // namespace
 
-extern "C" int gdn_verify(const Args* args, void* stream) {
-  verify<<<dim3(1, args->V, args->rows), 32, 0, static_cast<hggcStream_t>(stream)>>>(*args);
+extern "C" int gdn_verify(const Args* args, void* stream, int dim) {
+  const dim3 grid(1, args->V, args->rows);
+  const auto s = static_cast<hggcStream_t>(stream);
+  if (dim == 64)
+    verify<64><<<grid, 32, 0, s>>>(*args);
+  else if (dim == 128)
+    verify<128><<<grid, 32, 0, s>>>(*args);
+  else
+    return -1;
   return int(hggcGetLastError());
 }
 
-extern "C" int gdn_residency() {
+extern "C" int gdn_residency(int dim) {
   int active = 0;
-  if (hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, verify, 32, 0) != hggcSuccess)
+  if (dim != 64 && dim != 128) return 0;
+  const auto kernel = dim == 64 ? verify<64> : verify<128>;
+  if (hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, 32, 0) != hggcSuccess)
     return 0;
   return active;
 }

@@ -1610,8 +1610,8 @@ def triton_gdn_decode_mtp_retained(
     signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
     priority=Priority.SPECIALIZED + 2,
     traits={
-        "head_dim": frozenset({128}),
-        "value_head_dim": frozenset({128}),
+        "head_dim": frozenset({64, 128}),
+        "value_head_dim": frozenset({64, 128}),
         "verify_tokens": frozenset(range(2, 9)),
         "num_householder": frozenset({1}),
         "decay_lower_bound": frozenset({False}),

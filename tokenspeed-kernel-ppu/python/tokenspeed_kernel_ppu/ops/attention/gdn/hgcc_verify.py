@@ -31,9 +31,9 @@ import torch
 from tokenspeed_kernel_ppu._native import compile_hgcc
 
 _LOG = logging.getLogger(__name__)
-# Measured occupancy of the 256-register Triton tile on PPU 1.5.
-_TRITON_BLOCKS_PER_CU = 16
-_ready: set[int] = set()
+# Measured single-warp Triton residency by head width on PPU 1.5.
+_TRITON_BLOCKS_PER_CU = {64: 24, 128: 16}
+_ready: set[tuple[int, int]] = set()
 
 
 class _Args(ct.Structure):
@@ -79,8 +79,8 @@ class _Args(ct.Structure):
 
 
 @cache
-def _library(device):
-    """Build once before capture. Cache the actual CTA residency per device."""
+def _library(device, dim):
+    """Build once before capture. Cache the actual CTA residency per device and width."""
     if not shutil.which("hgcc"):
         return None
     source = Path(__file__).with_suffix(".cu")
@@ -99,35 +99,33 @@ def _library(device):
                 str(source),
             ],
             headers=(),
-            version="1",
+            version="2",
         )
         lib = ct.CDLL(str(binary))
-        lib.gdn_verify.argtypes = [ct.POINTER(_Args), ct.c_void_p]
+        lib.gdn_verify.argtypes = [ct.POINTER(_Args), ct.c_void_p, ct.c_int]
         lib.gdn_verify.restype = ct.c_int
-        lib.gdn_residency.argtypes = []
+        lib.gdn_residency.argtypes = [ct.c_int]
         lib.gdn_residency.restype = ct.c_int
         with torch.cuda.device(device):
-            active = lib.gdn_residency()
+            active = lib.gdn_residency(dim)
     except (OSError, subprocess.CalledProcessError) as exc:
         _LOG.warning("HGCC deferred verify unavailable, keeping Triton (%s)", exc)
         return None
     return (lib, active) if active > 0 else None
 
 
-def _prefer_native(work, cus, active):
-    """Estimate launch waves for the two single-warp kernels.
-
-    The 256-register Triton tile sustains 16 blocks per CU on PPU 1.5.
-    Native setup amortizes beyond two Triton waves when the native kernel
-    needs at most three waves for every four Triton waves.
-    """
+def _prefer_native(work, cus, active, dim):
+    """D64 wins when it saves a wave. D128 needs more work to amortize setup."""
 
     def waves(blocks):
         per_wave = cus * blocks
         return (work + per_wave - 1) // per_wave
 
-    triton_waves = waves(_TRITON_BLOCKS_PER_CU)
-    return triton_waves > 2 and 4 * waves(active) <= 3 * triton_waves
+    triton_waves = waves(_TRITON_BLOCKS_PER_CU[dim])
+    native_waves = waves(active)
+    if dim == 64:
+        return native_waves < triton_waves
+    return triton_waves > 2 and 4 * native_waves <= 3 * triton_waves
 
 
 def _supports(q, k, v, a, b, loga, bias, state, ids, pending):
@@ -137,7 +135,7 @@ def _supports(q, k, v, a, b, loga, bias, state, ids, pending):
     hv = v.shape[2]
     if (
         tokens != 4
-        or d != 128
+        or d not in _TRITON_BLOCKS_PER_CU
         or not 0 < rows <= 65535
         or not 0 < h <= hv <= 65535
         or hv % h
@@ -174,7 +172,7 @@ def _supports(q, k, v, a, b, loga, bias, state, ids, pending):
         ):
             return False
     return all(
-        x.stride(2) == 128 and x.stride(1) % 8 == 0 and x.data_ptr() % 16 == 0
+        x.stride(2) == d and x.stride(1) % 8 == 0 and x.data_ptr() % 16 == 0
         for x in (q, k, v)
     )
 
@@ -196,29 +194,30 @@ def hgcc_library_for(
     warming,
 ):
     """Check the ABI even for forced launches. Only auto dispatch uses wave estimates."""
+    dim = q.shape[-1]
     work = q.shape[0] * v.shape[2]
-    if (
-        not force
-        and not warming
-        and work <= 2 * _TRITON_BLOCKS_PER_CU * platform.sm_count
-    ):
-        return None
     arch = platform.arch_version
     if not platform.is_ppu or (arch.major, arch.minor) != (1, 5):
         return None
     if not _supports(q, k, v, a, b, loga, bias, state, ids, pending):
         return None
+    if (
+        not force
+        and not warming
+        and work <= _TRITON_BLOCKS_PER_CU[dim] * platform.sm_count
+    ):
+        return None
     with torch.cuda.device(q.device):
-        device = q.device.index
-        if torch.cuda.is_current_stream_capturing() and device not in _ready:
+        key = (q.device.index, dim)
+        if torch.cuda.is_current_stream_capturing() and key not in _ready:
             return None
-        loaded = _library(device)
-        _ready.add(device)
+        loaded = _library(*key)
+        _ready.add(key)
     if loaded is None:
         return None
     lib, active = loaded
     # Auto warmup preloads HGCC and lets Triton warm every fallback tile.
-    if force or (not warming and _prefer_native(work, platform.sm_count, active)):
+    if force or (not warming and _prefer_native(work, platform.sm_count, active, dim)):
         return lib
     return None
 
@@ -276,7 +275,9 @@ def launch_hgcc_verify(q, k, v, a, b, loga, bias, state, ids, pending, scale, pl
             pending.steps.shape[0] == 1,
             scale,
         )
-        rc = lib.gdn_verify(ct.byref(args), torch.cuda.current_stream().cuda_stream)
+        rc = lib.gdn_verify(
+            ct.byref(args), torch.cuda.current_stream().cuda_stream, dim
+        )
         # State is mutable. Never retry after a native launch.
         if rc:
             raise RuntimeError(f"Deferred verify failed with HGGC code {rc}")

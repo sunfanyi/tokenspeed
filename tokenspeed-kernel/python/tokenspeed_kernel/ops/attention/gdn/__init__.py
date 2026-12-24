@@ -1006,7 +1006,7 @@ class GdnPendingReplay:
     current batch's accepted lengths. Its ``rows`` already match the live pages
     across all layers. Unmatched requests carry a negative row and zero length.
     ``write_bank`` is a device scalar selecting the current payload destination.
-    Only BF16, K=V=128 chains with in-place state are supported.
+    BF16 chains require equal key and value widths and in-place state.
     """
 
     payload: torch.Tensor
@@ -1173,8 +1173,8 @@ def _validate_pending_replay(pending, q, k, v, a, b, state, indices) -> None:
     layers = payload.shape[1]
     if (
         tokens < 2
-        or dim != 128
-        or v.shape[-1] != 128
+        or dim not in (64, 128)
+        or v.shape[-1] != dim
         or heads < 1
         or vheads < heads
         or vheads % heads
@@ -1190,11 +1190,11 @@ def _validate_pending_replay(pending, q, k, v, a, b, state, indices) -> None:
         or a.shape != (batch, tokens, vheads)
         or b.shape != a.shape
         or state.ndim != 4
-        or state.shape[1:] != (vheads, 128, 128)
+        or state.shape[1:] != (vheads, dim, dim)
         or indices.shape != (batch,)
     ):
         raise ValueError(
-            "pending replay requires matching batch banks and BF16 H/HV K128/V128 geometry"
+            "pending replay requires matching banks and equal BF16 key and value widths of 64 or 128"
         )
     for tensor in (payload, q, k, v, state):
         if tensor.dtype != torch.bfloat16 or tensor.device != q.device:
@@ -1231,13 +1231,13 @@ def gdn_pending_replay_supported(
     state. No payloads are allocated or device data read by this query.
     """
     _validate_gdp_params(num_householder, decay_lower_bound)
-    heads, vheads, _, _ = geometry
+    heads, vheads, key_dim, value_dim = geometry
     if (
         num_householder != 1
         or decay_lower_bound is not None
         or dtype != torch.bfloat16
         or state_dtype != torch.bfloat16
-        or geometry[2:] != (128, 128)
+        or key_dim != value_dim
         or heads < 1
         or vheads < heads
         or vheads % heads
@@ -1255,8 +1255,8 @@ def gdn_pending_replay_supported(
             "gdn_decode_mtp",
             signature,
             traits={
-                "head_dim": 128,
-                "value_head_dim": 128,
+                "head_dim": key_dim,
+                "value_head_dim": value_dim,
                 "verify_tokens": verify_width,
                 "num_householder": 1,
                 "decay_lower_bound": False,
@@ -1270,8 +1270,11 @@ def gdn_pending_replay_supported(
         return False
     # An explicit kernel override bypasses registry filtering.
     traits = KernelRegistry.get().get_by_name(kernel.name).traits
-    return True in traits.get("pending_replay", ()) and verify_width in traits.get(
-        "verify_tokens", (verify_width,)
+    return (
+        True in traits.get("pending_replay", ())
+        and verify_width in traits["verify_tokens"]
+        and key_dim in traits["head_dim"]
+        and value_dim in traits["value_head_dim"]
     )
 
 

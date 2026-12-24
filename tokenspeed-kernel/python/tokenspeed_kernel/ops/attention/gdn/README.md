@@ -446,14 +446,14 @@ per-tile kernel bitwise.
 
 ## Deferred accepted-prefix replay
 
-For BF16 K128/V128 chains, the next verification step can replay the
+For BF16 chains with equal key and value widths, verification can replay the
 previous accepted prefix while reading the recurrent state. The kernel
 registry determines which implementations are available on the device.
 
-- Triton (`triton_gdn_deferred_mtp`) supports verification widths of 2–8 tokens.
-- PPU HGCC (`ppu_hgcc_gdn_deferred_mtp`) supports normalized four-token chains.
+- PPU Triton (`triton_gdn_deferred_mtp`) supports 64- and 128-wide heads and 2–8 tokens.
+- PPU HGCC (`ppu_hgcc_gdn_deferred_mtp`) supports both widths for normalized four-token chains.
   Eligible grids use it when native residency saves enough waves.
-- CuTe DSL (`cute_dsl_gdn_deferred_mtp`) supports a verification width of 4 tokens.
+- CuTe DSL (`cute_dsl_gdn_deferred_mtp`) supports 128-wide heads and four tokens.
 
 Pass `pending_replay` explicitly to `gdn_decode_mtp`. The descriptor
 references two batch payload banks, their accepted counts and page
