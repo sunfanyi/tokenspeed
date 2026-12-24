@@ -100,34 +100,41 @@ def test_graph_ragged_and_overflow(dtype):
 
 @pytest.mark.parametrize(
     ("width", "frontier"),
-    [(35136, 31019), (39040, 38777), (63040, 62745), (67072, 66887)],
+    [
+        (516, 513),
+        (4096, 4095),
+        (8192, 8192),
+        (35136, 31019),
+        (39040, 38777),
+        (63040, 62745),
+        (67072, 66887),
+    ],
 )
 def test_fp32_cutoffs_and_ragged_vector_tails(width, frontier):
     generator = torch.Generator(device="cuda").manual_seed(89)
     scores = torch.randn(8, width, generator=generator, device="cuda")
     lengths = torch.full((8,), frontier, dtype=torch.int32, device="cuda")
-    # Put the 512th score at both signs of an FP16 coarse-bin boundary.
+    # Straddle a magnitude prefix by one ULP on either side. Negative bins
+    # run in reverse order, so the 512th value exercises the other endpoint.
     for row, boundary in enumerate((1.015625, -1.015625)):
-        half = torch.tensor(boundary, dtype=torch.float16)
-        prior = torch.nextafter(half, torch.tensor(-torch.inf, dtype=half.dtype))
-        mid = (half.float() + prior.float()) / 2
+        value = torch.tensor(boundary)
         around = torch.stack(
             (
-                torch.nextafter(mid, torch.tensor(-torch.inf)),
-                mid,
-                torch.nextafter(mid, torch.tensor(torch.inf)),
+                torch.nextafter(value, torch.tensor(-torch.inf)),
+                value,
+                torch.nextafter(value, torch.tensor(torch.inf)),
             )
         )
         scores[row].fill_(boundary - 1)
-        scores[row, :510] = boundary + 1
-        scores[row, 510:516] = around.repeat(2).to(device=scores.device)
+        scores[row, :509] = boundary + 1
+        scores[row, 509:515] = around.repeat(2).to(device=scores.device)
     scores[2, 1::103] = torch.inf
     scores[3, 1::107] = torch.nan
     scores[4, 2::101] = -torch.tensor(torch.nan)
     scores[5].fill_(-torch.inf)
     scores[5, frontier - 1] = 1
     scores[6].fill_(0)
-    scores[6, 3000] = 1
+    scores[6, frontier - 1] = 1
     scores[7] = 1 + torch.arange(width, device="cuda") / (1 << 23)
     scores[:, frontier:] = torch.inf
     assert_topk(scores, lengths, select(scores, lengths))

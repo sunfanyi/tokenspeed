@@ -50,11 +50,10 @@ a page size divisible by 32. Each warp loads 32 keys once for up to four
 queries from the same request. Selection uses each row's own valid length.
 Shorter and ragged runs retain Triton scoring.
 
-For top-512 selection on FP32 logits, FP16 bins locate the cutoff.
-The selector ranks candidates in the cutoff bin with their original FP32
-scores. Strided inputs and large cutoff bins use exact selection over the
-valid columns. NaNs rank above finite scores. Ties can return different
-valid block IDs.
+The vectorized top-512 selector bins contiguous FP32 logits by their high
+bits and resolves the cutoff bin with the original FP32 scores. Strided
+inputs and large cutoff bins use exact selection over the valid columns.
+NaNs rank above finite scores. Ties can return different valid block IDs.
 
 ## Native top-k diagnostics
 

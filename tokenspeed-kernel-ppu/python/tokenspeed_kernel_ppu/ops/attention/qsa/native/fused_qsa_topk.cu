@@ -158,10 +158,17 @@ constexpr int kDirectRankLimit = 256;
 constexpr int kVectorWidth = 4;
 constexpr int kWaveColumns = kThreads * kVectorWidth;
 
+// Keep six mantissa bits over [2^-16, 2^16) for each sign. Saturated
+// bins and ties are refined with the original FP32 keys.
+constexpr int kBinShift = 17;
+constexpr int kBinsPerSign = kFineBins / 2;
+constexpr int kFirstMagnitude = (0x3f800000u >> kBinShift) - kBinsPerSign / 2;
+
 __device__ unsigned fine_bin(float value) {
-  const unsigned bits = __half_as_ushort(__float2half_rn(value));
-  const unsigned ordered = bits ^ (bits >> 15 ? 0xffffu : 0x8000u);
-  return ordered < 0x03ffu ? kFineBins - 1 : ordered >> 4;
+  const int bits = __float_as_int(value);
+  const int index = ((bits & 0x7fffffff) >> kBinShift) - kFirstMagnitude;
+  const int bin = min(kBinsPerSign - 1, max(0, index));
+  return isnan(value) ? kFineBins - 1 : kBinsPerSign + (bin ^ (bits >> 31));
 }
 
 struct FineHistogram {
@@ -218,16 +225,11 @@ struct FineHistogram {
   }
 };
 
-// First FP32 value rounding into this half-precision bin. At the midpoint,
-// round-to-nearest-even can choose the preceding half, so advance one FP32 ULP.
+// A negative bin starts one FP32 ULP below the next magnitude prefix.
 __device__ float fine_bin_lower(int bin) {
-  const unsigned first = static_cast<unsigned>(bin) << 4, prev = first - 1;
-  const unsigned right = first ^ ((first & 0x8000u) ? 0x8000u : 0xffffu);
-  const unsigned left = prev ^ ((prev & 0x8000u) ? 0x8000u : 0xffffu);
-  const float midpoint =
-      (__half2float(__ushort_as_half(left)) + __half2float(__ushort_as_half(right))) * .5f;
-  if ((right & 1u) == 0) return midpoint;
-  return __uint_as_float(__float_as_uint(midpoint) + (midpoint < 0 ? -1 : 1));
+  const unsigned mag = bin >= kBinsPerSign ? bin - kBinsPerSign : kBinsPerSign - bin;
+  const unsigned bits = (kFirstMagnitude + mag) << kBinShift;
+  return __uint_as_float(bin >= kBinsPerSign ? bits : (bits - 1) | 0x80000000u);
 }
 
 // Return false when the existing exact selector can handle the boundary more
@@ -250,11 +252,19 @@ __device__ bool select_vector_row(const float* scores, unsigned length, int* out
   unsigned max_bins[(VectorsPerThread + 1) / 2] = {};
   float4 cached[VectorsPerThread];
   float tail_score = 0;
+  // Issue loads two waves ahead of shared histogram updates.
+  constexpr int kLookahead = 2;
+#pragma unroll
+  for (int j = 0; j < kLookahead; ++j) {
+    const unsigned i = j * kThreads + t;
+    if (i < vector_count) cached[j] = vectors[i];
+  }
 #pragma unroll
   for (int j = 0; j < VectorsPerThread; ++j) {
     const unsigned i = j * kThreads + t;
     if (i >= vector_count) break;
-    cached[j] = vectors[i];
+    if (j + kLookahead < VectorsPerThread && i + kLookahead * kThreads < vector_count)
+      cached[j + kLookahead] = vectors[i + kLookahead * kThreads];
     const float values[] = {cached[j].x, cached[j].y, cached[j].z, cached[j].w};
     unsigned bins[kVectorWidth];
 #pragma unroll
@@ -277,9 +287,9 @@ __device__ bool select_vector_row(const float* scores, unsigned length, int* out
   const bool take_all = count == needed;
   if (count > kDirectRankLimit && !take_all) return false;
 
-  // In ordinary finite bins, two FP32 comparisons replace a second FP16
-  // conversion. Signed zero and the extreme bins use the histogram definition.
-  const bool use_bounds = cutoff > 64 && cutoff < 4031 && cutoff != 2047 && cutoff != 2048;
+  // Signed zeros and saturated bins require bin comparisons.
+  const bool use_bounds = cutoff > 0 && cutoff < kFineBins - 1 &&
+                          cutoff != kBinsPerSign - 1 && cutoff != kBinsPerSign;
   const float low = fine_bin_lower(cutoff), high = fine_bin_lower(cutoff + 1);
   auto qualifies = [&](float score) {
     return use_bounds ? !(score < low) : static_cast<int>(fine_bin(score)) >= cutoff;
@@ -326,14 +336,22 @@ __device__ bool select_vector_row(const float* scores, unsigned length, int* out
         emit(scores[i], i);
     }
   } else {
-    // Hand just the surviving vectors to consecutive threads. Each original
-    // score is reread at most once after its histogram update.
+    // Reserve shared slots once per thread for all surviving vectors.
+    unsigned mask = 0;
 #pragma unroll
     for (int j = 0; j < VectorsPerThread; ++j) {
       const unsigned i = j * kThreads + t;
       const unsigned max_bin = (max_bins[j / 2] >> (16 * (j % 2))) & 0xfffu;
-      if (i < vector_count && max_bin >= static_cast<unsigned>(cutoff))
-        histogram.boundary.active[atomicAdd(&histogram.active_written, 1)] = i;
+      const bool hit = i < vector_count && max_bin >= static_cast<unsigned>(cutoff);
+      mask |= static_cast<unsigned>(hit) << j;
+    }
+    if (mask) {
+      int pos = atomicAdd(&histogram.active_written, __popc(mask));
+      while (mask) {
+        const unsigned j = __ffs(mask) - 1;
+        histogram.boundary.active[pos++] = j * kThreads + t;
+        mask &= mask - 1;
+      }
     }
     __syncthreads();
     if (t < histogram.active_written) {
@@ -383,7 +401,7 @@ __global__ void fused_qsa_topk_kernel(const float* scores, int64_t row_stride,
   }
 
   if (col_stride == 1 && (reinterpret_cast<uintptr_t>(scores) & 15u) == 0 &&
-      length >= 2 * kCandidates && length <= VectorsPerThread * kWaveColumns &&
+      length <= VectorsPerThread * kWaveColumns &&
       select_vector_row<VectorsPerThread>(scores, length, output)) return;
   __syncthreads();
   __shared__ Histogram hist;
