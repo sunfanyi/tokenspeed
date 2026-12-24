@@ -98,6 +98,7 @@ def attention(
     scale,
     queries_per_req,
     batches,
+    zeroed_state,
     prefill_metadata=None,
     packed_counts=None,
 ):
@@ -152,7 +153,14 @@ def attention(
             slots.contiguous(), pool, config.block_q, batches, prefill_metadata
         )
     partials = split_buffers(
-        rows, heads, kv_heads, dim, config.block_q, config.num_splits, q.device
+        rows,
+        heads,
+        kv_heads,
+        dim,
+        config.block_q,
+        config.num_splits,
+        q.device,
+        zeroed_state=zeroed_state,
     )
     out = q.new_empty(q.shape, dtype=torch.bfloat16)
     kernel(q, k, v, slots, masks, counts, *partials, out)

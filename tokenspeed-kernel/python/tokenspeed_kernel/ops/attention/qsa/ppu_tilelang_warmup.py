@@ -5,6 +5,7 @@ from weakref import WeakKeyDictionary
 
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import PackedQSASlots
+from tokenspeed_kernel.workspace import zeroed_state
 from tokenspeed_kernel_ppu.ops.attention.qsa.tilelang.heuristics import (
     fits_prepare_workspace,
     get_optimal_configs,
@@ -174,6 +175,7 @@ def warmup_decode(
                     batches=batch,
                     prefill_metadata=sparse_metadata,
                     packed_counts=counts,
+                    zeroed_state=zeroed_state,
                 )
                 launches.add(key)
         except TileLangCompileError:

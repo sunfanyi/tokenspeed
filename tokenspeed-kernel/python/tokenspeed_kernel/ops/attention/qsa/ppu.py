@@ -36,6 +36,7 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.thirdparty.sail_attention import available, qsa_attention
+from tokenspeed_kernel.workspace import zeroed_state
 
 if current_platform().is_ppu:
     from tokenspeed_kernel_ppu.ops.attention.qsa import topk as ppu_topk
@@ -301,6 +302,7 @@ def ppu_tilelang_sparse_qsa(
             batches=batches,
             prefill_metadata=sparse_metadata,
             packed_counts=packed_slots.counts if packed_slots is not None else None,
+            zeroed_state=zeroed_state,
         )
     except TileLangCompileError:
         if not allow_compile_fallback:

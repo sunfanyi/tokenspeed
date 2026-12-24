@@ -1713,6 +1713,8 @@ def split_buffers(
     block_q: int,
     num_splits: int,
     device: torch.device,
+    *,
+    zeroed_state,
 ) -> tuple:
     """Return ``(PartialMax, PartialSum, PartialAcc, Counters)`` for one launch."""
     if num_splits == 1:
@@ -1728,5 +1730,9 @@ def split_buffers(
         torch.empty(shape, dtype=torch.float32, device=device),
         torch.empty(shape, dtype=torch.float32, device=device),
         torch.empty((*shape, head_dim), dtype=torch.float32, device=device),
-        torch.zeros((groups, num_kv_heads), dtype=torch.int32, device=device),
+        # The final split resets its counter. The runtime gives graph
+        # captures private storage and orders eager reuse per stream.
+        zeroed_state(groups * num_kv_heads, dtype=torch.int32, device=device).view(
+            groups, num_kv_heads
+        ),
     )

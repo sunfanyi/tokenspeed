@@ -597,6 +597,7 @@ def test_prepare_build_fallback_and_execution_errors(monkeypatch, logical):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_packed_tree_slots_live_graph(dtype):
     from tokenspeed_kernel.ops.attention.qsa.tree import QSATreeRows, tree_slots
+    from tokenspeed_kernel.workspace import capture_session
 
     # Root, two siblings and their children. End the prefix at a page boundary.
     paths = [[0], [0, 1], [0, 2], [0, 1, 3], [0, 2, 4], [0, 1, 5], [0, 2, 6]]
@@ -653,7 +654,8 @@ def test_packed_tree_slots_live_graph(dtype):
     with torch.cuda.stream(stream):
         forward()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        # Reuse the captured counters. Each split merge must leave them at zero.
+        with capture_session(graph), torch.cuda.graph(graph, stream=stream):
             out = forward()
     torch.cuda.current_stream().wait_stream(stream)
     graph.replay()
@@ -663,9 +665,15 @@ def test_packed_tree_slots_live_graph(dtype):
     torch.testing.assert_close(
         out.float().cpu(), expected[:, None, None].expand_as(out), rtol=0, atol=0.005
     )
+    saved_pages = pages.clone()
     pages.zero_()
     graph.replay()
     assert torch.count_nonzero(out) == 0
+    pages.copy_(saved_pages)
+    graph.replay()
+    torch.testing.assert_close(
+        out.float().cpu(), expected[:, None, None].expand_as(out), rtol=0, atol=0.005
+    )
 
 
 @pytest.mark.parametrize("query_width", [1, 5, 16])

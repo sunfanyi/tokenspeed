@@ -117,10 +117,12 @@ def test_max_decode_batch_warms_reachable_tilelang_variants(
         pytest.fail("QSA linked a native module after decode startup")
 
     monkeypatch.setattr(tvm.runtime.Executable, "export_library", forbid_host_link)
-    for batch in (1, 8, 16, 32, 128, 255):
+    for batch in (1, 8, 16, 32, 64, 128, 255):
         calls = len(launched)
         out = run(batch)
         torch.testing.assert_close(out, torch.ones_like(out), atol=0.01, rtol=0)
         assert len(launched) == calls + 1
+        if query_width == 4 and batch in (32, 64):
+            assert launched[-1].block_q == (2 if batch == 32 else 4)
         assert launched[-1] in startup_configs
         assert _cached_build.cache_info().misses == warmed

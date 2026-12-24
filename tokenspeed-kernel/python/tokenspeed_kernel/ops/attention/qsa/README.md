@@ -37,6 +37,11 @@ already contain the prefix and visible ancestors, so the kernel consumes
 their slots and counts directly. Replacing the slot tensor invalidates
 the counts.
 
+For larger FP8 verify batches, TileLang can group a request's queries
+to reuse overlapping KV reads. Grouping can change softmax rounding.
+The last split resets its counter for reuse on the same stream. Each
+captured graph owns its counters.
+
 ### PPU block scoring and selection
 
 On PPU 1.5, the FP8 E4M3 logits kernel handles uniform runs of at least

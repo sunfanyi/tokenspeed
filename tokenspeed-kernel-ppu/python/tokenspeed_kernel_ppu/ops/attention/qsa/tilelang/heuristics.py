@@ -131,7 +131,9 @@ def get_optimal_configs(
     )
     is_verify = queries_per_req is not None and 2 <= queries_per_req <= 4
 
-    if fp8 and is_verify and q_per_kv in (6, 8) and kv_queries > 512:
+    # At 512 KV-head queries, GQA8 has enough parallelism to reuse KV across all four rows.
+    full_window = q_per_kv == 8 and queries_per_req == 4 and kv_queries == 512
+    if fp8 and is_verify and q_per_kv in (6, 8) and (kv_queries > 512 or full_window):
         # Once the grid is large enough, keep each union within one request
         # even when the row count crosses the prefill threshold.
         return SparseQSAAttentionConfigs(queries_per_req, 64, 128, 2, 1)
