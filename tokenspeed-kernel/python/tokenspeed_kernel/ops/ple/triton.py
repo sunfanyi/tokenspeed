@@ -635,16 +635,15 @@ def _ple_conv_final_kernel(
             mask=cmask,
         )
     if WRITE_CARRIED:
+        # Both rows have the same layout. Copy contiguous spans instead of
+        # walking adjacent channels at a stride of STATE.
+        width = C.to(tl.int64) * STATE
         for s in tl.static_range(STATE):
-            carried = tl.load(
-                initial_ptr + (req * C + ch) * STATE + s,
-                mask=cmask,
-                other=0.0,
-            )
+            offset = (block * STATE + s) * BLOCK_C + tl.arange(0, BLOCK_C)
+            valid = offset < width
+            carried = tl.load(initial_ptr + req * width + offset, valid, other=0.0)
             tl.store(
-                windows_ptr + ((req * windows_block_rows) * C + ch) * STATE + s,
-                carried,
-                mask=cmask,
+                windows_ptr + req * windows_block_rows * width + offset, carried, valid
             )
 
 

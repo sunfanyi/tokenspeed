@@ -3407,7 +3407,7 @@ def test_ple_conv_epilogue_folds_full_width_adds(dtype) -> None:
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="fused PLE conv requires CUDA"
 )
-@pytest.mark.parametrize("width,channels", [(4, 10240), (8, 32768)])
+@pytest.mark.parametrize("width,channels", [(3, 10243), (4, 10240), (8, 32768)])
 def test_ple_conv_commits_compact_verify_scratch(width, channels) -> None:
     from tokenspeed_kernel.ops.kvcache.triton import copy_state_rows_compact
 

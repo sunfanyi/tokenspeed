@@ -1390,7 +1390,8 @@ def copy_state_rows_compact(
             "compact copies require dense CUDA state scratch and matching row_bytes"
         )
     enable_pdl = pdl_enabled()
-    block_elements = 256
+    # Wide PLE rows amortize per-block address and index loads on PPU.
+    block_elements = 1024 if current_platform().is_ppu else 256
     _copy_state_rows_kernel[(total, triton.cdiv(row_elements, block_elements))](
         src_addresses,
         dst_addresses,
