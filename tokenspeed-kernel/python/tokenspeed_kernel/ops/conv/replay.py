@@ -37,6 +37,8 @@ class BankedConvReplayPayload:
 
     ``bank_stride`` is in payload elements. ``a`` and ``b`` describe current
     gates and are not banked. Both banks must outlive every convolution read.
+    If present, ``windows`` holds raw verify scratch, previous bank/row codes
+    and accepted lengths. A negative code reads the committed page instead.
     """
 
     payload: torch.Tensor
@@ -44,3 +46,4 @@ class BankedConvReplayPayload:
     b: torch.Tensor
     bank: torch.Tensor
     bank_stride: int
+    windows: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None

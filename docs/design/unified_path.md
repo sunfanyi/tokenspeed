@@ -3464,9 +3464,11 @@ state. Query capacity does not shorten the scheduler's reserved write extent.
 
 `--enable-deferred-gdn-state` enables single-round replay for NVIDIA BF16
 K128/V128 chain T4 verify when no history capacity is set. The next verify's
-WY read replays the accepted update. Convolution still
-commits during acceptance. Token and KV frontiers advance normally; pending
-recurrent state is a separate fact, never an artificially shortened frontier.
+WY read replays the accepted update. When the convolution kernel supports
+compact windows, it reads the accepted prefix from the previous bank and
+commits it with the recurrent state. Other kernels still commit the full
+window during acceptance. Token and KV frontiers advance normally while
+state updates are pending.
 
 Eager and graph decode execute the same device metadata operations. Two
 maximum-decode-batch payload banks retain `[k, v, a, b]` across forwards.

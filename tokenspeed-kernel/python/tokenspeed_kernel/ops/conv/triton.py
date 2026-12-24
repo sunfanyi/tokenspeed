@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.conv._triton.causal_conv1d import (
     _causal_conv1d_fwd_kernel,
     _causal_conv1d_tree_update,
     _causal_conv1d_update_kernel,
+    _commit_conv_windows_kernel,
 )
 from tokenspeed_kernel.ops.conv._triton.grouped import dflash2_grouped_conv
 from tokenspeed_kernel.ops.conv._triton.sconv import (
@@ -59,6 +60,7 @@ from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
+    current_platform,
     pdl_enabled,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -70,6 +72,7 @@ __all__ = [
     "_inkling_ring_commit_kernel",
     "_inkling_ring_sconv_decode_kernel",
     "_inkling_ring_sconv_prefill_kernel",
+    "commit_conv_windows",
     "dflash2_grouped_conv",
     "select_decode_config",
     "select_prefill_config",
@@ -510,6 +513,7 @@ def triton_causal_conv1d_prefill_qkv_rows(
     "causal_conv1d_update",
     name="triton_causal_conv1d_update",
     solution="triton",
+    traits={"raw_windows": frozenset({True})},
     signatures=format_signatures("x", "dense", _CONV_DTYPES),
     priority=Priority.PORTABLE,
 )
@@ -741,6 +745,8 @@ def triton_causal_conv1d_update(
     )
     replay_bank = None
     replay_bank_stride = 0
+    windows = previous = lengths = None
+    capacity = 0
     if isinstance(replay_payload, BankedConvReplayPayload):
         replay_bank = replay_payload.bank
         replay_bank_stride = replay_payload.bank_stride
@@ -750,6 +756,37 @@ def triton_causal_conv1d_update(
             or replay_bank.device != x.device
         ):
             raise ValueError("replay bank must be a device int32 scalar")
+        if replay_payload.windows is not None:
+            windows, previous, lengths = replay_payload.windows
+            capacity = lengths.numel()
+            if (
+                width not in (3, 4)
+                or conv_state.shape[2] != width - 1
+                or conv_state.dtype != windows.dtype
+                or windows.dtype != x.dtype
+                or windows.numel() < 2 * capacity * (seqlen + width - 2) * dim
+                or batch > capacity
+                or previous.numel() < batch
+                or lengths.ndim != 1
+                or previous.dtype != torch.int32
+                or lengths.dtype != torch.int32
+                or any(
+                    not t.is_contiguous() or t.device != x.device
+                    for t in replay_payload.windows
+                )
+                or any(
+                    t is not None
+                    for t in (
+                        output_state_indices,
+                        intermediate_conv_window,
+                        num_accepted_tokens,
+                        cache_seqlens,
+                    )
+                )
+            ):
+                raise ValueError(
+                    "invalid deferred convolution window storage or indices"
+                )
         payload = replay_payload.payload
         bank_end = (
             payload.storage_offset()
@@ -815,6 +852,10 @@ def triton_causal_conv1d_update(
         replay_b,
         replay_bank,
         replay_bank_stride,
+        windows,
+        previous,
+        lengths,
+        capacity,
         # Matrix dimensions
         batch,
         dim,
@@ -869,6 +910,52 @@ def triton_causal_conv1d_update(
     if unsqueeze:
         out = out.squeeze(-1)
     return out
+
+
+def commit_conv_windows(
+    scratch: torch.Tensor,
+    conv: torch.Tensor,
+    strides: torch.Tensor,
+    taps: int,
+    pages: torch.Tensor,
+    steps: torch.Tensor,
+    selected: torch.Tensor,
+    *,
+    batch: int,
+    channels: int,
+    tokens: int,
+) -> None:
+    """Commit the accepted convolution windows for both GDN replay banks.
+
+    Args:
+        scratch: Per-layer addresses of the banked raw BF16 inputs.
+        conv: Per-layer addresses of the committed BF16 pages.
+        strides: Per-layer page strides in int32 words.
+        taps: History length in tokens.
+        pages: Destination pages indexed by bank, layer and request row.
+        steps: Accepted lengths indexed by bank and row.
+        selected: Row IDs per bank, followed by the count at column batch.
+        batch: Live rows for acceptance, or bank capacity for a flush.
+        channels: Number of convolution channels.
+        tokens: Verify width.
+    """
+    # The number of selected rows lives on the device. Let one program per SM
+    # drain the selected tiles without synchronizing to size the launch.
+    _commit_conv_windows_kernel[(current_platform().sm_count,)](
+        scratch,
+        conv,
+        strides,
+        pages,
+        steps,
+        selected,
+        batch,
+        steps.shape[1],
+        pages.shape[1],
+        channels,
+        taps,
+        tokens,
+        BLOCK=512,
+    )
 
 
 @triton.jit

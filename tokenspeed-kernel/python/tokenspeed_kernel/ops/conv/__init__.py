@@ -75,6 +75,7 @@ from tokenspeed_kernel.ops.conv.triton import (
     _inkling_ring_commit_kernel,
     _inkling_ring_sconv_decode_kernel,
     _inkling_ring_sconv_prefill_kernel,
+    commit_conv_windows,
     dflash2_grouped_conv,
     select_decode_config,
     select_prefill_config,
@@ -92,8 +93,10 @@ __all__ = [
     "causal_conv1d_fn",
     "causal_conv1d_qkv_fn",
     "causal_conv1d_qkv_l2norm_supported",
+    "causal_conv1d_raw_windows_supported",
     "causal_conv1d_update",
     "causal_conv1d_packed_verify",
+    "commit_conv_windows",
     "dflash2_grouped_conv",
     "inkling_commit_tables",
     "inkling_ring_commit",
@@ -846,6 +849,43 @@ def causal_conv1d_qkv_fn(
         prefill_metadata=prefill_metadata,
         key_dim=key_dim,
         l2norm_head_dim=l2norm_head_dim,
+    )
+
+
+def causal_conv1d_raw_windows_supported(
+    conv_state: torch.Tensor, dtype: torch.dtype
+) -> bool:
+    """Whether the selected chain verify kernel supports compact windows.
+
+    Args:
+        conv_state: Committed convolution pages shaped [pages, channels, taps].
+        dtype: Projection dtype used to select the update kernel.
+
+    Returns:
+        True if the update can reuse verify scratch for both replay banks.
+    """
+    if (
+        conv_state.dtype != dtype
+        or dtype != torch.bfloat16
+        or conv_state.ndim != 3
+        or conv_state.shape[2] not in (2, 3)
+        or conv_state.stride()[1:] != (conv_state.shape[2], 1)
+    ):
+        return False
+    kernel = select_kernel(
+        "conv",
+        "causal_conv1d_update",
+        format_signature(x=dense_tensor_format(dtype)),
+        traits={
+            "width": conv_state.shape[2] + 1,
+            "tree": False,
+            "state_layout": "channel_major",
+        },
+    )
+    return spec_matches_traits(
+        KernelRegistry.get().get_by_name(kernel.name),
+        {"raw_windows": True},
+        require_all_traits=True,
     )
 
 

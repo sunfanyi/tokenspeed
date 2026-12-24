@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_pending_metadata,
     gdn_replay_commit,
 )
+from tokenspeed_kernel.ops.conv import commit_conv_windows
 
 from tokenspeed.runtime.execution.slot_state import (
     pack_slot_rows,
@@ -72,6 +73,7 @@ class GdnPendingState:
         state_row_strides: torch.Tensor,
         rows_aligned: bool,
         group_indices: torch.Tensor,
+        conv_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None = None,
     ):
         layers, tokens, width = payload.shape
         self.capacity = tokens // verify_width
@@ -79,6 +81,7 @@ class GdnPendingState:
         self.geometry = geometry
         self.state_dtype = state_dtype
         self.parameters = parameters
+        self.conv_tables = conv_tables
         self.state_addresses = state_addresses
         self.state_row_strides = state_row_strides
         self.rows_aligned = rows_aligned
@@ -257,6 +260,20 @@ class GdnPendingState:
                 rows_aligned=self.rows_aligned,
                 num_householder=1,
                 decay_lower_bound=None,
+            )
+
+        # Both mask compaction above and select_slots write the same layout:
+        # row IDs per bank followed by the count at index batch.
+        if batch and self.conv_tables is not None:
+            heads, vheads, k, v = self.geometry
+            commit_conv_windows(
+                *self.conv_tables,
+                self.pages,
+                self.steps,
+                self.request_workspaces,
+                batch=batch,
+                channels=2 * heads * k + vheads * v,
+                tokens=self.verify_width,
             )
 
     def materialize(self, slots: torch.Tensor | None) -> None:

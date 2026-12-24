@@ -544,6 +544,10 @@ def test_repeated_steps_reorder_dropout_and_stop(graph, history_capacity, backen
             request_slots,
             execution_slots=[1 if slot == 1 else 2 for slot in request_slots],
         )
+        if history_capacity is None and step == 0:
+            # Request 8 accepts four tokens in place. Its page stays untouched
+            # until the pending window is materialized.
+            original_window = conv(deferred)[6].clone()
         expected = run(regular, slots, frontiers[0], stopped, accepted)
         if tape is None:
             actual = run(deferred, slots, frontiers[1], stopped, accepted)
@@ -556,6 +560,11 @@ def test_repeated_steps_reorder_dropout_and_stop(graph, history_capacity, backen
                 accepted[: len(request_slots)], accepted_path=None
             )
             actual = graphed_output
+        if history_capacity is None and step == 0:
+            assert not torch.equal(conv(regular)[6], original_window)
+            torch.testing.assert_close(
+                conv(deferred)[6], original_window, atol=0, rtol=0
+            )
         if history_capacity is not None and len(request_slots) == 1:
             torch.testing.assert_close(
                 deferred.state[absent_page], old_state, atol=0, rtol=0
@@ -626,6 +635,7 @@ def test_deferred_snapshot_matches_each_request_after_a_page_move():
     actual = deferred.forward()
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=8e-4)
     # Request 2 changed source page. Its old prefix must land on page 6.
+    torch.testing.assert_close(conv(deferred)[6], conv(regular)[6], atol=0, rtol=0)
     torch.testing.assert_close(
         deferred.state[6], regular.state[6], rtol=2e-2, atol=1e-3
     )
@@ -647,6 +657,7 @@ def test_padded_verify_commits_the_live_rotated_state(history_capacity):
     if history_capacity is not None:
         torch.testing.assert_close(deferred.state[5], deferred.state[2], atol=0, rtol=0)
         fold(deferred, (5, 1))
+    torch.testing.assert_close(conv(deferred)[5], conv(regular)[5], atol=0, rtol=0)
     torch.testing.assert_close(
         deferred.state[5], regular.state[5], rtol=2e-2, atol=1e-3
     )
