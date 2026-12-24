@@ -304,6 +304,8 @@ pub struct RequestState {
     pub stream_interval: Option<i64>,
     /// Return each sampled token's logprob.
     pub return_logprob: bool,
+    /// Local vote for the DP sampling collective.
+    pub dp_sampling_mode: i64,
     /// The first prompt position whose logprob it returns, resolved.
     pub logprob_start_len: i64,
     /// Top-k alternatives it returns per position, 0 for none.
@@ -451,6 +453,7 @@ impl RequestState {
             stream,
             stream_interval,
             return_logprob,
+            dp_sampling_mode: 0,
             logprob_start_len: (prompt_len - 1).max(0),
             top_logprobs_num: 0,
             returns_input_logprobs: false,

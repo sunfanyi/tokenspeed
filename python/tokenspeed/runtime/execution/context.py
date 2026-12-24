@@ -178,6 +178,7 @@ class ForwardContext:
     global_bs: list[int] | None = None
     global_num_decodes: list[int] | None = None
     all_decode_or_idle: bool = False
+    dp_sampling_vote: int = 0
     all_extend: bool = False
     # --- query context parallelism ---
     # The rows this rank computes of a sharded extend forward (its zigzag
@@ -196,6 +197,7 @@ class ForwardContext:
     logits_rows_selected: bool = False
 
     # --- logits processor ---
+    dp_sampling_mode: int | None = None
     gather_ids: torch.Tensor | None = None
     # Prompt rows whose next-token logprob this forward returns (SGLang
     # ``logprob_start_len``); None when no extend row asks for any.
@@ -256,6 +258,7 @@ class ForwardContext:
         self.global_num_decodes = metadata.global_num_decodes
         self.prompt_logprob_ranks = metadata.prompt_logprob_ranks
         self.all_decode_or_idle = metadata.all_decode_or_idle
+        self.dp_sampling_vote = metadata.dp_sampling_vote
         self.all_extend = metadata.all_extend
 
 

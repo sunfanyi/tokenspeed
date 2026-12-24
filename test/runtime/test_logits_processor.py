@@ -2358,3 +2358,212 @@ def test_packed_key_argmax_reduces_through_a_prepared_word_max(monkeypatch, redu
 
     ids = VocabParallelArgmax((0, 1), 8)(torch.zeros((2, 4)))
     assert ids.tolist() == ([107, 103] if reduced else [207, 203])
+
+
+def _configure_vocab_dp(model, backend):
+    from tokenspeed.runtime.sampling.dp_sampling_config import (
+        DpSamplingRuntimeLimits,
+        setup_dp_sampling,
+    )
+
+    config = backend.config
+    runtime = setup_dp_sampling(
+        model=model,
+        sampling_backend=backend,
+        requested=False,
+        vocab_top_k=backend.dp_vocab_top_k(),
+        drafter_available=config.max_draft_tokens_per_req > 1,
+        limits=DpSamplingRuntimeLimits(
+            runtime_vocab_size=config.vocab_size,
+            max_num_seqs=config.max_bs * 2,
+            data_parallel_size=2,
+            num_tokens_per_req=config.max_draft_tokens_per_req,
+            configured_min_bs=None,
+            device=config.device,
+        ),
+    )
+    assert runtime.vocab_top_k == backend.dp_top_k_capacity == 64
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a device")
+@pytest.mark.parametrize("rank", [0, 1])
+def test_dp_top_k_exchange(monkeypatch, rank):
+    """Two owners, uneven verify windows, ties across shards and a padded vocabulary."""
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.execution.types import DpForwardMetadata
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
+
+    vocab, width, k = 2045, 1024, 64
+    counts = [4, 8]
+    mapping = Mapping(
+        rank=rank, world_size=2, attn_tp_size=1, attn_dp_size=2, lm_head_tp_size=2
+    )
+    assert mapping.attn.has_dp and mapping.lm_head.has_tp
+    group = mapping.lm_head.tp_group
+    processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=vocab),
+        skip_all_gather=True,
+        tp_rank=rank,
+        tp_size=2,
+        tp_group=group,
+        dp_lm_head_tp=True,
+        attn_tp_size=1,
+    )
+    head = ParallelLMHead(
+        vocab,
+        16,
+        params_dtype=torch.bfloat16,
+        padding_size=64,
+        tp_rank=rank,
+        tp_size=2,
+        tp_group=group,
+    ).to("cuda")
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_packed_verify=False,
+        sampling_stream="batch",
+        logprob_order="torch",
+        max_bs=2,
+        max_draft_tokens_per_req=4,
+        max_req_pool_size=3,
+        vocab_size=vocab,
+        device="cuda",
+        tp_group=(rank,),
+    )
+    model = torch.nn.Module()
+    model.logits_processor, model.lm_head = processor, head
+    sampler = TritonSamplingBackend(cfg)
+    plain = TritonSamplingBackend(replace(cfg, max_draft_tokens_per_req=1))
+    for backend in (sampler, plain):
+        _configure_vocab_dp(model, backend)
+    for vote, mode in ((1, k), (64, k), (65, None)):
+        plain.set_dp_sampling_mode(vote)
+        assert plain.dp_sampling_mode == mode
+        graph = plain.cuda_graph_replay_variant(1)
+        assert graph in plain.cuda_graph_capture_variants(1)
+        plain.set_dp_sampling_mode(0)
+        plain.prepare_capture_variant(bs=1, num_tokens_per_req=1, variant=graph)
+        assert plain.dp_sampling_mode == mode
+    slots = list(range(1, 1 + counts[rank] // 4))
+    params = [
+        SamplingParams(temperature=0.7, top_k=20, top_p=0.9, seed=i) for i in slots
+    ]
+    sampler.prepare_step(slots, slots, params, num_tokens_per_req=4)
+    # A local top-k request does not suffice to switch the exchange.
+    ordinary = sampler.cuda_graph_replay_variant(4)
+    for vote, mode in ((20, k), (64, k), (0, None)):
+        sampler.set_dp_sampling_mode(vote)
+        assert sampler.dp_sampling_mode == mode
+    assert sampler.cuda_graph_replay_variant(4) == ordinary
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=len(slots),
+        num_extends=0,
+        input_num_tokens=counts[rank],
+        output_layout=ForwardOutputLayout(0, 0, len(slots), 4),
+        forward_mode=ForwardMode.DECODE,
+    )
+    ctx.apply_dp_metadata(
+        DpForwardMetadata.from_ranks(
+            global_num_tokens=counts,
+            prompt_logprob_ranks=frozenset(),
+            dp_sampling_vote=20,
+            global_batch_size=[1, 2],
+            global_num_extends=[0, 0],
+            need_idle_forward=False,
+        ),
+        required=mapping.requires_forward_coordination,
+    )
+    sampler.set_dp_sampling_mode(20)
+    variant = sampler.cuda_graph_replay_variant(4)
+    assert variant != ordinary and variant in sampler.cuda_graph_capture_variants(4)
+    sampler.prepare_capture_variant(
+        bs=len(slots), num_tokens_per_req=4, variant=variant
+    )
+    assert sampler.dp_sampling_mode == k
+    sampler.prepare_step(slots, slots, params, num_tokens_per_req=4)
+    n = counts[rank]
+    start = sum(counts[:rank])
+    own = slice(start, start + n)
+    gen = torch.Generator().manual_seed(73)
+    hidden = torch.randn(sum(counts), 16, generator=gen).bfloat16().cuda()
+    weights = torch.randn(2 * width, 16, generator=gen).bfloat16().cuda()
+    weights[width : width + 16] = weights[:16]
+    weights[vocab:] = 1024
+    hidden[0].fill_(1)
+    hidden[-1].zero_()
+    with torch.no_grad():
+        head.weight.copy_(weights[rank * width : (rank + 1) * width])
+    raw = hidden @ weights.T
+    full = raw[own, :vocab].contiguous()
+
+    def expected_pairs(scores, offset):
+        order = torch.argsort(scores.float(), descending=True, stable=True)[:, :k]
+        return torch.cat(
+            (scores.gather(1, order).float(), (order + offset).float()), dim=1
+        )
+
+    def exchange(received, staged, group, *, input_split_sizes, output_split_sizes):
+        assert input_split_sizes == counts and output_split_sizes == [n, n]
+        # Only the missing peer is substituted. Inspect the actual outgoing
+        # payload for every row and return the two owners' rank-major blocks.
+        start = rank * width
+        expected = expected_pairs(raw[:, start : min(start + width, vocab)], start)
+        torch.testing.assert_close(staged, expected, atol=0, rtol=0)
+        blocks = [
+            expected_pairs(full[:, :width], 0),
+            expected_pairs(full[:, width:], width),
+        ]
+        blocks[rank] = staged[own]
+        received.copy_(torch.cat(blocks))
+
+    monkeypatch.setattr(
+        logits_processor_module, "token_all_gather", lambda *args: hidden
+    )
+    monkeypatch.setattr(logits_processor_module, "all_to_all_single", exchange)
+    ctx.dp_sampling_mode = sampler.dp_sampling_mode
+    meta = LogitsMetadata.from_forward_context(ctx)
+    out = processor(None, hidden[own], head, meta)
+    ids, values = out.vocab_candidates
+    ref = expected_pairs(full, 0)
+    torch.testing.assert_close(ids, ref[:, k:].int(), atol=0, rtol=0)
+    torch.testing.assert_close(values, ref[:, :k], atol=0, rtol=0)
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.tensor(slots, device="cuda", dtype=torch.int64),
+        valid_cache_lengths=torch.arange(4, device="cuda", dtype=torch.int32),
+        vocab_size=vocab,
+        device="cuda",
+    )
+    drafts = torch.zeros((len(slots), 4), device="cuda", dtype=torch.int32)
+    # Startup has no request-derived route. Warm the sparse draft-q specialization
+    # and compare its decisions with the fully assembled row.
+    q = DraftTreeQ.zeros(4, 3, 16, 4, "cuda")
+    q.q[slots] = 1 / 16
+    q.q_ids[slots] = ids.view(-1, 4, k)[:, :3, :16]
+    q.slot[slots, 1:] = torch.arange(3, dtype=torch.int32, device="cuda")
+    info.draft_q = q
+    drafts[:, 1:] = q.q_ids[slots, :, 0]
+    sampler.prepare_capture(bs=len(slots), num_tokens_per_req=4)
+    sampler._row_token.fill_(-1)
+    sampler.verify(out, info, drafts, tree=None)
+    row_tokens = sampler._row_token[:n].clone()
+    assert (row_tokens >= 0).all()
+    sampler.set_dp_sampling_mode(0)
+    sampler.prepare_step(slots, slots, params, num_tokens_per_req=4)
+    sampler._row_token.fill_(-1)
+    sampler.verify(
+        logits_processor_module.LogitsProcessorOutput(next_token_logits=full),
+        info,
+        drafts,
+        tree=None,
+    )
+    assert torch.equal(row_tokens, sampler._row_token[:n])

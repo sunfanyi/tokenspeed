@@ -999,6 +999,24 @@ class ModelExecutor:
             model=self.model_runner.model,
             sampling_backend=self.sampling_backend,
             requested=self.config.dp_sampling,
+            vocab_top_k=(
+                self.sampling_backend.dp_vocab_top_k()
+                if current_platform().is_ppu
+                and self._pp_is_last_stage
+                and self.full_vocab_topk is None
+                and not self._samples_from_vocab_shard
+                and config.data_parallel_size > 1
+                and (
+                    self.drafter is None
+                    or (
+                        self.runtime_states.future_draft_q is not None
+                        and not self.drafter.requires_full_target_logits
+                    )
+                )
+                and config.grammar_backend == "none"
+                and not config.prefill_only
+                else None
+            ),
             drafter_available=self.drafter is not None,
             limits=DpSamplingRuntimeLimits(
                 runtime_vocab_size=self.config.vocab_size,
@@ -1009,6 +1027,8 @@ class ModelExecutor:
                 device=self.device,
             ),
         )
+        if self.dp_sampling_runtime_config.vocab_top_k is not None:
+            self._samples_from_vocab_shard = True
         self._last_dp_sampling_route_log: (
             tuple[str, int, bool, int, int, bool, int] | None
         ) = None
@@ -1824,6 +1844,33 @@ class ModelExecutor:
             dtype=self.input_buffers.input_ids_buf.dtype,
             device=self.device,
         )
+        if self.dp_sampling_runtime_config.vocab_top_k is not None:
+            # Warm all reachable sampling modes even for a graph-free worker.
+            backend = self.sampling_backend
+            k = self.dp_sampling_runtime_config.vocab_top_k
+            pairs = processor.dp_topk_candidates(
+                logits.repeat(processor.tp_size, 1),
+                [num_tokens_per_req] * processor.tp_size,
+                k,
+            )
+            info = self._build_sampling_info(bs=1, num_extends=0)
+            info.req_pool_indices = torch.zeros(
+                1, dtype=torch.int64, device=self.device
+            )
+            backend.sample(
+                LogitsProcessorOutput(
+                    next_token_logits=None,
+                    vocab_candidates=(pairs[0][:1], pairs[1][:1]),
+                ),
+                info,
+            )
+            backend.verify(
+                LogitsProcessorOutput(next_token_logits=None, vocab_candidates=pairs),
+                info,
+                candidates,
+                tree=None,
+            )
+            return
         self.sampling_backend.warmup_vocab_shard_sampling(
             processor.sampled_vocab_shard(logits, lm_head),
             candidates,
@@ -2547,6 +2594,8 @@ class ModelExecutor:
             num_extends=ctx.num_extends,
             stream=self.device_module.current_stream(),
         )
+        if ctx.num_extends == 0 and ctx.all_decode_or_idle:
+            ctx.dp_sampling_mode = self.sampling_backend.dp_sampling_mode
         ctx.dspark_context_producer = self.dspark_context_producer
         if self.drafter is None:
             logits_output = self._run_target_forward(ctx)
@@ -2559,6 +2608,9 @@ class ModelExecutor:
                 self.drafter.prepare_target_forward(ctx)
                 logits_output = self._run_target_forward(ctx)
             logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
+        # The target and draft may share weights, but only the target samples
+        # these candidate rows. A drafter can reuse or copy this context.
+        ctx.dp_sampling_mode = None
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not

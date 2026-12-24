@@ -244,6 +244,8 @@ class SamplingBackend(ABC):
     def __init__(self, config: SamplingBackendConfig) -> None:
 
         self.config = config
+        self.dp_top_k_capacity: int | None = None
+        self.dp_sampling_mode: int | None = None
         self._prefill_state: PrefillSamplingState | None = None
         if (
             config.enable_output_cumulative_probs
@@ -529,6 +531,15 @@ class SamplingBackend(ABC):
         """``[bs, N]`` accepted path (root first, ``-1`` past it) of the last
         tree verify, as agreed across TP ranks."""
         return self._accept_index_buf[: bs * num_nodes].view(bs, num_nodes)
+
+    def dp_vocab_top_k(self) -> int | None:
+        """Maximum candidates per DP vocabulary shard, or None for whole rows."""
+        return None
+
+    def set_dp_sampling_mode(self, vote: int) -> None:
+        """Select the same collective on every rank, including idle rounds."""
+        k = self.dp_top_k_capacity
+        self.dp_sampling_mode = k if k is not None and 0 < vote <= k else None
 
     def vocab_shard_top_k(self) -> int | None:
         """Most candidates per row this backend selects from vocabulary shards.

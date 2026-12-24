@@ -36,6 +36,12 @@ from tokenspeed_kernel.ops.communication.triton import (
 )
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
+from tokenspeed_kernel.ops.sampling import (
+    vocab_shard_topk,
+    vocab_shard_topk_supports,
+    vocab_topk_merge,
+    vocab_topk_merge_supports,
+)
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     DistArgmaxState,
     distributed_argmax,
@@ -66,6 +72,7 @@ from tokenspeed.runtime.distributed.comm_manager import (
 from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     all_reduce,
+    all_to_all_single,
     all_to_all_transpose,
     prepare_shard_exchange,
     token_all_gather,
@@ -88,6 +95,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from tokenspeed.runtime.sampling.dp_sampling_config import (
+    DP_CANDIDATES,
     DpSamplingRuntimeConfig,
 )
 from tokenspeed.runtime.sampling.logits_layout import (
@@ -296,6 +304,7 @@ class LogitsMetadata:
     # The forward's per-rank row tables (attention DP), for the LM-head TP
     # group's row counts; see LogitsProcessor._lm_head_tp_row_counts.
     all_decode_or_idle: bool = False
+    dp_sampling_mode: int | None = None
     global_num_tokens: list[int] | None = None
     collective_global_num_tokens: list[int] | None = None
     adaptive_verify_layout: AdaptiveVerifyLayout | None = None
@@ -335,6 +344,7 @@ class LogitsMetadata:
             prompt_logprob_ranks=ctx.prompt_logprob_ranks,
             query_shard=ctx.query_shard,
             all_decode_or_idle=ctx.all_decode_or_idle,
+            dp_sampling_mode=ctx.dp_sampling_mode,
             global_num_tokens=ctx.global_num_tokens,
             collective_global_num_tokens=ctx.collective_global_num_tokens,
             adaptive_verify_layout=ctx.adaptive_verify_layout,
@@ -1154,8 +1164,16 @@ class LogitsProcessor(nn.Module):
 
         # Compute logits for the sampled tokens.
         vocab_shard = None
+        vocab_candidates = None
         next_token_ids = None
-        if self._sampled_shard_start is not None:
+        if logits_metadata.dp_sampling_mode is not None:
+            logits_layout_plan = sampled_logits = None
+            raw, counts, local = self._compute_logits(
+                pruned_states, lm_head, logits_metadata, embedding_bias=None, plan=None
+            )
+            assert counts is not None and local is None
+            vocab_candidates = self.dp_topk_candidates(raw, counts, DP_CANDIDATES)
+        elif self._sampled_shard_start is not None:
             # The sampler selects per shard, or gathers whole rows itself
             # through the same tail as the whole-row path.
             logits_layout_plan = None
@@ -1225,6 +1243,7 @@ class LogitsProcessor(nn.Module):
                 if sampled_logits is not None and sampled_logits.ndim == 3
                 else None
             ),
+            vocab_candidates=vocab_candidates,
             input_token_logprobs=input_token_logprobs,
             input_top_logprobs_val=None if input_top is None else input_top[0],
             input_top_logprobs_idx=None if input_top is None else input_top[1],
@@ -1673,6 +1692,67 @@ class LogitsProcessor(nn.Module):
                     )
         logits = self._project_logits(hidden_states, lm_head, embedding_bias)
         return logits, lm_head_tp_row_counts, local_dp_rows
+
+    def supports_dp_topk(self, lm_head: VocabParallelEmbedding, k: int) -> bool:
+        """One row owner per rank, contiguous vocabulary shards and exact fp32 IDs."""
+        if (
+            not self.dp_lm_head_tp
+            or self._row_replicas != 1
+            or self.do_argmax
+            or self.dp_sampling_enabled
+            or not isinstance(lm_head, VocabParallelEmbedding)
+            or not isinstance(lm_head.quant_method, UnquantizedEmbeddingMethod)
+        ):
+            return False
+        vocab = self.config.vocab_size
+        width = lm_head.num_embeddings_per_partition
+        last = vocab - (self.tp_size - 1) * width
+        dtype = self.sampled_shard_dtype(lm_head)
+        return (
+            lm_head.org_vocab_size == vocab
+            and vocab <= 2**24
+            and last <= width
+            and vocab_shard_topk_supports(dtype, last, k)
+            and vocab_shard_topk_supports(dtype, width, k)
+            and vocab_topk_merge_supports(self.tp_size, k)
+            and width * lm_head.weight.element_size() > 2 * k * 4
+        )
+
+    def dp_topk_candidates(
+        self, logits: torch.Tensor, counts: list[int], k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Send each DP owner just the sorted candidates from each vocabulary shard."""
+        start = self.tp_rank * logits.shape[1]
+        pairs = logits.new_empty((logits.shape[0], 2 * k), dtype=torch.float32)
+        cap, form = self.sampled_shard_softcap()
+        vocab_shard_topk(
+            logits[:, : self.config.vocab_size - start],
+            k,
+            self.logit_scale,
+            start,
+            pairs,
+            softcap=cap,
+            softcap_form=form,
+            vocab_mask=None,
+            values_out=None,
+            halo_out=None,
+        )
+        rows = counts[self.tp_rank]
+        landed = pairs.new_empty((self.tp_size * rows, 2 * k))
+        all_to_all_single(
+            landed,
+            pairs,
+            self.tp_group,
+            input_split_sizes=counts,
+            output_split_sizes=[rows] * self.tp_size,
+        )
+        ids = pairs.new_empty((rows, k), dtype=torch.int32)
+        values = pairs.new_empty((rows, k))
+        if rows:
+            vocab_topk_merge(
+                landed.view(self.tp_size, rows, 2 * k), k, None, ids, values
+            )
+        return ids, values
 
     def _get_dp_greedy_output(
         self,

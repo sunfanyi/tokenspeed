@@ -399,6 +399,7 @@ pub struct PythonDataPlane {
     next_forward: ForwardId,
     cache_events: Option<CacheEvents>,
     replay_retirement: bool,
+    dp_top_k_capacity: i64,
     thread: Option<thread::JoinHandle<()>>,
     completion_thread: Option<thread::JoinHandle<()>>,
 }
@@ -421,6 +422,17 @@ impl PythonDataPlane {
     ) -> Result<Self, String> {
         let resume_timeout =
             resume_watch::resolve_timeout(std::env::var(resume_watch::TIMEOUT_ENV))?;
+        // Read the capability once. Greedy and other whole-row backends
+        // never scan request state to decide a candidate exchange.
+        let dp_top_k_capacity = Python::attach(|py| -> PyResult<i64> {
+            let plane = plane.bind(py);
+            if plane.hasattr("dp_top_k_capacity")? {
+                plane.getattr("dp_top_k_capacity")?.extract()
+            } else {
+                Ok(0)
+            }
+        })
+        .map_err(|err| err.to_string())?;
         // Python polls publish copy observations and Host overflow reports before ACKs.
         let cache_lanes = cache_events.is_none()
             && Python::attach(|py| {
@@ -468,6 +480,7 @@ impl PythonDataPlane {
             shared: shared.clone(),
             signal_poller: signal_poller.clone(),
             next_forward: 0,
+            dp_top_k_capacity,
             cache_events,
             replay_retirement,
             thread: None,
@@ -608,6 +621,10 @@ fn control_payload<T: Wire>(value: &T) -> Result<Bytes, DataPlaneError> {
 
 impl DataPlane for PythonDataPlane {
     type Pending = ForwardId;
+
+    fn dp_top_k_capacity(&self) -> i64 {
+        self.dp_top_k_capacity
+    }
 
     fn admit(&mut self, requests: &[Admission]) -> Result<(), DataPlaneError> {
         let _span = profile::span("DataPlane::admit");
@@ -1210,6 +1227,7 @@ fn run(
                 )
             });
             let ngram = ngram.map(|windows| (windows.tokens, windows.positions));
+            let sampling_vote = dp.as_ref().map_or(0, |dp| dp.dp_sampling_mode);
             let dp = dp.map(|dp| {
                 (
                     dp.num_tokens,
@@ -1220,7 +1238,23 @@ fn run(
                 )
             });
             let history = history.map(|seeds| (seeds.slots, seeds.prefix_lengths, seeds.tokens));
-            let launched = if let Some(retirement_id) = retirement_id {
+            // Keep the DP tuple stable. Only planes advertising a nonzero
+            // candidate capacity can agree on a sharded sampling mode.
+            let launched = if sampling_vote != 0 {
+                plane.call_method1(
+                    "execute",
+                    (
+                        plan,
+                        dp,
+                        ngram,
+                        grammar_advance,
+                        logprobs,
+                        history,
+                        retirement_id,
+                        sampling_vote,
+                    ),
+                )
+            } else if let Some(retirement_id) = retirement_id {
                 plane.call_method1(
                     "execute",
                     (

@@ -27,6 +27,9 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# Agreed by ts-control before each decode. Positive votes are finite K.
+DP_CANDIDATES = 64
+
 
 @dataclasses.dataclass(frozen=True)
 class DpSamplingSupport:
@@ -61,6 +64,8 @@ class DpSamplingRuntimeConfig:
     num_tokens_per_req: int = 1
     topology: DpSamplingTopology | None = None
     device: torch.device | str | None = None
+    # A sharded vocabulary and the batch-DP logits layout are exclusive.
+    vocab_top_k: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -161,6 +166,7 @@ def setup_dp_sampling(
     requested: bool,
     drafter_available: bool,
     limits: DpSamplingRuntimeLimits,
+    vocab_top_k: int | None = None,
 ) -> DpSamplingRuntimeConfig:
     """Resolve, validate and install the batch-DP spec-verify configuration.
 
@@ -176,6 +182,7 @@ def setup_dp_sampling(
         requested: The user's ``--dp-sampling`` choice.
         drafter_available: Whether a speculative drafter is active.
         limits: Static runtime bounds (vocab size, batch limits, device).
+        vocab_top_k: Candidate capacity for sampling across attention DP owners.
 
     Returns:
         The resolved runtime config (``enabled=False`` when unsupported).
@@ -215,8 +222,25 @@ def setup_dp_sampling(
         topology=topology,
         limits=limits,
     )
+    if (
+        not requested
+        and vocab_top_k is not None
+        and topology.tp_group_set
+        and processor.supports_dp_topk(model.lm_head, vocab_top_k)
+    ):
+        runtime = dataclasses.replace(
+            runtime,
+            enabled=True,
+            vocab_top_k=vocab_top_k,
+            vocab_size=limits.runtime_vocab_size,
+        )
     if runtime.enabled:
         sampling_backend.configure_dp_sampling(runtime)
+        if runtime.vocab_top_k is not None:
+            logger.info(
+                f"Distributed decode sampling with up to {runtime.vocab_top_k} candidates per shard"
+            )
+            return runtime
         processor.configure_dp_logits_layout(runtime)
     logger.info(
         f"Batch-DP spec-verify: requested={support.requested!s}, infra_supports="

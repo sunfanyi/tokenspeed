@@ -78,6 +78,10 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.sampling.dp_sampling_config import (
+    DP_CANDIDATES,
+    DpSamplingRuntimeConfig,
+)
 from tokenspeed.runtime.sampling.sampling_batch_info import (
     DRAFT_REJECT_THRESHOLD,
     SamplingBatchInfo,
@@ -107,7 +111,7 @@ _COMPACT_GUMBEL_VOCAB_MAX = 32768
 _TOP_K_TOP_P_SMALL_BLOCK_SIZE = 1024
 _TOP_K_TOP_P_PAD = 128
 # The candidate count of a batch whose finite top_k all fit in it.
-_TOP_K_TOP_P_SMALL_PAD = 64
+_TOP_K_TOP_P_SMALL_PAD = DP_CANDIDATES
 _TOP_P_PARALLEL_SAMPLE_BLOCK_SIZE = 1024
 _TOP_P_PARALLEL_SAMPLE_ATTEMPTS = 3
 
@@ -124,6 +128,7 @@ _POOL_TARGET_ROUTES = (
 )
 CUDA_GRAPH_VARIANT_TRITON_NO_FILTER = "triton_no_filter"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K = "triton_top_k"
+CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K = "triton_dp_top_k"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P = "triton_top_k_top_p"
 CUDA_GRAPH_VARIANT_TRITON_TOP_P = "triton_top_p"
 CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER = "triton_verify_no_filter"
@@ -131,6 +136,7 @@ CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER = "triton_verify_no_filter"
 _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES = {
     CUDA_GRAPH_VARIANT_TRITON_NO_FILTER: _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
     CUDA_GRAPH_VARIANT_TRITON_TOP_K: _SAMPLE_ROUTE_GUMBEL_TOP_K,
+    CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K: _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P,
     CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P: _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P,
     CUDA_GRAPH_VARIANT_TRITON_TOP_P: _SAMPLE_ROUTE_GUMBEL_TOP_P,
     CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER: _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
@@ -366,6 +372,24 @@ class TritonSamplingBackend(SamplingBackend):
         self._vocab_shard_values = torch.empty(
             (rows * k,), dtype=torch.float32, device=config.device
         )
+
+    def dp_vocab_top_k(self) -> int | None:
+        if (
+            self.config.enable_output_logprobs
+            or self.config.enable_output_cumulative_probs
+            or self.config.enable_nan_detection
+            or self._block_verify
+            or self.config.draft_tree
+            or self.config.enable_packed_verify
+        ):
+            return None
+        return _TOP_K_TOP_P_SMALL_PAD
+
+    def configure_dp_sampling(self, runtime: DpSamplingRuntimeConfig) -> None:
+        if not runtime.enabled or runtime.vocab_top_k is None:
+            return
+        assert runtime.topology is not None
+        self.dp_top_k_capacity = runtime.vocab_top_k
 
     def vocab_shard_top_k(self) -> int | None:
         return self._vocab_shard_top_k
@@ -840,6 +864,7 @@ class TritonSamplingBackend(SamplingBackend):
         )
 
     def prepare_capture(self, bs: int, num_tokens_per_req: int = 1) -> None:
+        self.dp_sampling_mode = None
         self._sample_route = _SAMPLE_ROUTE_GUMBEL_GENERIC
         self._top_k_top_p_pad = _TOP_K_TOP_P_PAD
         SamplingBackend.prepare_capture(
@@ -854,6 +879,8 @@ class TritonSamplingBackend(SamplingBackend):
             CUDA_GRAPH_VARIANT_TRITON_TOP_K,
             CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P,
         )
+        if self.dp_top_k_capacity is not None:
+            variants = (*variants, CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K)
         if num_tokens_per_req <= 1:
             return variants
         return (*variants, CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER)
@@ -864,6 +891,11 @@ class TritonSamplingBackend(SamplingBackend):
         num_tokens_per_req: int,
         variant: str,
     ) -> None:
+        self.dp_sampling_mode = (
+            self.dp_top_k_capacity
+            if variant == CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K
+            else None
+        )
         sample_route = _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES.get(variant)
         if sample_route is not None:
             self._sample_route = sample_route
@@ -884,6 +916,8 @@ class TritonSamplingBackend(SamplingBackend):
         raise ValueError(f"Unsupported CUDA graph variant: {variant}")
 
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
+        if self.dp_sampling_mode is not None:
+            return CUDA_GRAPH_VARIANT_TRITON_DP_TOP_K
         if self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER:
             if num_tokens_per_req > 1:
                 return CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER
@@ -901,7 +935,10 @@ class TritonSamplingBackend(SamplingBackend):
         logits_output: LogitsProcessorOutput,
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._selects_from_vocab_shard(logits_output):
+        if (
+            logits_output.vocab_candidates is not None
+            or self._selects_from_vocab_shard(logits_output)
+        ):
             return self._sample_from_vocab_shard(logits_output, sampling_info)
         logits = nan_guard_logits(
             self._whole_logits(logits_output), self.config.enable_nan_detection
@@ -1010,11 +1047,15 @@ class TritonSamplingBackend(SamplingBackend):
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``sample`` of the top-k routes on vocab-sharded logits."""
-        shard = logits_output.vocab_shard
-        assert shard is not None
-        ids, values, logprob_values = self._vocab_shard_candidates(
-            shard, sampling_info.vocab_mask
-        )
+        if logits_output.vocab_candidates is not None:
+            ids, values = logits_output.vocab_candidates
+            logprob_values = None
+        else:
+            shard = logits_output.vocab_shard
+            assert shard is not None
+            ids, values, logprob_values = self._vocab_shard_candidates(
+                shard, sampling_info.vocab_mask
+            )
         offsets_pool = self._prepare_sampling_offsets(sampling_info)
         bs = ids.shape[0]
         req_pool_indices = self._req_pool_indices_for_kernels(
@@ -1513,6 +1554,7 @@ class TritonSamplingBackend(SamplingBackend):
         expand_sparse = (
             tree is None
             and sampling_info.draft_q is not None
+            and logits_output.vocab_candidates is None
             and self._sample_route not in _POOL_TARGET_ROUTES
         )
         dense_chain = (
@@ -1523,7 +1565,9 @@ class TritonSamplingBackend(SamplingBackend):
             and num_tokens_per_req > 1
         )
         logits = selected = logprob_values = None
-        if self._selects_from_vocab_shard(logits_output) and not (
+        if logits_output.vocab_candidates is not None:
+            selected = logits_output.vocab_candidates
+        elif self._selects_from_vocab_shard(logits_output) and not (
             block or dense_tree or dense_chain or expand_sparse
         ):
             # The top-k routes read each row's presorted best candidates only;

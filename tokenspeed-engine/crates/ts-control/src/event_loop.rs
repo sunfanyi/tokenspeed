@@ -322,6 +322,11 @@ pub trait DataPlane {
     /// A submitted forward, resolved by [`DataPlane::complete`].
     type Pending;
 
+    /// Maximum candidate count for this sampler. Zero keeps the normal LM head.
+    fn dp_top_k_capacity(&self) -> i64 {
+        0
+    }
+
     /// Register requests before their first forward.
     fn admit(&mut self, requests: &[Admission]) -> Result<(), DataPlaneError>;
 
@@ -534,6 +539,8 @@ pub struct DpRound {
     /// This rank has no batch while another has: it runs an idle forward so
     /// the model's collectives see every rank.
     pub idle_forward: bool,
+    /// Agreed vocabulary exchange for this decode round. Zero requests full rows.
+    pub dp_sampling_mode: i64,
 }
 
 /// The ranks a loop agrees with every round.
@@ -4780,6 +4787,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         let _span = profile::span("EventLoop::dp_round");
+        // The LM-head transpose spans replicas. Let the existing round
+        // agreement select its payload, never a rank-local sampling route.
+        let capacity = self.data_plane.dp_top_k_capacity();
+        let local_mode = forward
+            .filter(|_| capacity > 0 && batch_size > 0 && num_extends == 0)
+            .map(|batch| {
+                let limits = batch.request_ids.iter().map(|rid| {
+                    self.outputs
+                        .state(rid)
+                        .map_or(0, |state| state.dp_sampling_mode)
+                });
+                agree_sampling_mode(limits, capacity)
+            })
+            .unwrap_or(0);
         let row = [
             num_tokens,
             batch_size,
@@ -4788,6 +4809,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(wants_prefill),
             i64::from(has_decode_work),
             i64::from(has_prompt_rows),
+            local_mode,
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -4826,6 +4848,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .filter_map(|(&rank, row)| (row[6] != 0).then_some(rank))
                 .collect(),
             idle_forward: num_tokens == 0 && any_work,
+            dp_sampling_mode: agree_sampling_mode(rows.iter().map(|row| row[7]), capacity),
         }))
     }
 
@@ -5614,6 +5637,19 @@ fn check_host_sleep_flags(
     Ok(())
 }
 
+/// Reduce requests and then ranks with the same associative rule. Zero
+/// (idle, extend or unsupported) forces the whole group onto full rows.
+fn agree_sampling_mode(votes: impl Iterator<Item = i64>, capacity: i64) -> i64 {
+    let mut mode = 0;
+    for vote in votes {
+        if !(1..=capacity).contains(&vote) {
+            return 0;
+        }
+        mode = mode.max(vote);
+    }
+    mode
+}
+
 fn prefix_hit_delta(
     previous: &mut ts_scheduler::PrefixHitView,
     hits: ts_scheduler::PrefixHitView,
@@ -5651,6 +5687,16 @@ mod tests {
         assert!(err.to_string().contains("coordinated transitions"), "{err}");
         check_host_sleep_flags(2, 0, 0, 0).unwrap();
         check_host_sleep_flags(2, 2, 2, 2).unwrap();
+    }
+
+    #[test]
+    fn sampling_mode_agrees_across_requests_and_ranks() {
+        let batch = |ks: &[i64]| agree_sampling_mode(ks.iter().copied(), 64);
+        assert_eq!(batch(&[batch(&[1, 20]), batch(&[64, 6])]), 64);
+        for limits in [&[][..], &[0], &[65, 2]] {
+            assert_eq!(batch(&[20, batch(limits), 1]), 0);
+        }
+        assert_eq!(agree_sampling_mode([1].into_iter(), 0), 0);
     }
 
     #[test]

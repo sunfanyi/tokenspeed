@@ -1675,6 +1675,13 @@ class ForwardStepRunner:
         tokens' logprobs and cumulative probabilities (None when not enabled)
         share the tokens' rows on both paths.
         """
+        # Also reset the previous route on idle replays, which have no prepare_step.
+        if (
+            self.dp_size > 1
+            and self.sampling_backend is not None
+            and self.sampling_backend.dp_top_k_capacity is not None
+        ):
+            self.sampling_backend.set_dp_sampling_mode(ctx.dp_sampling_vote)
         use_graph = self._can_use_graph(bs, ctx)
         captured = None
         padded_bs = self._padded_bs(bs, ctx) if use_graph else bs

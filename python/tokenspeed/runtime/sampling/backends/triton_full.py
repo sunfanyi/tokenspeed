@@ -82,6 +82,10 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
     supports_packed_verify = False
     supports_tree_verify = False
 
+    def dp_vocab_top_k(self) -> int | None:
+        # Penalties and bias need the owning rank's whole vocabulary.
+        return None
+
     def reads_sparse_draft_q(self) -> bool:
         # Full verification uses dense q after applying the target processors.
         return False

@@ -51,6 +51,7 @@ class DpForwardMetadata:
     all_extend: bool
     need_idle_forward: bool
     prompt_logprob_ranks: frozenset[int]
+    dp_sampling_vote: int = 0
 
     @classmethod
     def from_ranks(
@@ -61,6 +62,7 @@ class DpForwardMetadata:
         global_num_extends: list[int],
         need_idle_forward: bool,
         prompt_logprob_ranks: frozenset[int],
+        dp_sampling_vote: int = 0,
     ) -> DpForwardMetadata:
         """The metadata from every rank's batch, in rank order.
 
@@ -71,6 +73,7 @@ class DpForwardMetadata:
             global_num_extends: Prefill rows in each rank's batch.
             need_idle_forward: This rank has no batch while another has one.
             prompt_logprob_ranks: World ranks scoring prompt rows this round.
+            dp_sampling_vote: Agreed finite top-k or zero for full rows.
         """
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
@@ -98,6 +101,7 @@ class DpForwardMetadata:
             ),
             need_idle_forward=need_idle_forward,
             prompt_logprob_ranks=prompt_logprob_ranks,
+            dp_sampling_vote=dp_sampling_vote,
         )
 
 

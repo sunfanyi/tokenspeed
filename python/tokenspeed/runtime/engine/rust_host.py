@@ -975,6 +975,10 @@ class HostDataPlane:
         if self._signal_emitter is not None:
             self._signal_emitter.check_device_health()
 
+    @property
+    def dp_top_k_capacity(self) -> int:
+        return self._device.dp_top_k_capacity
+
     @staticmethod
     def control_thread_guard() -> AbstractContextManager:
         """What the host's control thread runs under while it serves: device
@@ -1087,6 +1091,7 @@ class HostDataPlane:
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
         history: tuple[list[int], list[int], list[list[int]]] | None,
         retirement_id: int | None = None,
+        dp_sampling_vote: int = 0,
     ) -> _Dispatched | None:
         """Run one round's plan; the forward to complete later, if one ran.
 
@@ -1108,6 +1113,8 @@ class HostDataPlane:
                 slots, prefix lengths and tokens); None when no row needs
                 one.
             retirement_id: The host's fence for snapshots and scheduler aborts.
+            dp_sampling_vote: The agreed sharded sampling mode. Hosts without
+                a vote use full vocabulary rows.
         """
         dp_metadata = None
         idle_forward = False
@@ -1119,6 +1126,7 @@ class HostDataPlane:
                 global_num_extends=num_extends,
                 prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=idle_forward,
+                dp_sampling_vote=dp_sampling_vote,
             )
         forward_ops = plan.forward
         planned = None

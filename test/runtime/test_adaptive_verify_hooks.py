@@ -614,6 +614,7 @@ def test_forward_step_joins_overlapped_selection_inside_its_scope():
         raise _Stop
 
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.dp_size = 1
     runner.max_tokens_per_req = 8
     runner._can_use_graph = lambda bs, ctx: True
     runner._padded_bs = lambda bs, ctx: bs

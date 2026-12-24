@@ -78,6 +78,7 @@ def _runner(
     commits = {"recurrent": [], "ple": [], "qsa": []}
     wrapper = object.__new__(ForwardStepRunner)
     wrapper.moe_source_rows = ()
+    wrapper.dp_size = 1
     wrapper.dp_local_graph = False
     wrapper.runtime_states = None
     wrapper.config = SimpleNamespace(
@@ -628,7 +629,6 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
     runner.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     runner._capture_barrier = lambda: None
     runner.deepep_adapter = forward_step.DeepEPCudaGraphRunnerAdapter()
-    runner.dp_size = 1
     runner.vocab_size = 32
     runner.grammar_backend = "none"
     runner.capturable_grammar = runner.eager_grammar_buffers = None

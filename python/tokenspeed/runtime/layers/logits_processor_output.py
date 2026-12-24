@@ -53,6 +53,8 @@ class LogitsProcessorOutput:
     # True vocabulary width when ``next_token_logits`` is a zero-copy 3-D
     # untransposed view ``[rows, tp_size, vocab_shard]`` from all-to-all.
     untransposed_vocab_size: int | None = None
+    # Cross-DP decode: global token IDs and scores, sorted for the local rows.
+    vocab_candidates: tuple[torch.Tensor, torch.Tensor] | None = None
 
     ## Part 2: Sampling output metadata.
     # Selected-token logprobs written by the active SamplingBackend. shape: [#seq]

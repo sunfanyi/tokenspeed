@@ -906,6 +906,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
     # MegaMoE's (live, padded) request counts, (1, 1) outside a padded replay.
     live_requests = torch.ones(2, dtype=torch.int32)
     runner = SimpleNamespace(
+        dp_size=1,
         _can_use_graph=lambda *args: True,
         _padded_bs=lambda *args: padded_bs,
         _prepare_request_token_history_graph_inputs=lambda **kwargs: None,

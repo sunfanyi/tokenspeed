@@ -408,3 +408,41 @@ def test_dp_sampling_slices_graph_effective_hidden_states_before_lm_head():
         [hidden_states[24:30].sum(dim=1), torch.zeros(6, dtype=torch.float32)]
     )
     assert torch.equal(logits[:, 0], expected_rows)
+
+
+def test_flashinfer_preserves_dp_configuration_contract():
+    """Use the actual FlashInfer configuration path without loading device kernels."""
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.dp_sampling_config import setup_dp_sampling
+
+    backend = FlashInferSamplingBackend.__new__(FlashInferSamplingBackend)
+    backend.config = SimpleNamespace(
+        tp_group=(0, 1), max_bs=8, max_draft_tokens_per_req=4
+    )
+    backend._init_dp_sampling(backend.config)
+    backend._predict_local_buf = None
+    model = SimpleNamespace(
+        logits_processor=LogitsProcessor(
+            SimpleNamespace(vocab_size=128, model_type="unit_test"),
+            tp_rank=1,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=1,
+            dp_lm_head_tp=False,
+        ),
+        lm_head=SimpleNamespace(num_embeddings_per_partition=64),
+    )
+    assert backend.dp_vocab_top_k() is None
+    runtime = setup_dp_sampling(
+        model=model,
+        sampling_backend=backend,
+        requested=True,
+        drafter_available=True,
+        vocab_top_k=backend.dp_vocab_top_k(),
+        limits=DpSamplingRuntimeLimits(128, 8, 1, 4, None, "cpu"),
+    )
+    assert runtime.enabled and runtime.vocab_top_k is None
+    assert model.logits_processor.dp_sampling_enabled
+    assert backend._dp_rank == 1 and backend._dp_comm_vocab_size == 128

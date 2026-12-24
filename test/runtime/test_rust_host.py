@@ -1679,6 +1679,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
     assert plane.complete(pending)[0] == [100]
     (metadata,) = executor.dp_metadata
     assert not metadata.prompt_logprob_ranks
+    assert metadata.dp_sampling_vote == 0
     assert metadata.global_num_tokens == [3, 0]
     assert metadata.global_forward_mode == [
         int(ForwardMode.EXTEND),

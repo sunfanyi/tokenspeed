@@ -590,6 +590,12 @@ class DeviceHandle:
             metrics.bind(key)
         self._decode_graph_metrics = metrics
 
+    @property
+    def dp_top_k_capacity(self) -> int:
+        """Return zero when the sampler requires whole rows under attention DP."""
+        sampler = self._executor.sampling_backend
+        return (sampler.dp_top_k_capacity or 0) if sampler is not None else 0
+
     def bind_device_thread(self) -> None:
         """Bind the calling thread to this rank's device. Called once per
         host worker thread before its first device or event operation."""
