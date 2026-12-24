@@ -232,38 +232,35 @@ def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
     assert_warmup_covers(kernels, lambda: warm(32), check, (1, 4, 33, 64, 65))
 
 
-@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
-@pytest.mark.parametrize("seed", [41, 83, 901])
-def test_native_hc_up_graph_replay(hidden, rank, seed):
-    """The native up tile preserves gates and reads new inputs on replay."""
-    torch.manual_seed(seed)
+@pytest.mark.parametrize("hidden,rank,wide_rows", [(2048, 256, 1024), (2560, 320, 512)])
+def test_native_hc_up_graph_replay(hidden, rank, wide_rows):
+    """Check gate rounding and partial-tile stores across up-projection schedules."""
+    torch.manual_seed(42)
     opts = dict(device="cuda", dtype=torch.bfloat16)
-    activated = torch.randn((129, rank), **opts)
-    normalized = torch.randn((129, 4 * hidden), **opts)
     up = torch.randn((4 * hidden, rank), **opts) / rank**0.5
     native = load_fused_hc()
-    # Both layouts use native up/mix across the small- and large-tile boundaries.
-    row_counts = (2, 3, 4, 6, 8, 12, 16, 17, 24, 25, 31, 32, 33, 63, 64, 65, 128, 129)
+    # Small grids, two row blocks, wide channel tiles and paired row tiles.
+    row_counts = (2, 32, 33, 64, 65, 128, 129, 256, 257)
+    row_counts += (wide_rows - 1, wide_rows, wide_rows + 1, 1535, 1536, 1537)
     for rows in row_counts:
-        output = torch.empty((rows, hidden), **opts)
+        activated = torch.randn((rows, rank), **opts)
+        normalized = torch.randn((rows, 4 * hidden), **opts)
+        storage = torch.full((rows + 128, hidden), torch.inf, **opts)
+        output = storage[:rows]
         expected = torch.empty_like(output)
-
-        def reference():
-            gates = torch.nn.functional.linear(activated[:rows], up)
-            native.hc_mix_gates(gates, normalized[:rows], expected)
-
-        native.fused_hc_up(activated[:rows], normalized[:rows], up, output)
-        reference()
-        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+        native.fused_hc_up(activated, normalized, up, output)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            native.fused_hc_up(activated[:rows], normalized[:rows], up, output)
+            native.fused_hc_up(activated, normalized, up, output)
         for _ in range(2):
             activated.normal_()
             normalized.normal_()
+            up.normal_(std=rank**-0.5)
             graph.replay()
-            reference()
-            torch.testing.assert_close(output, expected, atol=0, rtol=0)
+            gates = torch.nn.functional.linear(activated, up)
+            native.hc_mix_gates(gates, normalized, expected)
+            assert torch.equal(output.view(torch.int16), expected.view(torch.int16))
+            assert torch.isposinf(storage[rows:]).all()
 
 
 @pytest.mark.parametrize("width,lowrank", [(260, 256), (320, 320), (324, 320)])
