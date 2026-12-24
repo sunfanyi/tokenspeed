@@ -25,3 +25,6 @@ and computes the gate again. Once a row spans several such programs and the
 column grid would fill the GPU several times over, one program covers the row:
 the gate is computed once per token. Each column's arithmetic is the same in
 both layouts, so the output is bitwise identical across the switch.
+
+On PPU, `rmsnorm_gated_sigmoid` distributes wide tiles across more warps
+while keeping each head's reduction and gate independent.

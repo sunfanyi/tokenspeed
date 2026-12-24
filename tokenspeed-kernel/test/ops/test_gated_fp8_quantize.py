@@ -126,23 +126,26 @@ def test_gated_fp8_cuda_graph_uses_updated_inputs(normalize):
 
 
 @pytest.mark.skipif(
-    not current_platform().is_amd, reason="row-tiled launch is AMD-only"
+    not (current_platform().is_amd or current_platform().is_ppu),
+    reason="alternate gated norm launches require AMD or PPU",
 )
 @pytest.mark.parametrize(
     "rows,heads,head_dim,strided",
-    [
-        (1, 12, 128, False),
-        (8192, 12, 128, True),
-        (33, 3, 64, False),
-        (257, 3, 256, True),
-        (5, 16, 256, True),
-        (11, 24, 64, False),
-        (9, 1, 128, True),
-    ],
+    (
+        [(5, 16, 256, True), (64, 128, 64, True), (65, 48, 128, False)]
+        if current_platform().is_ppu
+        else [
+            (1, 12, 128, False),
+            (8192, 12, 128, True),
+            (33, 3, 64, False),
+            (257, 3, 256, True),
+            (5, 16, 256, True),
+            (11, 24, 64, False),
+            (9, 1, 128, True),
+        ]
+    ),
 )
-def test_rmsnorm_gated_sigmoid_rows_match_per_token_kernel(
-    rows, heads, head_dim, strided
-):
+def test_rmsnorm_gated_sigmoid_matches_four_warp_kernel(rows, heads, head_dim, strided):
     torch.manual_seed(rows * heads)
     width = heads * head_dim
     x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)

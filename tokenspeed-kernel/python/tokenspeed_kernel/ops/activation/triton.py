@@ -1541,8 +1541,9 @@ def rmsnorm_gated_sigmoid(
     out = torch.empty_like(x)
     pdl_kwargs = {"launch_pdl": True} if enable_pdl else {}
     block_h = triton.next_power_of_2(num_heads)
+    platform = current_platform()
     # Below four padded heads the per-token kernel splits a head across waves.
-    if current_platform().is_amd and block_h >= 4:
+    if platform.is_amd and block_h >= 4:
         total_rows = x.shape[0] * num_heads
         _rmsnorm_gated_rows_kernel[(triton.cdiv(total_rows, block_h // 4),)](
             x,
@@ -1560,6 +1561,8 @@ def rmsnorm_gated_sigmoid(
             **pdl_kwargs,
         )
         return out
+    # Spread wide head tiles over more warps to reduce register pressure.
+    wide_tile = block_h * head_dim >= 4096
     _rmsnorm_gated_kernel[(x.shape[0],)](
         x,
         gate,
@@ -1571,7 +1574,7 @@ def rmsnorm_gated_sigmoid(
         head_dim=head_dim,
         BLOCK_H=block_h,
         ENABLE_PDL=enable_pdl,
-        num_warps=4,
+        num_warps=8 if platform.is_ppu and wide_tile else 4,
         **pdl_kwargs,
     )
     return out
