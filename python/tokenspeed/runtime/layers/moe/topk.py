@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.moe import torch_softmax_bias_topk as torch_router_to
 from tokenspeed_kernel.ops.moe._triton.inkling_topk import inkling_topk
 from tokenspeed_kernel.ops.moe._triton.minimax_topk import minimax_biased_grouped_topk
 from tokenspeed_kernel.thirdparty.cuda import routing_flash as cuda_routing_flash
+from tokenspeed_kernel.workspace import persistent_workspace_region, retain_for_capture
 
 from tokenspeed.runtime.moe.dispatch_algorithm import STATIC_EP_DISPATCH_ALGORITHMS
 from tokenspeed.runtime.moe.expert_load_rows import LayerExpertLoad
@@ -451,34 +452,57 @@ class TopKOutput(Protocol):
 
 
 _SIMULATED_ROUTING_MIN_ROWS = 16384
-_simulated_logits: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+_simulated_logits: dict[
+    tuple[torch.device, torch.dtype, int, int, bool], torch.Tensor
+] = {}
 
 
-def simulated_router_logits(router_logits: torch.Tensor) -> torch.Tensor:
+def simulated_router_logits(
+    router_logits: torch.Tensor, *, rank: int = 0, topk_config: TopKConfig | None = None
+) -> torch.Tensor:
     """Return logits that send each token to a fixed random set of experts.
 
-    Row ``i`` of a seeded uniform table stands in for token ``i``, so every
+    Ranks routing the same rows share a seed, while independent row shards
+    get separate tables. Row ``i`` stands in for token ``i``, so every
     layer and step routes batch slot ``i`` the same way while a batch spreads
     over experts. The rows are a view, adding no launches to captured graphs;
     the table grows only outside capture, and the first forward is eager.
     """
     tokens, experts = router_logits.shape
-    key = (router_logits.device, router_logits.dtype, experts)
+    # For plain softmax, shifting logits leaves the probabilities unchanged
+    # before BF16 rounding and reduces ties near the maximum.
+    shift = (
+        router_logits.dtype == torch.bfloat16
+        and topk_config is not None
+        and topk_config.correction_bias is None
+        and topk_config.custom_routing_function is None
+        and not topk_config.use_grouped_topk
+    )
+    key = (router_logits.device, router_logits.dtype, experts, rank, shift)
     table = _simulated_logits.get(key)
+    capturing = router_logits.is_cuda and torch.cuda.is_current_stream_capturing()
     if table is None or table.shape[0] < tokens:
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        if capturing:
             raise RuntimeError(
                 f"simulated routing table has no rows for {tokens} tokens "
                 "during graph capture"
             )
-        generator = torch.Generator(device=router_logits.device).manual_seed(0)
-        table = torch.rand(
-            max(tokens, _SIMULATED_ROUTING_MIN_ROWS),
-            experts,
-            generator=generator,
-            device=router_logits.device,
-        ).to(router_logits.dtype)
+        generator = torch.Generator(device=router_logits.device).manual_seed(rank)
+        with persistent_workspace_region():
+            values = torch.rand(
+                max(tokens, _SIMULATED_ROUTING_MIN_ROWS),
+                experts,
+                dtype=torch.float32,
+                generator=generator,
+                device=router_logits.device,
+            )
+            if shift:
+                values.sub_(1)
+            table = values.to(router_logits.dtype)
         _simulated_logits[key] = table
+    if capturing:
+        # A later eager batch can replace the table while this graph still uses it.
+        retain_for_capture(table)
     return table[:tokens]
 
 
@@ -504,6 +528,7 @@ class TopK(torch.nn.Module):
         num_sink_experts: int = 0,
         sink_global_scale: torch.Tensor | None = None,
         router_bias_space: RouterBiasSpace,
+        simulation_rank: int = 0,
     ):
         super().__init__()
 
@@ -560,6 +585,7 @@ class TopK(torch.nn.Module):
                 f"got {routing_simulation!r}"
             )
         self.simulate_routing = routing_simulation == "uniform"
+        self.simulation_rank = simulation_rank
 
     def forward(
         self,
@@ -577,9 +603,13 @@ class TopK(torch.nn.Module):
         if self.simulate_routing:
             # Simulated logits replace the real ones, whole or in slices.
             router_logits = simulated_router_logits(
-                router_logits.partials[0]
-                if isinstance(router_logits, RouterLogitPartials)
-                else router_logits
+                (
+                    router_logits.partials[0]
+                    if isinstance(router_logits, RouterLogitPartials)
+                    else router_logits
+                ),
+                rank=self.simulation_rank,
+                topk_config=self.topk_config,
             )
 
         if output_format == TopKOutputFormat.BYPASSED:

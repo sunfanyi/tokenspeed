@@ -308,12 +308,15 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 else None
             ),
         )
+        local_rows = self.use_deepep or self.use_mega_moe
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             renormalize=config.norm_topk_prob,
             use_grouped_topk=False,
             output_format=self.experts.topk_output_format,
             router_bias_space="score",
+            # Ranks computing partial sums must route each gathered row identically.
+            simulation_rank=mapping.rank if local_rows else mapping.moe.dp_rank,
         )
         if getattr(config, "shared_expert_intermediate_size", 0) > 0:
             self.shared_expert = Qwen3_5MoeMLP(
@@ -331,7 +334,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 # tokens. It also lifts the dense-TP ceiling that a small
                 # shared_expert_intermediate_size imposes under block-quantized
                 # FP8 (a shard must stay >= the quantization block).
-                replicate_weights=self.use_deepep or self.use_mega_moe,
+                replicate_weights=local_rows,
                 parallelism="moe_shared",
             )
             self.shared_expert_gate = torch.nn.Linear(config.hidden_size, 1, bias=False)

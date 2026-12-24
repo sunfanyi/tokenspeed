@@ -991,6 +991,36 @@ def test_fused_nvfp4_routing_survives_repeated_memory_release():
 
 
 @torch.inference_mode()
+def _check_uniform_routing_on_cuda():
+    from tokenspeed_kernel.workspace import register_workspace_region
+
+    from tokenspeed.runtime.layers.moe.topk import (
+        _SIMULATED_ROUTING_MIN_ROWS,
+        simulated_router_logits,
+    )
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(lambda: saver.named_region("workspace"))
+    with saver.named_region("executor_inputs"):
+        logits = torch.empty(
+            _SIMULATED_ROUTING_MIN_ROWS + 1, 16, device="cuda", dtype=torch.bfloat16
+        )
+    for n in (8, len(logits)):
+        table = simulated_router_logits(logits[:n], rank=1)
+        expected = table.cpu()
+        _check_weights_release_and_resume(saver, [(table, table.data_ptr(), expected)])
+        assert torch.equal(simulated_router_logits(logits[:n], rank=1).cpu(), expected)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_uniform_routing_survives_growth_and_release():
+    _run_with_cuda_memory_saver(_check_uniform_routing_on_cuda)
+
+
+@torch.inference_mode()
 def _check_draft_projections():
     from test.runtime.test_qwen4_exp import _draft_projections
 

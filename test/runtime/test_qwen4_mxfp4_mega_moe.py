@@ -46,6 +46,54 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 @pytest.mark.parametrize(
+    "backend,all2all,moe_tp,replicated",
+    [
+        (MoeBackend.MEGA_MOE, All2AllBackend.NONE, 1, False),
+        (MoeBackend.AUTO, All2AllBackend.DEEPEP, 1, False),
+        (MoeBackend.AUTO, All2AllBackend.NONE, 1, True),
+        (MoeBackend.AUTO, All2AllBackend.NONE, 2, True),
+    ],
+)
+def test_uniform_routing_shares_only_common_rows(
+    monkeypatch, backend, all2all, moe_tp, replicated
+):
+    from test.runtime.models.test_qwen3_5_mega_moe import CPUExperts, _cpu_topk
+
+    from tokenspeed.runtime.layers.moe import topk as topk_module
+    from tokenspeed.runtime.models import qwen3_5_moe
+
+    monkeypatch.setenv("TOKENSPEED_MOE_ROUTING_SIMULATION", "uniform")
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", backend)
+    monkeypatch.setattr(moe_utils, "ALL2ALL_BACKEND", all2all)
+    monkeypatch.setattr(qwen3_5_moe, "MoELayer", CPUExperts)
+    monkeypatch.setattr(topk_module, "moe_topk", _cpu_topk)
+    monkeypatch.setattr(topk_module, "_simulated_logits", {})
+    config = Qwen4ExpTextConfig(
+        hidden_size=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=0,
+    )
+    rows = torch.empty(16, config.hidden_size)
+    logits = torch.zeros(16, config.num_experts)
+    routes = []
+    for rank in range(4):
+        mapping = Mapping(
+            rank=rank,
+            world_size=4,
+            attn_tp_size=1,
+            moe_tp_size=moe_tp,
+            moe_ep_size=2 // moe_tp,
+        )
+        block = Qwen3_5MoeSparseMoeBlock(config, mapping)
+        routes.append(block.topk(rows, logits).topk_ids)
+
+    assert torch.equal(routes[0], routes[1]) is replicated
+    assert torch.equal(routes[2], routes[3]) is replicated
+    assert not torch.equal(routes[0], routes[2])
+
+
+@pytest.mark.parametrize(
     "prefill,graph,requests,verify,expected",
     [
         (8192, 64, 256, 8, 8192),
