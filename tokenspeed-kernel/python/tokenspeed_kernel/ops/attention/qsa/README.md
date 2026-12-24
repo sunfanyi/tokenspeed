@@ -487,8 +487,10 @@ offsets.
 Padded MTP rows with negative logical positions retain them for masking,
 but contribute zero complete blocks to scoring and top-k selection.
 
-Compressed-key RoPE is read only at compression write boundaries. Non-boundary
-draft rows may have valid raw-key tags before their group-start header is staged.
+Only rows that emit compressed keys gather the group, pool, normalize and
+rotate it. Verify and draft staging still preserve raw keys on intervening
+rows and masked boundaries. Draft rows may have valid raw-key tags before
+their group-start header is staged.
 
 In decode the compression kernel is latency-bound: a chain of dependent loads,
 which overlapped target verify also runs beside the attention projections on the

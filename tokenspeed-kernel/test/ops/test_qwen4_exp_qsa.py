@@ -576,6 +576,8 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         stage_verify_buffers=None,
         stage_draft=False,
     )
+    # Suppress the second group end (position 15) but still stage its raw key.
+    expected_compressed[1, 3].zero_()
     staged = (
         token_k.new_empty((1, 4, 1, head_dim)),
         position_values.new_empty((1, 4, 3)),
@@ -606,6 +608,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         ratio,
         256,
         sections=sections,
+        write_mask=logical != 15,
         query=query,
         query_row_ids=row_ids,
         query_norm_weight=q_weight,

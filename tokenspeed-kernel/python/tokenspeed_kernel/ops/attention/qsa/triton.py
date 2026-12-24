@@ -493,225 +493,230 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     position = tl.load(logical_positions + row).to(tl.int64)
     request = tl.load(request_indices + row).to(tl.int64)
     recent_loc = tl.load(recent_locs + row).to(tl.int64)
-    page = tl.maximum(recent_loc, 0) // recent_page_size
-
-    # Gather the compression group and average its raw keys. Members still
-    # present in the current batch come from the input keys; older members
-    # fall back to the raw cache page. The fused path must finish these
-    # reads before any kernel writes new raw keys.
-    acc_first = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
-    acc_second = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
-    acc_pass = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    for member in tl.static_range(COMPRESS_RATIO):
-        offset = COMPRESS_RATIO - 1 - member
-        expected = position - offset
-        if TREE_WIDTH:
-            depth = expected - tl.load(tree_prefix + request)
-            from_current = depth >= 0
-            node = tl.load(
-                tree_path + row * TREE_WIDTH + depth, mask=from_current, other=0
-            )
-            safe_source = request * TREE_WIDTH + node
-        else:
-            source = row - offset
-            safe_source = tl.maximum(source, 0)
-            source_request = tl.load(
-                request_indices + safe_source, mask=source >= 0, other=-1
-            )
-            source_position = tl.load(
-                logical_positions + safe_source, mask=source >= 0, other=-1
-            )
-            from_current = (
-                (source >= 0)
-                & (source_request == request)
-                & (source_position == expected)
-            )
-        slot = (expected % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
-        from_draft = False
-        if HAS_DRAFT:
-            from_draft = (
-                (expected >= 0)
-                & (not from_current)
-                & (
-                    tl.load(
-                        draft_logical_positions
-                        + request * stride_dlp_r
-                        + slot * stride_dlp_s
-                    ).to(tl.int64)
-                    == expected
-                )
-            )
-        if TREE_WIDTH:
-            current_base = tree_raw + safe_source * tree_raw_row
-            current_stride = tree_raw_dim
-        else:
-            current_base = token_k + safe_source * stride_k_n
-            current_stride = stride_k_d
-        draft_base = draft_raw_cache + request * stride_drc_r + slot * stride_drc_s
-        cached_base = raw_cache + page * stride_raw_p + slot * stride_raw_s
-        current_mask = half_mask & from_current
-        draft_mask = half_mask & from_draft
-        cached_mask = half_mask & (not from_current) & (not from_draft)
-        acc_first += tl.load(
-            current_base + half_offsets * current_stride, mask=current_mask, other=0.0
-        ).to(tl.float32)
-        acc_first += tl.load(
-            draft_base + half_offsets * stride_drc_d, mask=draft_mask, other=0.0
-        ).to(tl.float32)
-        acc_first += tl.load(
-            cached_base + half_offsets * stride_raw_d, mask=cached_mask, other=0.0
-        ).to(tl.float32)
-        acc_second += tl.load(
-            current_base + second_offsets * current_stride, mask=current_mask, other=0.0
-        ).to(tl.float32)
-        acc_second += tl.load(
-            draft_base + second_offsets * stride_drc_d, mask=draft_mask, other=0.0
-        ).to(tl.float32)
-        acc_second += tl.load(
-            cached_base + second_offsets * stride_raw_d, mask=cached_mask, other=0.0
-        ).to(tl.float32)
-        acc_pass += tl.load(
-            current_base + dim_offsets * current_stride,
-            mask=pass_mask & from_current,
-            other=0.0,
-        ).to(tl.float32)
-        acc_pass += tl.load(
-            draft_base + dim_offsets * stride_drc_d,
-            mask=pass_mask & from_draft,
-            other=0.0,
-        ).to(tl.float32)
-        acc_pass += tl.load(
-            cached_base + dim_offsets * stride_raw_d,
-            mask=pass_mask & (not from_current) & (not from_draft),
-            other=0.0,
-        ).to(tl.float32)
-    pooled_first = acc_first / COMPRESS_RATIO
-    pooled_second = acc_second / COMPRESS_RATIO
-    pooled_pass = acc_pass / COMPRESS_RATIO
-
-    # Gemma RMSNorm on the pooled key (weight already holds 1 + gamma).
-    squares = (
-        tl.sum(pooled_first * pooled_first, axis=0)
-        + tl.sum(pooled_second * pooled_second, axis=0)
-        + tl.sum(pooled_pass * pooled_pass, axis=0)
-    )
-    scale = 1.0 / tl.sqrt(squares / head_dim + norm_epsilon)
-    weight_first = tl.load(norm_weight + half_offsets, mask=half_mask, other=0.0).to(
-        tl.float32
-    )
-    weight_second = tl.load(norm_weight + second_offsets, mask=half_mask, other=0.0).to(
-        tl.float32
-    )
-    weight_pass = tl.load(norm_weight + dim_offsets, mask=pass_mask, other=0.0).to(
-        tl.float32
-    )
-    norm_first = pooled_first * scale * weight_first
-    norm_second = pooled_second * scale * weight_second
-    norm_pass = pooled_pass * scale * weight_pass
-
     qsa_loc = tl.load(qsa_locs + row).to(tl.int64)
     boundary = ((position + 1) % compress_ratio == 0) & (qsa_loc > 0) & (recent_loc > 0)
     if HAS_WRITE_MASK:
         boundary &= tl.load(write_mask + row) != 0
 
-    # Group-start RoPE positions: current batch row or cached page header.
-    head_expected = position - (COMPRESS_RATIO - 1)
-    if TREE_WIDTH:
-        depth = head_expected - tl.load(tree_prefix + request)
-        from_current_head = depth >= 0
-        node = tl.load(
-            tree_path + row * TREE_WIDTH + depth, mask=from_current_head, other=0
-        )
-        safe_head_source = request * TREE_WIDTH + node
-        head_rope = tree_rope + safe_head_source * tree_rope_row
-        head_axis_stride = tree_rope_axis
-    else:
-        head_source = row - (COMPRESS_RATIO - 1)
-        safe_head_source = tl.maximum(head_source, 0)
-        head_request = tl.load(
-            request_indices + safe_head_source, mask=head_source >= 0, other=-1
-        )
-        head_position = tl.load(
-            logical_positions + safe_head_source, mask=head_source >= 0, other=-1
-        )
-        from_current_head = (
-            (head_source >= 0)
-            & (head_request == request)
-            & (head_position == head_expected)
-        )
-        head_rope = position_values + safe_head_source * stride_pv_n
-        head_axis_stride = stride_pv_a
-    head_slot = (head_expected % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
-    from_draft_head = False
-    if HAS_DRAFT:
-        from_draft_head = (
-            (head_expected >= 0)
-            & (not from_current_head)
-            & (
-                tl.load(
-                    draft_logical_positions
-                    + request * stride_dlp_r
-                    + head_slot * stride_dlp_s
-                ).to(tl.int64)
-                == head_expected
-            )
-        )
     axes = tl.arange(0, 4)
     axis_mask = axes < 3
-    current_positions = tl.load(
-        head_rope + axes * head_axis_stride,
-        mask=axis_mask & from_current_head,
-        other=0,
-    )
-    draft_positions = tl.load(
-        draft_position_cache + request * stride_dpc_r + axes,
-        mask=axis_mask & from_draft_head,
-        other=0,
-    )
-    cached_positions = tl.load(
-        position_cache + page * stride_pc_p + axes,
-        mask=axis_mask & (not from_current_head) & (not from_draft_head),
-        other=0,
-    )
-    first_positions = current_positions + draft_positions + cached_positions
-    p0 = tl.sum(tl.where(axes == 0, first_positions, 0))
-    p1 = tl.sum(tl.where(axes == 1, first_positions, 0))
-    p2 = tl.sum(tl.where(axes == 2, first_positions, 0))
-
-    # Neox-style rotation with optional multimodal section selection.
-    if HAS_SECTIONS:
-        if INTERLEAVED:
-            axis = tl.where(
-                (half_offsets % 3 == 1) & (half_offsets < 3 * section1),
-                1,
-                tl.where((half_offsets % 3 == 2) & (half_offsets < 3 * section2), 2, 0),
-            )
-        else:
-            axis = tl.where(
-                half_offsets < section0,
-                0,
-                tl.where(half_offsets < section0 + section1, 1, 2),
-            )
-        selected_positions = tl.where(axis == 0, p0, tl.where(axis == 1, p1, p2))
-    else:
-        selected_positions = tl.where(half_mask, p0, 0)
-    cos = tl.load(
-        cos_sin_cache + selected_positions * stride_cs_n + half_offsets,
-        # A non-boundary draft row can have valid tags before its group-start
-        # header has been staged. Only emitted compressed keys need this RoPE.
-        mask=half_mask & boundary,
-        other=0.0,
-    ).to(tl.float32)
-    sin = tl.load(
-        cos_sin_cache + selected_positions * stride_cs_n + half + half_offsets,
-        mask=half_mask & boundary,
-        other=0.0,
-    ).to(tl.float32)
-    rotated_first = norm_first * cos - norm_second * sin
-    rotated_second = norm_second * cos + norm_first * sin
-
-    # Scatter at compression-group boundaries only.
+    # Skip pooling and normalization for rows without a compressed write.
+    # Verify and draft still need the raw key of every staged row below.
     if boundary:
+        page = tl.maximum(recent_loc, 0) // recent_page_size
+
+        # Gather the compression group and average its raw keys. Members still
+        # present in the current batch come from the input keys; older members
+        # fall back to the raw cache page. The fused path must finish these
+        # reads before any kernel writes new raw keys.
+        acc_first = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+        acc_second = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+        acc_pass = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for member in tl.static_range(COMPRESS_RATIO):
+            offset = COMPRESS_RATIO - 1 - member
+            expected = position - offset
+            if TREE_WIDTH:
+                depth = expected - tl.load(tree_prefix + request)
+                from_current = depth >= 0
+                node = tl.load(
+                    tree_path + row * TREE_WIDTH + depth, mask=from_current, other=0
+                )
+                safe_source = request * TREE_WIDTH + node
+            else:
+                source = row - offset
+                safe_source = tl.maximum(source, 0)
+                source_request = tl.load(
+                    request_indices + safe_source, mask=source >= 0, other=-1
+                )
+                source_position = tl.load(
+                    logical_positions + safe_source, mask=source >= 0, other=-1
+                )
+                from_current = (
+                    (source >= 0)
+                    & (source_request == request)
+                    & (source_position == expected)
+                )
+            slot = (expected % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
+            from_draft = False
+            if HAS_DRAFT:
+                from_draft = (
+                    (expected >= 0)
+                    & (not from_current)
+                    & (
+                        tl.load(
+                            draft_logical_positions
+                            + request * stride_dlp_r
+                            + slot * stride_dlp_s
+                        ).to(tl.int64)
+                        == expected
+                    )
+                )
+            if TREE_WIDTH:
+                current_base = tree_raw + safe_source * tree_raw_row
+                current_stride = tree_raw_dim
+            else:
+                current_base = token_k + safe_source * stride_k_n
+                current_stride = stride_k_d
+            draft_base = draft_raw_cache + request * stride_drc_r + slot * stride_drc_s
+            cached_base = raw_cache + page * stride_raw_p + slot * stride_raw_s
+            current_mask = half_mask & from_current
+            draft_mask = half_mask & from_draft
+            cached_mask = half_mask & (not from_current) & (not from_draft)
+            acc_first += tl.load(
+                current_base + half_offsets * current_stride,
+                mask=current_mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc_first += tl.load(
+                draft_base + half_offsets * stride_drc_d, mask=draft_mask, other=0.0
+            ).to(tl.float32)
+            acc_first += tl.load(
+                cached_base + half_offsets * stride_raw_d, mask=cached_mask, other=0.0
+            ).to(tl.float32)
+            acc_second += tl.load(
+                current_base + second_offsets * current_stride,
+                mask=current_mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc_second += tl.load(
+                draft_base + second_offsets * stride_drc_d, mask=draft_mask, other=0.0
+            ).to(tl.float32)
+            acc_second += tl.load(
+                cached_base + second_offsets * stride_raw_d, mask=cached_mask, other=0.0
+            ).to(tl.float32)
+            acc_pass += tl.load(
+                current_base + dim_offsets * current_stride,
+                mask=pass_mask & from_current,
+                other=0.0,
+            ).to(tl.float32)
+            acc_pass += tl.load(
+                draft_base + dim_offsets * stride_drc_d,
+                mask=pass_mask & from_draft,
+                other=0.0,
+            ).to(tl.float32)
+            acc_pass += tl.load(
+                cached_base + dim_offsets * stride_raw_d,
+                mask=pass_mask & (not from_current) & (not from_draft),
+                other=0.0,
+            ).to(tl.float32)
+        pooled_first = acc_first / COMPRESS_RATIO
+        pooled_second = acc_second / COMPRESS_RATIO
+        pooled_pass = acc_pass / COMPRESS_RATIO
+
+        # Gemma RMSNorm on the pooled key (weight already holds 1 + gamma).
+        squares = (
+            tl.sum(pooled_first * pooled_first, axis=0)
+            + tl.sum(pooled_second * pooled_second, axis=0)
+            + tl.sum(pooled_pass * pooled_pass, axis=0)
+        )
+        scale = 1.0 / tl.sqrt(squares / head_dim + norm_epsilon)
+        weight_first = tl.load(
+            norm_weight + half_offsets, mask=half_mask, other=0.0
+        ).to(tl.float32)
+        weight_second = tl.load(
+            norm_weight + second_offsets, mask=half_mask, other=0.0
+        ).to(tl.float32)
+        weight_pass = tl.load(norm_weight + dim_offsets, mask=pass_mask, other=0.0).to(
+            tl.float32
+        )
+        norm_first = pooled_first * scale * weight_first
+        norm_second = pooled_second * scale * weight_second
+        norm_pass = pooled_pass * scale * weight_pass
+
+        # Group-start RoPE positions: current batch row or cached page header.
+        head_expected = position - (COMPRESS_RATIO - 1)
+        if TREE_WIDTH:
+            depth = head_expected - tl.load(tree_prefix + request)
+            from_current_head = depth >= 0
+            node = tl.load(
+                tree_path + row * TREE_WIDTH + depth, mask=from_current_head, other=0
+            )
+            safe_head_source = request * TREE_WIDTH + node
+            head_rope = tree_rope + safe_head_source * tree_rope_row
+            head_axis_stride = tree_rope_axis
+        else:
+            head_source = row - (COMPRESS_RATIO - 1)
+            safe_head_source = tl.maximum(head_source, 0)
+            head_request = tl.load(
+                request_indices + safe_head_source, mask=head_source >= 0, other=-1
+            )
+            head_position = tl.load(
+                logical_positions + safe_head_source, mask=head_source >= 0, other=-1
+            )
+            from_current_head = (
+                (head_source >= 0)
+                & (head_request == request)
+                & (head_position == head_expected)
+            )
+            head_rope = position_values + safe_head_source * stride_pv_n
+            head_axis_stride = stride_pv_a
+        head_slot = (head_expected % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
+        from_draft_head = False
+        if HAS_DRAFT:
+            from_draft_head = (
+                (head_expected >= 0)
+                & (not from_current_head)
+                & (
+                    tl.load(
+                        draft_logical_positions
+                        + request * stride_dlp_r
+                        + head_slot * stride_dlp_s
+                    ).to(tl.int64)
+                    == head_expected
+                )
+            )
+        current_positions = tl.load(
+            head_rope + axes * head_axis_stride,
+            mask=axis_mask & from_current_head,
+            other=0,
+        )
+        draft_positions = tl.load(
+            draft_position_cache + request * stride_dpc_r + axes,
+            mask=axis_mask & from_draft_head,
+            other=0,
+        )
+        cached_positions = tl.load(
+            position_cache + page * stride_pc_p + axes,
+            mask=axis_mask & (not from_current_head) & (not from_draft_head),
+            other=0,
+        )
+        first_positions = current_positions + draft_positions + cached_positions
+        p0 = tl.sum(tl.where(axes == 0, first_positions, 0))
+        p1 = tl.sum(tl.where(axes == 1, first_positions, 0))
+        p2 = tl.sum(tl.where(axes == 2, first_positions, 0))
+
+        # Neox-style rotation with optional multimodal section selection.
+        if HAS_SECTIONS:
+            if INTERLEAVED:
+                axis = tl.where(
+                    (half_offsets % 3 == 1) & (half_offsets < 3 * section1),
+                    1,
+                    tl.where(
+                        (half_offsets % 3 == 2) & (half_offsets < 3 * section2), 2, 0
+                    ),
+                )
+            else:
+                axis = tl.where(
+                    half_offsets < section0,
+                    0,
+                    tl.where(half_offsets < section0 + section1, 1, 2),
+                )
+            selected_positions = tl.where(axis == 0, p0, tl.where(axis == 1, p1, p2))
+        else:
+            selected_positions = tl.where(half_mask, p0, 0)
+        cos = tl.load(
+            cos_sin_cache + selected_positions * stride_cs_n + half_offsets,
+            mask=half_mask,
+            other=0.0,
+        ).to(tl.float32)
+        sin = tl.load(
+            cos_sin_cache + selected_positions * stride_cs_n + half + half_offsets,
+            mask=half_mask,
+            other=0.0,
+        ).to(tl.float32)
+        rotated_first = norm_first * cos - norm_second * sin
+        rotated_second = norm_second * cos + norm_first * sin
+
         compressed_page = qsa_loc // compressed_token_page_size
         within = qsa_loc % compressed_token_page_size
         target = (
@@ -832,7 +837,7 @@ def qwen4_exp_qsa_compress_and_store(
 ) -> torch.Tensor | None:
     """Pool, normalize, rotate, and scatter compressed QSA keys in one kernel.
 
-    Each row gathers its compression group from current-batch keys, optional
+    Each writing row gathers its group from current-batch keys, optional
     speculative draft keys, or the committed raw-cache fallback. It averages
     the members, applies Gemma RMSNorm and neox RoPE at the group-start
     position, then scatters the result into the compressed cache when the row
