@@ -1,7 +1,7 @@
 # Qwen4
 
 This recipe serves Qwen4-35B-A3B with FP8 or BF16 weights on NVIDIA, or with
-MXFP4 weights on AMD. T-Head ZW-M890L and ZW-M890P serve the mixed MXFP4/FP8 checkpoint.
+MXFP4 weights on AMD and T-Head PPUs.
 
 ## Before you begin
 
@@ -44,10 +44,13 @@ verification.
 
 ## Serve on T-Head PPU
 
-Use the Qwen4-35B-A3B checkpoint with MXFP4 weights and activations for
-routed experts and per-channel FP8 weights with per-token FP8 activations
-for dense layers. For high throughput on two PPUs in one node, use TileLang
-for QSA and DeepEP for draft expert communication:
+Set `MODEL_PATH` to the local directory of the
+[T-HEAD MXFP4 checkpoint](https://modelscope.cn/models/T-HEAD/Qwen4-35B-A3B-MoE-Quant-W-MXFP4-A-MXFP4).
+Routed experts use dynamic MXFP4 activations with round-up scales.
+Dense projections and shared experts retain their checkpoint precision.
+
+To serve on two PPUs in one node, use TileLang for QSA and DeepEP for
+draft expert communication:
 
 ```bash
 ts serve --model-path "$MODEL_PATH" --trust-remote-code \

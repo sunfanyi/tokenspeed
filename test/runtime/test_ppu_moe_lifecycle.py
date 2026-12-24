@@ -71,9 +71,7 @@ def _check_ppu_moe_lifecycle(bf16_backend, hidden, intermediate):
         moe_intermediate_size=intermediate,
         shared_expert_intermediate_size=0,
     )
-    quant = Mxfp4Config.from_config(
-        {"quant_method": "mxfp4", "ignore": [], "fp8_channelwise_layers": []}
-    )
+    quant = Mxfp4Config.from_config({"quant_method": "mxfp4", "ignore": []})
     saver = TorchMemorySaverAdapter.create(enable=False, device="cuda")
     with saver.region(tag="weights", enable_cpu_backup=True), torch.device("cuda"):
         blocks = torch.nn.ModuleList()
