@@ -29,6 +29,16 @@ Only the accepted prefix is stored in the state pool.
 from tokenspeed_kernel_ppu._triton import tl, triton
 
 
+@triton.jit
+def _column16(tile, index: tl.constexpr):
+    # Each split selects one index bit without a masked reduction over the tile.
+    rows: tl.constexpr = tile.shape[0]
+    for bit in tl.static_range(4):
+        even, odd = tl.split(tl.reshape(tile, (rows, 8 >> bit, 2)))
+        tile = odd if (index >> bit) & 1 else even
+    return tl.reshape(tile, (rows,))
+
+
 @triton.jit(
     do_not_specialize=["scale", "capacity", "payload_bank_stride", "page_bank_stride"]
 )
@@ -181,7 +191,7 @@ def gdn_deferred_verify_kernel(
     decay = tl.exp(segment)
     base_decay = tl.exp(prefix)
     d_old = tl.exp(tl.sum(tl.where(cols < T, logd, 0.0), 0))
-    after_old = tl.sum(tl.where(cols[:, None] == T - 1, decay, 0.0), 0)
+    after_old = _column16(tl.trans(decay), T - 1)
     eye = cols[:, None] == cols[None, :]
     # For each value channel, the 2T token updates satisfy
     # (I + M) u = beta * (v - prefix_decay * initial_state @ key).
@@ -201,10 +211,9 @@ def gdn_deferred_verify_kernel(
     )
     # Back substitution over the old and current keys.
     coef = select
-    for n in tl.static_range(2 * T - 1):
-        j = 2 * T - 1 - n
-        col_j = tl.sum(tl.where(cols[None, :] == j, coef, 0.0), 1)
-        row_j = tl.sum(tl.where(cols[:, None] == j, m, 0.0), 0)
+    for j in tl.static_range(2 * T - 1, 0, -1):
+        col_j = _column16(coef, j)
+        row_j = _column16(tl.trans(m), j)
         coef -= col_j[:, None] * row_j[None, :]
     coef *= beta[None, :]
     # Keep the first-order residuals of both FP32 operands in the BF16 products.

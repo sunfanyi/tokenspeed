@@ -469,9 +469,9 @@ selected row counts on device, so an empty selection does no State I/O.
 The Triton kernel reuses a triangular solve across value tiles in the
 same CTA. Each solve covers at most sixteen updates. For chains of up
 to five tokens, the old keys, new keys and queries share one product.
-Longer chains project queries separately on the same state
-tile. Small grids split each head across four CTAs. Both grid layouts warm
-at startup and commit the accepted prefix in the same kernel launch.
+Longer chains project queries separately on the same state tile. Small
+grids split each head across multiple CTAs. All layouts warm at startup
+and commit the accepted prefix in the same kernel launch.
 
 The CuTe DSL kernel writes the accepted state as BF16 and uses its FP32
 value for the current outputs. This can differ from rounding the state
