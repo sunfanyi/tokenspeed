@@ -392,11 +392,11 @@ def _gqa_prologue_kernel(
     k_cache_stride_p,
     v_cache_stride_p,
     num_q_heads: tl.constexpr,
-    num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
     half_rotary: tl.constexpr,
     weight_offset: tl.constexpr,
     eps: tl.constexpr,
+    num_kv_heads: tl.constexpr,
     query_row_ids,
     num_query_tokens,
     HAS_NORM: tl.constexpr,
@@ -1098,6 +1098,7 @@ def triton_gqa_prologue(
         if not parallel:
             # Standalone direct FP16 rounding is verified on gfx950. Keep
             # gfx12 unchanged until its standalone midpoint behavior is checked.
+            launch_options["num_kv_heads"] = num_kv_heads
             launch_options["query_row_ids"] = query_row_ids
             launch_options["num_query_tokens"] = q.shape[0]
             launch_options["ROUND_QUERY_TO_BF16"] = round_query
@@ -1157,7 +1158,6 @@ def triton_gqa_prologue(
             cache.k_cache.stride(0),
             cache.v_cache.stride(0),
             num_q_heads,
-            num_kv_heads,
             head_dim,
             half_rotary,
             0.0 if norm is None else norm.weight_offset,

@@ -2349,7 +2349,9 @@ def test_qsa_passes_logical_selection_to_kernel(
     if fp8_query:
         k_rows = torch.randn(rows, 256, dtype=torch.bfloat16, device=k.device) * 0.25
         v_rows = torch.randn_like(k_rows) * 0.25
-        prepared = layer.prologue(q, k_rows, v_rows, logical, ctx).q.view_as(q)
+        prepared = layer.prologue(
+            q, k_rows, v_rows, logical, ctx, sparse=True
+        ).q.view_as(q)
         assert prepared.dtype is torch.bfloat16
         q = prepared
         expected = torch_qsa_fp8_single_tile(
