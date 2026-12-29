@@ -295,8 +295,8 @@ lanes keep alternatives in score order. This approximates the target's
 nucleus within a shorter list. Only the full target chooses the output.
 
 Divide the nonroot budget evenly across levels with one to K lanes per
-level. Keep any extra lanes at the deepest levels. Greedy
-requests retain ordinary scores and do not use suffix proposals.
+level. Keep any extra lanes at the deepest levels. Within a Sonic batch,
+greedy requests retain ordinary scores and do not use suffix proposals.
 Future draws must never prune the earlier beam. The decision to reach
 the next depth uses only draws up to the current depth. A new round starts at the advanced offset. A different round boundary
 may change a seeded continuation. The target distribution is unchanged for
@@ -315,7 +315,14 @@ Keep the other root children. The budget reserves space for both paths
 through the entire model drafting depth. The remaining rows extend only the
 copied tail. No later draw can remove an earlier match. The target samples
 each emitted token, including tokens beyond the MTP depth.
-Zero disables suffix proposals.
+Zero disables suffix proposals. A greedy verifier can also use the same
+suffix lookup without a proposal pool, keeping the leading MTP path and
+all root children.
+
+For the PPU TP8 5/4/16 tree with a four-token Sonic pool and suffix
+length six, a single request can reuse the same depth's noise to rank
+backup tokens outside the draft nucleus. These alternatives stay below
+the best token in the nucleus. The target draw is unchanged.
 
 Backends that can do none of these keep `supports_tree_verify = False` and the
 executor refuses tree drafting with them at startup.
