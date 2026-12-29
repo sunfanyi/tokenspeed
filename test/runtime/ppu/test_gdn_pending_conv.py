@@ -240,3 +240,81 @@ def test_tree_conv_reconstructs_only_accepted_ancestors(nodes, taps):
         history = before[0, i + 1].T
         before[0, i + 1 + batch] = torch.cat((history, x[i, accepted]))[-taps:].T
     assert torch.equal(pool, before)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_ppu),
+    reason="requires PPU GDN replay",
+)
+@pytest.mark.parametrize("monokernel", [True, False])
+def test_tree_commit_matches_verify_writer(monokernel):
+    """Commit the three history taps at the final accepted node."""
+    from dataclasses import replace
+    from test.runtime.test_gdn_state_paging import _ContractPool, _mamba_config_pair
+    from test.runtime.test_qwen35_gdn_replay import _tree_verify_inputs
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
+    from tokenspeed.runtime.layers.attention.registry import _gdn_linear_attn_backend
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    nodes, channels, device = 16, 1024, "cuda"
+    config, spec = _mamba_config_pair(
+        torch,
+        heads=2,
+        head_dim=128,
+        spec_tokens=nodes,
+        max_bs=1,
+        device=device,
+        replay_ssm=True,
+        draft_tree=True,
+    )
+    linear = replace(config.component(LinearAttnConfig), num_v_heads=4)
+    args = ServerArgs(model="unused", decode_monokernel=monokernel)
+    backend = _gdn_linear_attn_backend(args, replace(config, components=(spec, linear)))
+    conv = torch.zeros(3, channels, 3, device=device, dtype=torch.bfloat16)
+    recurrent = conv.new_zeros((3, 4, 128, 128))
+    backend.set_kv_pool(_ContractPool({0: ("linear_attention", conv, recurrent)}))
+    backend.init_cuda_graph_state(1)
+    tree = _tree_verify_inputs([[-1] + [(i - 1) // 2 for i in range(1, nodes)]])
+    backend.bind_tree_verify(tree)
+    backend.preallocate_verify_workspace(1, nodes)
+    table = torch.tensor([[1, 2]], dtype=torch.int32, device=device)
+    backend.refresh_decode_metadata(
+        1,
+        1,
+        table[0, :1],
+        torch.tensor([nodes + 4], dtype=torch.int32, device=device),
+        forward_mode=ForwardMode.DECODE,
+        block_tables={"linear_attention": table},
+    )
+    gates = torch.zeros(4, device=device, dtype=torch.float32)
+    windows, dest, replay = backend.fused_verify_operands(0, gates, gates)
+    replay.zero_()
+    x = torch.randn(1, nodes, channels, device=device, dtype=conv.dtype)
+    accepted = [0, 2, 6, 14]
+    expected = x[0, accepted[-3:]].T
+    if monokernel:
+        # The fused verifier writes three history taps per node.
+        windows.fill_(-9)
+        windows[dest[accepted[-1]].long()] = expected
+    else:
+        # The unfused verifier stores raw inputs in the same allocation.
+        causal_conv1d_update(
+            x.transpose(1, 2),
+            conv,
+            conv.new_ones((channels, 4)),
+            activation="silu",
+            conv_state_indices=table[0, :1],
+            output_state_indices=dest.view(1, nodes),
+            ready_history_row_step=None,
+            parent_indices=tree.parent,
+            tree_scratch=windows,
+        )
+    path = torch.tensor(
+        [accepted + [-1] * (nodes - len(accepted))], dtype=torch.int32, device=device
+    )
+    steps = torch.tensor([len(accepted)], dtype=torch.int32, device=device)
+    backend.commit_verified_state(steps, accepted_path=path)
+    assert torch.equal(conv[2], expected)
+    assert torch.count_nonzero(conv[:2]).item() == 0

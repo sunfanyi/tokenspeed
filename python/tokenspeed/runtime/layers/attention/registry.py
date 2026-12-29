@@ -947,7 +947,7 @@ def _gdn_linear_attn_backend(
         GdnAttnBackend,
     )
 
-    return GdnAttnBackend(
+    backend = GdnAttnBackend(
         config,
         config.component(SoftmaxAttnConfig),
         writes_state_checkpoints_in_forward=(
@@ -959,6 +959,11 @@ def _gdn_linear_attn_backend(
             and server_args.pipeline_parallel_size == 1
         ),
     )
+    # A decode monokernel writes the full convolution window at each node.
+    # Acceptance must copy the last accepted node even when the ordinary
+    # convolution kernel can instead store a compact stream of raw inputs.
+    backend.allow_raw_conv_windows = not server_args.decode_monokernel
+    return backend
 
 
 def _mamba2_linear_attn_backend(

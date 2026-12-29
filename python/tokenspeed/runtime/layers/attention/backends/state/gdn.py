@@ -130,6 +130,9 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         self._writes_state_checkpoints_in_forward = writes_state_checkpoints_in_forward
 
+        # The registry selects the verify writer before the first pool bind.
+        # Its scratch layout must survive pool rebinding and graph replay.
+        self.allow_raw_conv_windows = True
         self._defer_recurrent_state = defer_recurrent_state
         self._history_capacity = linear_attn.history_capacity
         self._pending_state: GdnPendingState | None = None
@@ -195,7 +198,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         conv, ssm_state = self._state_components(self._state_layer_ids()[0])
         self._raw_conv_windows = (
-            self.replay_ssm
+            self.allow_raw_conv_windows
+            and self.replay_ssm
             and self._history_capacity is None
             and not self.is_draft
             and (self.draft_tree or self._defer_recurrent_state)
