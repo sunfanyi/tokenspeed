@@ -1301,8 +1301,9 @@ Host-load wait, so the round first waits for the draft pool's whole Host
 load, as the target's replay does on a pool that does not declare
 `layer_accesses_wait_for_load`, and the decode-step replays skip the
 per-layer waits their capture noted (an eager step 0 has waited too).
-`begin_split_round` also resets the QSA draft steps' staged-key tags, which a
-narrowed step 0 resets otherwise. The steps replay the decode-steps graph of
+`begin_split_round` also resets the QSA draft steps' staged-key tags. In an
+unsplit round, step 0 resets them even when a query shard keeps all its local
+queries. The steps replay the decode-steps graph of
 the round's request count, and no other round replays it. No graph bakes a
 token bucket and a request count together, so a round of up to 16 requests
 replays at any token count. A mid chunk writes its draft cache and drafts
@@ -1448,7 +1449,7 @@ DSA NextN heads) never calls it — the step loop publishes for step 1+.
 The call is idempotent (a copy of a fixed tensor into the leaves'
 buffers), so it carries no single-layer restriction. `ForwardContext`
 carries no drafter tensors: `accept_lengths` and `draft_seq_lens_buf` are
-gone, the handle's presence is the step-0 discriminator, and no model
+gone, the handle's presence identifies row narrowing, and no model
 computes or edits seq_lens.
 
 At step 0, packed Qwen4 QSA draft projections compute gated Q and index Q

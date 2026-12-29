@@ -69,6 +69,7 @@ from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.factory import _check_shared_head_layout
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention import registry as attention_registry
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
@@ -623,15 +624,21 @@ def _qsa_router(
 
 
 def _qsa_root(
-    *, kernel_page_size: int | None, max_bs: int, spec: int, is_draft: bool
+    *,
+    kernel_page_size: int | None,
+    max_bs: int,
+    spec: int,
+    is_draft: bool,
+    device: str = "cpu",
 ) -> Qwen4ExpBackend:
     config = _qsa_config(kernel_page_size=kernel_page_size, max_bs=max_bs, spec=spec)
     config.is_draft = is_draft
+    config.device = device
     router = attention_registry.create_paged_router(
         config, AttentionArch.MHA, backend_name="qsa"
     )
     pool = make_qsa_pool_for_layers(
-        device="cpu",
+        device=device,
         layer_ids=(3,),
         field_layer_offset=0,
         num_layers=4,
@@ -653,18 +660,19 @@ def _qsa_extend_round(
     query_lengths: list[int],
 ) -> None:
     bs = len(seq_lens)
+    device = block_tables[FULL_ATTENTION].device
     seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
     lengths = torch.tensor(query_lengths, dtype=torch.int32)
     router.init_forward_metadata(
         bs,
         bs,
-        torch.arange(1, bs + 1, dtype=torch.int32),
-        seq_lens,
+        torch.arange(1, bs + 1, dtype=torch.int32, device=device),
+        seq_lens.to(device),
         ForwardMode.EXTEND,
         block_tables=block_tables,
-        extend_seq_lens=lengths,
+        extend_seq_lens=lengths.to(device),
         extend_seq_lens_cpu=lengths,
-        extend_prefix_lens=seq_lens - lengths,
+        extend_prefix_lens=(seq_lens - lengths).to(device),
         extend_prefix_lens_cpu=seq_lens - lengths,
         extend_replay_lens_cpu=torch.zeros_like(seq_lens),
         extend_prompt_lens_cpu=seq_lens,
@@ -1462,17 +1470,17 @@ def test_qwen4_exp_nextn_compacts_context_topk_for_mtp_decode() -> None:
     torch.testing.assert_close(decode_topk, rows[[2, 5]])
 
 
-def _qsa_cache_test_indexer(device: str = "cuda"):
+def _qsa_cache_test_indexer(device: str = "cuda", *, head_dim: int = 2):
     indexer = object.__new__(QSAIndexer)
     torch.nn.Module.__init__(indexer)
-    indexer.index_head_dim = 2
+    indexer.index_head_dim = head_dim
     indexer.compress_ratio = 4
     indexer.compressed_token_page_size = 256
     indexer.recent_page_size = 64
     indexer.token_topk = 8
     indexer.block_topk = 2
     indexer.k_layernorm = SimpleNamespace(
-        gemma_weight=torch.ones(2, device=device),
+        gemma_weight=torch.ones(head_dim, device=device),
         variance_epsilon=0.0,
     )
     # Identity neox RoPE table: cos == 1, sin == 0 for every position.
@@ -1485,8 +1493,8 @@ def _qsa_cache_test_indexer(device: str = "cuda"):
         rotary_dim=2,
         mrope_section=None,
     )
-    raw = torch.zeros((3, 4, 1, 2), dtype=torch.float32, device=device)
-    compressed = torch.zeros((3, 64, 1, 2), dtype=torch.float32, device=device)
+    raw = torch.zeros((3, 4, 1, head_dim), dtype=torch.float32, device=device)
+    compressed = torch.zeros((3, 64, 1, head_dim), dtype=torch.float32, device=device)
     rope_positions = torch.zeros((3, 3), dtype=torch.int64, device=device)
     indexer.cache_fields = lambda pool: (raw, compressed, rope_positions)
     indexer._draft_scratch = {}
@@ -1622,6 +1630,70 @@ def test_qwen4_exp_qsa_draft_scratch_spans_compression_boundaries() -> None:
     torch.testing.assert_close(
         compressed[1, 1, 0].cpu(), _qsa_norm(second_group.mean(dim=0))
     )
+
+
+@_requires_cuda
+def test_qsa_query_sharded_draft_resets_staged_keys_between_prompts() -> None:
+    device = "cuda"
+    indexer, pool, _, compressed, _ = _qsa_cache_test_indexer(device, head_dim=16)
+    indexer.index_n_heads = 3
+    indexer.q_layernorm = indexer.k_layernorm
+    indexer.block_topk = 64
+    indexer.token_topk = 256
+    indexer.share_topk_for_mtp_iteration = False
+    pool.layerwise_load_tracker = None
+    backend = _qsa_root(
+        kernel_page_size=64, max_bs=1, spec=1, is_draft=True, device=device
+    )
+    page = torch.tensor([[1]], dtype=torch.int32, device=device)
+    tables = {gid: page for gid in _QSA_GROUP_GRANULARITIES}
+
+    def run_prompt(length: int, column: int) -> torch.Tensor:
+        plan = QueryShardPlan.from_forward(
+            total_tokens=length, input_lengths=[length], size=2, rank=0, device=device
+        )
+        _qsa_extend_round(backend, tables, [length], query_lengths=[length])
+        ctx = ForwardContext(
+            attn_backend=backend,
+            token_to_kv_pool=pool,
+            bs=1,
+            num_extends=1,
+            output_layout=ForwardOutputLayout(1, 1, 0, 1),
+            input_num_tokens=length,
+            forward_mode=ForwardMode.EXTEND,
+            query_shard=plan,
+            gather_ids=torch.tensor([length - 1], device=device),
+        )
+        keys = torch.zeros((length + 1, 1, 16), device=device)
+        keys[:, :, column] = 1
+        queries = torch.ones((plan.local_rows, 48), device=device)
+        positions = torch.arange(length + 1, device=device)
+        slots = indexer.forward_projected(queries, keys[:-1], positions[:-1], ctx)
+        assert slots.shape[0] == plan.local_rows
+
+        backend.refresh_decode_metadata(
+            1,
+            1,
+            page[0],
+            torch.tensor([length + 1], dtype=torch.int32, device=device),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=tables,
+        )
+        decode = replace(
+            ctx,
+            num_extends=0,
+            output_layout=ForwardOutputLayout(0, 0, 1, 1),
+            input_num_tokens=1,
+            forward_mode=ForwardMode.DECODE,
+            query_shard=None,
+            gather_ids=None,
+        )
+        indexer.forward_projected(queries[:1], keys[-1:], positions[-1:], decode)
+        return compressed[1, 1, 0].clone()
+
+    fresh = run_prompt(7, 0)
+    run_prompt(6, 1)  # Stages a different key at position 6 in the same batch row.
+    torch.testing.assert_close(run_prompt(7, 0), fresh)
 
 
 @_requires_cuda
