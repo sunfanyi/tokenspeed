@@ -421,6 +421,10 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
             dp_lm_head_tp=mapping.attn.has_dp and mapping.lm_head.has_tp,
         )
 
+    @property
+    def supports_tp8_tree_plan(self) -> bool:
+        return self.tp8_draft is not None and not self.tp8_draft.flash_next
+
     def enable_sharded_tree_scoring(self) -> None:
         """Score raw LM head shards only when no logit transform is needed."""
         processor = self.logits_processor

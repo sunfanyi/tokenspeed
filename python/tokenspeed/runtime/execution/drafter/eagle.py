@@ -61,6 +61,8 @@ from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.sampling.triton.draft_tree import TP8TreePlan
+
     from tokenspeed.runtime.execution.drafter.base import DrafterExtendCapture
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
@@ -178,6 +180,9 @@ class ShardedTreeDraft(Protocol):
     """A draft that can score tree candidates without gathering full logits."""
 
     def enable_sharded_tree_scoring(self) -> None: ...
+
+    @property
+    def supports_tp8_tree_plan(self) -> bool: ...
 
 
 @runtime_checkable
@@ -298,6 +303,7 @@ class Eagle(HiddenStateDrafter):
         self._tree_seed_lane_mask: torch.Tensor | None = None
         # Width of the full draft vocabulary the tree ranks (bind_tree).
         self.tree_vocab_size: int | None = None
+        self._tp8_tree = False
         self._proposal_pool = 0
         self._proposal_beams: tuple[int, ...] = ()
         self._proposal_pools: SpeculativeSamplingPools | None = None
@@ -392,6 +398,7 @@ class Eagle(HiddenStateDrafter):
         logits_processor.do_argmax = False
         if isinstance(model, ShardedTreeDraft):
             model.enable_sharded_tree_scoring()
+            self._tp8_tree = model.supports_tp8_tree_plan
         self.tree_vocab_size = (
             self.hot_token_ids.numel()
             if self.hot_token_ids is not None
@@ -565,14 +572,17 @@ class Eagle(HiddenStateDrafter):
         bs: int,
         draft_input: EagleDraftInput,
         narrowing: AcceptedPrefixPublisher,
+        plan: TP8TreePlan | None = None,
     ) -> tuple[LogitsProcessorOutput, DsaTopKState]:
-
         buffers = self.input_buffers
         forward_mode = draft_input.forward_mode
 
-        input_ids, gather_ids = self._get_first_step_input(
-            draft_input, bs, draft_input.input_num_tokens
-        )
+        if plan is None:
+            input_ids, gather_ids = self._get_first_step_input(
+                draft_input, bs, draft_input.input_num_tokens
+            )
+        else:
+            input_ids, gather_ids = draft_input.base_model_output, plan.gather_ids
         draft_model = self.draft_model_runner.model
         input_num_tokens = draft_input.input_num_tokens
 
@@ -668,6 +678,7 @@ class Eagle(HiddenStateDrafter):
         global_bs: list[int] | None,
         all_decode_or_idle: bool,
         first_input_ids: torch.Tensor | None,
+        plan: TP8TreePlan | None = None,
     ) -> None:
         """Draft steps ``1 .. S - 1``: ``lanes`` rows per request (1 for a
         chain, K for a draft tree) forward from the accepted frontier.
@@ -688,18 +699,22 @@ class Eagle(HiddenStateDrafter):
         # prefix, not the rejected tail.
         cache_start = frontier if first_step == 1 else frontier - 1
 
-        # +1 is the kernel's read-inclusive convention; advanced per iter.
-        draft_seq_lens = self.draft_seq_lens_buf[:bs]
-        torch.add(cache_start, 1, out=draft_seq_lens)
-
-        positions = cache_start.repeat_interleave(lanes)
         rope_delta = (
             self.input_buffers.mrope_position_deltas_buf[:bs].repeat_interleave(lanes)
             if self.draft_uses_mrope
             else None
         )
-        # Step i's write window: a chain's one advancing slot, or K lane slots per request.
-        slot_starts = positions if self.tree_lanes is None else cache_start.clone()
+        if plan is None:
+            # +1 is the kernel's read-inclusive convention; advanced per iter.
+            draft_seq_lens = self.draft_seq_lens_buf[:bs]
+            torch.add(cache_start, 1, out=draft_seq_lens)
+            positions = cache_start.repeat_interleave(lanes)
+            slot_starts = positions if self.tree_lanes is None else cache_start.clone()
+        else:
+            # The tree reads the accepted frontier and its lane mask. Only
+            # chains need to publish draft_seq_lens before each forward.
+            assert self.tree_lanes is not None and first_step == 1
+            assert not self.draft_reads_token_history
 
         history_pool_indices = None
         if self.draft_reads_token_history:
@@ -724,6 +739,9 @@ class Eagle(HiddenStateDrafter):
             )
 
         for i in range(first_step, self.spec_num_steps):
+            if plan is not None:
+                positions = plan.positions[i - 1]
+                slot_starts = plan.starts[i - 1 : i]
             ctx = ForwardContext(
                 bs=bs,
                 num_extends=0,
@@ -823,7 +841,7 @@ class Eagle(HiddenStateDrafter):
                     draft_ids, hidden = self._expand_tree_lanes(
                         bs, i, logits_output, frontier
                     )
-                    if i + 1 < self.spec_num_steps:
+                    if plan is None and i + 1 < self.spec_num_steps:
                         positions.add_(1)
                         draft_seq_lens.add_(1)
                         slot_starts.add_(lanes)
@@ -883,6 +901,11 @@ class Eagle(HiddenStateDrafter):
                 self.draft_tree.topk,
                 self.spec_num_steps,
             )
+        if bs == 1 and self._tp8_tree and self.hot_token_ids is None:
+            tokens, _ = self.draft_tree.finalize(
+                bs, next_tokens[:, 0], parent_out=self.tree_spec.draft_parent_buf[:bs]
+            )
+            return tokens
         tokens, parent = self.draft_tree.finalize(bs, next_tokens[:, 0])
         if self.hot_token_ids is not None:
             tokens[:, 1:] = self._map_hot(tokens[:, 1:].long()).to(torch.int32)
@@ -897,7 +920,18 @@ class Eagle(HiddenStateDrafter):
         if self._proposal_pools is None:
             raise RuntimeError("Missing Sonic sampling pools")
         scores, ids = self._top_candidates(logits_output, self._proposal_pool)
-        return sonic.tree_proposal(
+        shard = logits_output.vocab_shard
+        proposal = sonic.tree_proposal
+        if (
+            bs == 1
+            and shard is not None
+            and shard.tree_top4 is not None
+            and shard.logits.is_contiguous()
+            and self._tp8_tree
+            and self._proposal_pool == 4
+        ):
+            proposal = sonic.tp8_tree_proposal
+        return proposal(
             scores,
             ids,
             self.input_buffers.req_pool_indices_buf[:bs],
@@ -1016,7 +1050,27 @@ class Eagle(HiddenStateDrafter):
         draft_input: EagleDraftInput,
     ) -> torch.Tensor:
         bs = draft_input.accept_lengths.shape[0]
-        if bs == 1 and draft_input.forward_mode.is_decode():
+        plan = None
+        if (
+            bs == 1
+            and self.tree_lanes is not None
+            and self._tp8_tree
+            and draft_input.num_extends == 0
+            and draft_input.forward_mode.is_decode()
+            and draft_input.input_num_tokens == 16
+            and draft_input.query_shard is None
+            and draft_input.base_model_output.numel() == 16
+            and draft_input.base_model_output.is_contiguous()
+        ):
+            from tokenspeed_kernel.ops.sampling.triton.draft_tree import tp8_tree_plan
+
+            plan = tp8_tree_plan(
+                self.runtime_states.valid_cache_lengths,
+                self.input_buffers.req_pool_indices_buf[:1],
+                draft_input.accept_lengths,
+                draft_input.base_model_output,
+            )
+        elif bs == 1 and draft_input.forward_mode.is_decode():
             window = self._try_fused_draft_chain(draft_input)
             if window is not None:
                 return window
@@ -1028,31 +1082,64 @@ class Eagle(HiddenStateDrafter):
 
         # Layout: column 0 holds the last verified id (the base model's accepted token);
         # columns 1..spec_num_steps hold the drafter's speculative tokens.
-        next_tokens = self._last_verified_window(
-            bs,
-            draft_input,
-            out=buffers.next_tokens[:bs] if replay else None,
+        next_tokens = (
+            plan.window
+            if plan is not None
+            else self._last_verified_window(
+                bs,
+                draft_input,
+                out=buffers.next_tokens[:bs] if replay else None,
+            )
         )
 
         # The runner refreshed the draft decode metadata over the target's
         # post-verify lengths (vc + N). Step 0 narrows to the live rows, whose
         # context is the accepted frontier; the model publishes it through
         # this handle at the moment it switches to those rows.
-        frontier = self._accepted_frontier(bs, draft_input)
+        frontier = (
+            plan.frontier
+            if plan is not None
+            else self._accepted_frontier(bs, draft_input)
+        )
         if replay:
             # The graph reads the frontier where it recorded it.
             frontier = buffers.frontier[:bs].copy_(frontier)
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
 
         # Step 0: the logits processor prunes its outputs to one row per request.
-        logits_output, dsa_topk = self._run_first_step(bs, draft_input, narrowing)
+        logits_output, dsa_topk = self._run_first_step(bs, draft_input, narrowing, plan)
 
         if self.tree_lanes is None:
             draft_ids = self.sample_draft_step(logits_output, step=0)
             next_tokens[:, 1] = self._map_hot(draft_ids)
             hidden = logits_output.hidden_states
         else:
-            draft_ids, hidden = self._seed_tree_lanes(bs, logits_output, frontier)
+            if plan is None:
+                draft_ids, hidden = self._seed_tree_lanes(bs, logits_output, frontier)
+            else:
+                from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
+                    tp8_seed_tree,
+                )
+
+                scores, draft_ids = self._tree_candidates(
+                    logits_output, bs, frontier, 0
+                )
+                tree, lanes = self.draft_tree, self.tree_lanes
+                tp8_seed_tree(
+                    scores,
+                    draft_ids,
+                    frontier,
+                    tree.entry_scores,
+                    tree.entry_tokens,
+                    tree.entry_parent,
+                    tree.entry_depth,
+                    tree.lane_scores,
+                    tree.lane_entry,
+                    lanes.lane_mask,
+                    lanes.frontier,
+                    lanes.window_seq_lens,
+                )
+                hidden = logits_output.hidden_states.repeat_interleave(4, dim=0)
 
         if self.spec_num_steps <= 1:
             return self._draft_window(bs, next_tokens)
@@ -1092,6 +1179,7 @@ class Eagle(HiddenStateDrafter):
                     global_bs=draft_input.global_bs,
                     all_decode_or_idle=draft_input.all_decode_or_idle,
                     first_input_ids=None,
+                    plan=plan,
                 )
         return self._draft_window(bs, next_tokens)
 

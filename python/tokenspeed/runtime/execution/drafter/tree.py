@@ -147,12 +147,17 @@ class DraftTree:
         return lane_tokens
 
     def finalize(
-        self, bs: int, root_tokens: torch.Tensor
+        self,
+        bs: int,
+        root_tokens: torch.Tensor,
+        *,
+        parent_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Keep the best ``N - 1`` candidates under the root, depth first.
 
         Args:
             root_tokens: ``[bs]`` last verified token of each request.
+            parent_out: Optional preallocated parent table.
 
         Returns:
             ``(tokens, parent)``: ``[bs, N]`` int32 node tokens and parents.
@@ -166,4 +171,5 @@ class DraftTree:
             num_nodes=self.num_nodes,
             max_depth=self.num_steps,
             rank_bits=_RANK_BITS,
+            parent_out=parent_out,
         )
