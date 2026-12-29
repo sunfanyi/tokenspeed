@@ -36,6 +36,7 @@ from tokenspeed_kernel_ppu.ops.monokernel.sync import (
     _publish,
     _sync,
     grid_sync,
+    wait_tag,
 )
 
 _EMBED_OFFSET_2048 = gl.constexpr(QWEN4.embedding)
@@ -61,6 +62,7 @@ def exchange_2048(
     next_hc=None,
     WIDTH: gl.constexpr = 8192,
     active: gl.constexpr = None,
+    REGISTER_PAIR: gl.constexpr = False,
 ):
     # Pair the epoch and two BF16 lanes in one system-scope publication.
     tag = gl.load(c + 1)
@@ -80,7 +82,7 @@ def exchange_2048(
         stream = gl.full((2048,), 0.0, gl.bfloat16, layout=channels.type.layout)
         norm = stream
         # The next HC consumes exactly 128 tiles for either verify width.
-        gl.static_assert(R == 4)
+        gl.static_assert(R == 4 or R == 16)
         layout: gl.constexpr = gl.SwizzledSharedLayout(
             vec=4, per_phase=1, max_phase=1, order=[1, 0]
         )
@@ -92,27 +94,58 @@ def exchange_2048(
         if PHASE == 0 and ws is not None:
             # Publish contiguous words. Restore row-major order only at the
             # destination, using the same lane mapping as project_o.
-            gl.static_assert(R == 4)
-            row = d // 4 % 4
-            pair = job * 8 + d // 16 * 4 + d % 4
+            if R == 16:
+                # project_o joins the MMA fragments as [0, 2, 4, 6].
+                row = d // 16 + d % 2 * 8
+                pair = job * 8 + d // 2 % 2 * 4 + d // 4 % 4
+            else:
+                gl.static_assert(R == 4)
+                row = d // 4 % 4
+                pair = job * 8 + d // 16 * 4 + d % 4
             dst_i = row * 1024 + pair
             scale = gl.load(xs + row)
             x, y = src
             x *= scale * gl.load(ws + pair * 2)
             y *= scale * gl.load(ws + pair * 2 + 1)
+        elif REGISTER_PAIR:
+            x, y = src
         else:
             x = gl.load(src + i * 2).to(gl.float32)
             y = gl.load(src + i * 2 + 1).to(gl.float32)
         lo = x.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.int64)
         hi = y.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.int64)
         word = (tag.to(gl.int64) << 32) | (hi << 16) | lo
-        targets = gl.load(peers + (rank + u) % 8).to(gl.pointer_type(gl.int64))
-        gl.atomic_store(
-            targets[:, None] + (PHASE * 8 + rank) * 4096 + i[None, :],
-            word[None, :] + u[:, None].to(gl.int64) * 0,
-            sem="relaxed",
-            scope="sys",
-        )
+        if R == 16:
+            # Each of eight peers reduces 16 pairs. Keep the first three
+            # 4-row channels free for the chain and draft. Each tree phase
+            # has one 16K-word input buffer and one 16K-word reply buffer.
+            ix = lanes(128)
+            rs_offset = 3 * 8 * 4096 + PHASE * (2 * 16384) + job * 128
+            owner = gl.load(peers + ix // 16).to(gl.pointer_type(gl.int64))
+            # Pair ranks (0,4), (1,5), ... inside each warp to preserve
+            # the original eight-way FP32 reduction order.
+            sender = rank % 4 * 2 + rank // 4
+            gl.atomic_store(
+                owner + rs_offset + sender * 16 + ix % 16,
+                gl.convert_layout(word, ix.type.layout),
+                sem="relaxed",
+                scope="sys",
+            )
+            # An early snapshot overlaps the local IPC loads with HC staging.
+            # Poll stale epochs only after all four warps have published.
+            M: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [4, 1], [1, 0])
+            peer_id = gl.arange(0, 8, layout=gl.SliceLayout(1, M))
+            stripe = gl.arange(0, 16, layout=gl.SliceLayout(0, M))
+            addr = me + rs_offset + peer_id[:, None] * 16 + stripe[None, :]
+            initial = gl.atomic_load(addr, sem="relaxed", scope="sys")
+        else:
+            targets = gl.load(peers + (rank + u) % 8).to(gl.pointer_type(gl.int64))
+            gl.atomic_store(
+                targets[:, None] + (PHASE * 8 + rank) * 4096 + i[None, :],
+                word[None, :] + u[:, None].to(gl.int64) * 0,
+                sem="relaxed",
+                scope="sys",
+            )
         if post_hc is not None:
             if job < R * 4:
                 offset = job // 4 * WIDTH + job % 4 * 2048 % WIDTH
@@ -138,25 +171,75 @@ def exchange_2048(
         if post_hc is not None:
             stage_tile_2048(up_tile, post_hc[2], job, 16)
         gl.barrier()
-        v = receive(me + (PHASE * 8 + u[:, None]) * 4096 + i[None, :], tag).to(gl.int32)
-        # Reduce the two independent lanes together in the original rank order.
-        low = (v << 16).to(gl.float32, bitcast=True)
-        high = (v & -65536).to(gl.float32, bitcast=True)
-        q0, q1 = gl.split(gl.sum(gl.join(low, high), 0))
-        a0 = gl.convert_layout(q0, d.type.layout)
-        a1 = gl.convert_layout(q1, d.type.layout)
+        if R == 16:
+            data = wait_tag(addr.to(gl.int64), initial, tag).to(gl.int32)
+            # One rank reduction for both BF16 channels. The two columns
+            # retain their independent FP32 sums and original rank order.
+            low = (data << 16).to(gl.float32, bitcast=True)
+            high = (data & -65536).to(gl.float32, bitcast=True)
+            joined = gl.sum(gl.join(low, high), 0)
+            q0, q1 = gl.split(joined)
+            v0 = gl.convert_layout(q0, stripe.type.layout)
+            v1 = gl.convert_layout(q1, stripe.type.layout)
+            b0 = v0.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.int64)
+            b1 = v1.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.int64)
+            reply = (tag.to(gl.int64) << 32) | (b1 << 16) | b0
+            target = gl.load(peers + (rank + peer_id) % 8).to(gl.pointer_type(gl.int64))
+            gl.atomic_store(
+                target[:, None] + rs_offset + 16384 + rank * 16 + stripe[None, :],
+                reply[None, :] + peer_id[:, None].to(gl.int64) * 0,
+                sem="relaxed",
+                scope="sys",
+            )
+            gl.barrier()
+            v = receive(me + rs_offset + 16384 + ix, tag).to(gl.int32)
+            if post_hc is not None:
+                # The reduction already returned two adjacent BF16 channels.
+                # Keep one word per lane through the local publication.
+                if PHASE == 0 and ws is not None:
+                    reply_row = ix // 16 + ix % 2 * 8
+                    reply_pair = job * 8 + ix // 2 % 2 * 4 + ix // 4 % 4
+                    reply_index = reply_row * 1024 + reply_pair
+                else:
+                    reply_index = job * 128 + ix
+                gl.store(dst.to(gl.pointer_type(gl.int32)) + reply_index, v)
+            else:
+                a0 = gl.convert_layout(
+                    (v << 16).to(gl.float32, bitcast=True), d.type.layout
+                )
+                a1 = gl.convert_layout(
+                    (v & -65536).to(gl.float32, bitcast=True), d.type.layout
+                )
+        else:
+            v = receive(me + (PHASE * 8 + u[:, None]) * 4096 + i[None, :], tag).to(
+                gl.int32
+            )
+            # Reduce the two independent lanes together in the original rank order.
+            low = (v << 16).to(gl.float32, bitcast=True)
+            high = (v & -65536).to(gl.float32, bitcast=True)
+            q0, q1 = gl.split(gl.sum(gl.join(low, high), 0))
+            a0 = gl.convert_layout(q0, d.type.layout)
+            a1 = gl.convert_layout(q1, d.type.layout)
         if write_streams:
             for h in gl.static_range(4):
                 n = (row * 4 + h) * 2048 + i * 2 % 2048
                 weight, y0, y1 = residual_tiles[h]
                 gl.store(dst + n, y0 + weight * bf(a0))
                 gl.store(dst + n + 1, y1 + weight * bf(a1))
-        else:
+        elif R != 16:
             # t.reduced has consecutive BF16 pairs in both projections.
             v0 = a0.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32)
             v1 = a1.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32)
             gl.store(dst.to(gl.pointer_type(gl.uint32)) + dst_i, v0 | (v1 << 16))
-    if not write_streams:
+        elif post_hc is None:
+            gl.store(dst + dst_i * 2, a0)
+            gl.store(dst + dst_i * 2 + 1, a1)
+    if R == 16 and not write_streams:
+        # Only CTAs 0..127 wrote reply tiles. The first 64 consume them
+        # in the mixer, and the full grid rejoins before HC-up.
+        if job < 128:
+            _publish(c + 16, 64, 128)
+    elif not write_streams:
         # Only the four residual streams per row need the reduced output.
         _publish(c + 16, R * 4, active)
     if post_hc is not None:
@@ -171,7 +254,7 @@ def qwen4_embedding_tp8(
     # rank publishes before reading all eight contributors for that slice.
     pid = gl.program_id(0)
     tag = gl.load(epochs + pid) + 1
-    gl.static_assert(R == 4)
+    gl.static_assert(R == 4 or R == 16)
     width: gl.constexpr = B * (R // 4)
     offset = _EMBED_OFFSET_2048 + (tag & 1) * 8 * 16384
     me = gl.load(peers + rank).to(gl.pointer_type(gl.int64)) + offset
@@ -221,7 +304,7 @@ def exchange_2560(
         [1, 1], [1, 32], [4, 1] if R >= 4 else [2, 2], [1, 0]
     )
     u = gl.arange(0, 8, layout=gl.SliceLayout(1, L))
-    B: gl.constexpr = 128 if CHAIN else 64
+    B: gl.constexpr = 256 if R == 16 else (128 if CHAIN else 64)
     d = lanes(B) if CHAIN else gl.arange(0, B, layout=gl.SliceLayout(0, L))
     write_streams: gl.constexpr = inject is not None
     for original in range(gl.program_id(0), R * (1280 // B), gl.num_programs(0)):
@@ -244,7 +327,7 @@ def exchange_2560(
             lo = x.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.int64)
             hi = y.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.int64)
             word = (tag.to(gl.int64) << 32) | (hi << 16) | lo
-        if CHAIN:
+        if R == 16 or CHAIN:
             # Each peer reduces 16 pairs per stripe. Keep the first three
             # direct channels free for the draft. Each reduction phase
             # has one 20K-word input buffer and one 20K-word reply buffer.
@@ -281,7 +364,7 @@ def exchange_2560(
                     ),
                 )
         gl.barrier()
-        if CHAIN:
+        if R == 16 or CHAIN:
             # One load per lane, two rank contributions in each warp.
             M: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [4, 1], [1, 0])
             peer_id = gl.arange(0, 8, layout=gl.SliceLayout(1, M))
@@ -421,7 +504,7 @@ def qwen38_embedding_tp8(
 ):
     # Each CTA owns a fixed slice and advances its own generation. Each
     # rank publishes before reading all eight contributors for that slice.
-    gl.static_assert(R == 4 or R == 6)
+    gl.static_assert(R == 4 or R == 6 or R == 16)
     width: gl.constexpr = 64 if R == 6 else B * (R // 4)
     for pid in range(gl.program_id(0), R * 1280 // width, gl.num_programs(0)):
         tag = gl.load(epochs + pid) + 1

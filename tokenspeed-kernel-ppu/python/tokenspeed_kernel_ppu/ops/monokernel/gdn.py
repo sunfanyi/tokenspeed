@@ -29,6 +29,8 @@ from tokenspeed_kernel_ppu.ops.monokernel.peer import begin, receive
 from tokenspeed_kernel_ppu.ops.monokernel.primitives import (
     _gdn_head_channels,
     _gdn_head_sum_squares,
+    _tree_fp_offset,
+    _tree_positions,
     bf,
     lanes,
     mma,
@@ -45,6 +47,7 @@ from tokenspeed_kernel_ppu.ops.monokernel.projection import (
     project_tiles_2560,
     quant_2048,
     quant_2560,
+    reduce_tiles_2560,
     stage_block_qkv_2048,
 )
 from tokenspeed_kernel_ppu.ops.monokernel.sync import _publish, _sync, grid_sync
@@ -164,19 +167,24 @@ def _reduce_qkv(T, W, i, t, R: gl.constexpr, HEADS: gl.constexpr):
 
 
 @gluon.jit
-def _convolve(W, G, T, page, i, t, head, R: gl.constexpr, HEADS: gl.constexpr):
-    Conv, _, _, Windows, Dest, Replay, Strides = G
+def _convolve(W, G, T, page, i, t, head, path, R: gl.constexpr, HEADS: gl.constexpr):
+    Conv, _, _, Windows, Dest, Replay, Strides = G[:7]
     ConvStride, ChanStride, WinStride, DstStride, RepStride, _ = Strides
     at = Conv + page * ConvStride + i * ChanStride
     # Recompute the overlapping taps to avoid a projection spill and
     # a grid barrier. Negative positions index the committed conv window.
     # One 16-byte vector per channel, in tap order.
     weights = fragment(W[5], head * 4)
-    positions = (t - 3, t - 2, t - 1, t)
+    positions = _tree_positions(path, t) if R == 16 else (t - 3, t - 2, t - 1, t)
     taps = ()
     for j in gl.static_range(4):
         pos = positions[j]
-        if pos >= 0:
+        if R == 16:
+            sample = _reduce_qkv(T, W, i, gl.maximum(pos, 0), R, HEADS)
+            if j != 3:
+                old = gl.load(at + (pos + 3) * WinStride, (page >= 0) & (pos < 0), 0)
+                sample = gl.where(pos >= 0, sample, old)
+        elif pos >= 0:
             sample = _reduce_qkv(T, W, i, pos, R, HEADS)
         else:
             sample = gl.load(at + (pos + 3) * WinStride, page >= 0, 0)
@@ -205,6 +213,61 @@ def _convolve(W, G, T, page, i, t, head, R: gl.constexpr, HEADS: gl.constexpr):
 
 
 @gluon.jit
+def _tree_recurrence(
+    parent,
+    rows,
+    k,
+    h,
+    initial,
+    T,
+    decay,
+    update,
+    HEADS: gl.constexpr,
+    GROUP: gl.constexpr,
+):
+    # A warp owns one or two complete V rows. Parent snapshots stay
+    # local to their owning warp, with a 32 or 64 KiB footprint per CTA.
+    V_WIDTH: gl.constexpr = HEADS * 128
+    layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=4, per_phase=1, max_phase=1, order=[1, 0]
+    )
+    snapshots = gl.allocate_shared_memory(gl.float32, [16, rows.shape[0], 128], layout)
+    qi = h // (HEADS // 2) * 128 + k
+    # Root parent -1 aliases slot 15, which has no children and is
+    # overwritten only after the last read of a parent. No per-node branch.
+    snapshots.index(15).store(initial)
+    for start in range(0, 16, GROUP):
+        # Issue only the independent loads together. A parent can be
+        # the immediately preceding node, so read it after its update.
+        batch = ()
+        for j in gl.static_range(GROUP):
+            t = start + j
+            ptr = T.local + t * (512 + V_WIDTH)
+            batch += (
+                (
+                    gl.load(parent + t) & 15,
+                    gl.load(ptr + qi + 256),
+                    gl.load(ptr + qi),
+                    gl.load(ptr + 512 + rows),
+                    gl.load(decay + t * HEADS + h),
+                    gl.load(update + t * HEADS + h),
+                ),
+            )
+        outputs = ()
+        for j in gl.static_range(GROUP):
+            t = start + j
+            p, key, q, val, alpha, beta = batch[j]
+            state = snapshots.index(p).load(initial.type.layout) * alpha
+            change = (val - gl.sum(state * key[None, :], 1)) * beta
+            state += change[:, None] * key[None, :]
+            snapshots.index(t).store(state)
+            outputs += (gl.sum(state * q[None, :], 1),)
+        # Keep global stores out of the dependent parent updates.
+        for j in gl.static_range(GROUP):
+            gl.store(T.recurrent + (start + j) * V_WIDTH + rows, outputs[j])
+
+
+@gluon.jit
 def delta_2048(
     C,
     W,
@@ -214,9 +277,10 @@ def delta_2048(
     active: gl.constexpr = None,
     staged=None,
     block_norm: gl.constexpr = False,
+    wide_tree: gl.constexpr = False,
 ):
-    R: gl.constexpr = 4
-    _, State, Page, _, _, Replay, strides = G
+    R: gl.constexpr = 16 if len(G) == 9 else 4
+    _, State, Page, _, _, Replay, strides = G[:7]
     StateStride = strides[5]
     X = T.mixed
     Values = T.recurrent
@@ -229,7 +293,7 @@ def delta_2048(
     # CTAs need no gate inputs and can overlap the separate gate CTAs.
     if staged is not None:
         project_block_qkv_2048(A, T.partial, staged)
-    rows: gl.constexpr = 4
+    rows: gl.constexpr = 8 if wide_tree else 4
     state_ctas: gl.constexpr = 512 // rows
     pid = gl.program_id(0)
     page = gl.load(Page).to(gl.int64)
@@ -244,10 +308,14 @@ def delta_2048(
         (page >= 0) & (pid < state_ctas),
         0.0,
     ).to(gl.float32)
+    if R == 16:
+        # One scalar stays live across the projection. Only the first
+        # 128 CTAs consume it, eight per token.
+        path = gl.load(G[8] + pid // 8, pid < 128, 0).to(gl.int32)
     # Use the CTAs outside the 96 projection tiles to compute both
     # gates and write their raw BF16 replay inputs.
-    gate_start: gl.constexpr = 100
-    gate_count: gl.constexpr = 16
+    gate_start: gl.constexpr = 96 if R == 16 else 100
+    gate_count: gl.constexpr = 32 if R == 16 else 16
     if (pid >= gate_start) & (pid < gate_start + gate_count):
         for gate_pass in gl.static_range(R * 4 // gate_count):
             u = pid - gate_start + gate_pass * gate_count
@@ -259,8 +327,9 @@ def delta_2048(
             wb = gl.load(W[4] + h * 2048 + channels).to(gl.float32)
             a_value = gl.sum(features * wa, 0).to(gl.bfloat16)
             b_value = gl.sum(features * wb, 0).to(gl.bfloat16)
-            gl.store(T.ba + token * 8 + h, b_value)
-            gl.store(T.ba + token * 8 + 4 + h, a_value)
+            if R == 4:
+                gl.store(T.ba + token * 8 + h, b_value)
+                gl.store(T.ba + token * 8 + 4 + h, a_value)
             replay_base = Replay + token.to(gl.int64) * strides[4] + 768 + h
             gl.store(replay_base, a_value)
             gl.store(replay_base + 4, b_value)
@@ -273,47 +342,61 @@ def delta_2048(
             gl.store(update + u, beta)
     if staged is None:
         project_tiles_2048(A, W[0], None, T.partial, R, 1536, 2048, 4, True)
-    col = pid % 24
-    chunk = pid // 24
-    head = col // 2
-    if block_norm:
-        if pid < 96:
-            if col < 16:
-                leader = (chunk == 0) & (col % 2 == 0)
-                step = gl.where(leader, 2147483647 - 6, 1)
-                grid_sync((C + 2 + head).to(gl.int64), step)
-            else:
-                # The 32 gate tiles are needed only by the four spare
-                # normalizer CTAs. Release each tile as it becomes ready.
-                gl.barrier()
-                gl.atomic_add(C + 10, 1, sem="release", scope="gpu")
+    if R == 16:
+        _sync(C, active)
+        if pid < 128:
+            head = pid % 8
+            _convolve(
+                W, G, T, page, head * 128 + lanes(128), pid // 8, head, path, R, 4
+            )
+        # With eight rows the upper half of the grid can reduce the
+        # output gates concurrently with the tree recurrence.
+        if wide_tree:
+            gate_row = gl.where(pid >= state_ctas, pid - state_ctas, R)
+        else:
+            gate_row = pid
     else:
-        if pid < 96:
-            # A convolution needs two column tiles from each of four K splits.
-            # The four gates still read all eight tiles. The full-grid barrier
-            # before recurrence retires these nine counters before MoE reuses them.
-            group = gl.where(col < 16, col // 2, 8)
-            leader = (chunk == 0) & (col == group * 2)
-            participants = gl.where(group == 8, 32, 8)
-            step = gl.where(leader, 2147483647 - (participants - 2), 1)
-            grid_sync((C + 2 + group).to(gl.int64), step)
-    # The remaining 16 CTAs can hint the output projection immediately.
-    if pid >= 116:
-        prefetch_weight(W[2], pid - 116, 16, 2048 * 512)
-    # Two tiles per 128-channel head, two splits for the four windows.
-    if (col < 16) & (chunk < 2):
-        slot = chunk * 2 + col % 2
-        i = head * 128 + lanes(128)
-        for position_i in gl.static_range(4):
-            if slot == position_i:
-                _convolve(W, G, T, page, i, position_i, head, R, 4)
-    if block_norm:
-        gate_row = gl.where((pid >= 128) & (pid < 132), pid - 128, 4)
-        if gate_row < 4:
-            gate_step = gl.where(pid == 128, 2147483647 - 34, 1)
-            grid_sync((C + 10).to(gl.int64), gate_step)
-    else:
-        gate_row = gl.where((pid < 96) & (col == 16), chunk, 4)
+        col = pid % 24
+        chunk = pid // 24
+        head = col // 2
+        if block_norm:
+            if pid < 96:
+                if col < 16:
+                    leader = (chunk == 0) & (col % 2 == 0)
+                    step = gl.where(leader, 2147483647 - 6, 1)
+                    grid_sync((C + 2 + head).to(gl.int64), step)
+                else:
+                    # The 32 gate tiles are needed only by the four spare
+                    # normalizer CTAs. Release each tile as it becomes ready.
+                    gl.barrier()
+                    gl.atomic_add(C + 10, 1, sem="release", scope="gpu")
+        else:
+            if pid < 96:
+                # A convolution needs two column tiles from each of four K splits.
+                # The four gates still read all eight tiles. The full-grid barrier
+                # before recurrence retires these nine counters before MoE reuses them.
+                group = gl.where(col < 16, col // 2, 8)
+                leader = (chunk == 0) & (col == group * 2)
+                participants = gl.where(group == 8, 32, 8)
+                step = gl.where(leader, 2147483647 - (participants - 2), 1)
+                grid_sync((C + 2 + group).to(gl.int64), step)
+        # The remaining 16 CTAs can hint the output projection immediately.
+        if pid >= 116:
+            prefetch_weight(W[2], pid - 116, 16, 2048 * 512)
+        # Two tiles per 128-channel head, two splits for the four windows.
+        if (col < 16) & (chunk < 2):
+            slot = chunk * 2 + col % 2
+            i = head * 128 + lanes(128)
+            for position_i in gl.static_range(4):
+                if slot == position_i:
+                    _convolve(W, G, T, page, i, position_i, head, None, R, 4)
+        if block_norm:
+            gate_row = gl.where((pid >= 128) & (pid < 132), pid - 128, 4)
+            if gate_row < 4:
+                gate_step = gl.where(pid == 128, 2147483647 - 34, 1)
+                grid_sync((C + 10).to(gl.int64), gate_step)
+        else:
+            gate_row = gl.where((pid < 96) & (col == 16), chunk, 4)
     # Spread the HC down weights across the grid before the recurrence.
     prefetch_weight(hc_down, pid, 132, 8192 * 272 * 2)
     # One CTA per position keeps its gate values through recurrence.
@@ -325,36 +408,52 @@ def delta_2048(
     valid = gh[:, None] < 4
     gate = gl.full((4, 128), 0.0, gl.float32, layout=H)
     norm = gl.full((128,), 0.0, gl.float32, layout=d.type.layout)
+    if wide_tree:
+        _sync(C, active)
     if gate_row < R:
         gate = sigmoid(_reduce_qkv(T, W, 1024 + idx, gate_row, R, 4).to(gl.float32))
         norm = gl.load(W[6] + d).to(gl.float32)
     if block_norm:
+        gl.static_assert(R == 4)
         # All inputs to the recurrence are produced by CTAs 0..127.
         if pid < 128:
             _sync(C + 14, 128)
-    else:
+    elif not wide_tree:
         _sync(C, active)
+    if R == 16 and not wide_tree:
+        pre_o = preload_o_2048(W[2])
+    if wide_tree:
+        # The remaining CTAs can warm the O weights while the first
+        # two groups update the state and reduce the output gates.
+        first_idle: gl.constexpr = state_ctas + R
+        if pid >= first_idle:
+            prefetch_weight(W[2], pid - first_idle, 132 - first_idle, 2048 * 512)
     if pid < state_ctas:
         h = pid // (128 // rows)
-        qi = h // 2 * 128 + k
-        qs = ()
-        keys = ()
-        vals = ()
-        for t in gl.static_range(4):
-            ptr = T.local + t * 1024
-            qs += (gl.load(ptr + qi),)
-            keys += (gl.load(ptr + qi + 256),)
-            vals += (gl.load(ptr + 512 + state_i),)
-        for t in gl.static_range(4):
-            alpha = gl.load(decay + t * 4 + h)
-            beta = gl.load(update + t * 4 + h)
-            q = qs[t]
-            key = keys[t]
-            val = vals[t]
-            state *= alpha
-            change = (val - gl.sum(state * key[None, :], 1)) * beta
-            state += change[:, None] * key[None, :]
-            gl.store(Values + t * 512 + state_i, gl.sum(state * q[None, :], 1))
+        if R == 16:
+            _tree_recurrence(G[7], state_i, k, h, state, T, decay, update, 4, 4)
+        else:
+            qi = h // 2 * 128 + k
+            qs = ()
+            keys = ()
+            vals = ()
+            for t in gl.static_range(4):
+                ptr = T.local + t * 1024
+                qs += (gl.load(ptr + qi),)
+                keys += (gl.load(ptr + qi + 256),)
+                vals += (gl.load(ptr + 512 + state_i),)
+            for t in gl.static_range(4):
+                alpha = gl.load(decay + t * 4 + h)
+                beta = gl.load(update + t * 4 + h)
+                q = qs[t]
+                key = keys[t]
+                val = vals[t]
+                state *= alpha
+                change = (val - gl.sum(state * key[None, :], 1)) * beta
+                state += change[:, None] * key[None, :]
+                gl.store(Values + t * 512 + state_i, gl.sum(state * q[None, :], 1))
+    if wide_tree:
+        pre_o = preload_o_2048(W[2])
     if block_norm:
         # Only the four idle CTAs normalize the recurrent result. They
         # consume all rows before overwriting the projection scales.
@@ -365,7 +464,8 @@ def delta_2048(
             pre_o = ((lanes(128) * 0,) * 4,) * 4
     else:
         _sync(C, active)
-        pre_o = preload_o_2048(W[2])
+        if R == 4:
+            pre_o = preload_o_2048(W[2])
     t = gate_row
     if t < R:
         z = gl.load(Values + t * 512 + idx, valid, 0.0).to(gl.float32)
@@ -374,7 +474,10 @@ def delta_2048(
         v = bf(z * inv[:, None] * gate * norm[None, :])
         m = gl.maximum(1.0e-12, gl.max(gl.abs(v), None))
         gl.store(Scale + t, gl.div_rn(m, 448.0))
-        q_offset = t * 512 + idx
+        if R == 16:
+            q_offset = _tree_fp_offset(t, idx)
+        else:
+            q_offset = t * 512 + idx
         gl.store(
             A + q_offset,
             (v * gl.div_rn(448.0, m)).to(gl.float8e4nv).to(gl.uint8, bitcast=True),
@@ -404,6 +507,7 @@ def qwen4_gdn_tp8(
     ple,
     stage_qkv: gl.constexpr = False,
     block_hc: gl.constexpr = False,
+    wide_tree: gl.constexpr = False,
 ):
     # Ten blocks own the following layer's PLE projection. They meet only
     # at their own reduction barrier and never enter a GDN barrier.
@@ -412,7 +516,7 @@ def qwen4_gdn_tp8(
         if gl.program_id(0) >= 132:
             _ple_tp8_2048(peers, rank, c, ple, gl.program_id(0) - 132, 8)
             return
-    R: gl.constexpr = 4
+    R: gl.constexpr = 16 if len(state) == 9 else 4
     staged = stage_block_qkv_2048(c, w[0]) if stage_qkv else None
     begin(c)
     if not prepared:
@@ -438,6 +542,7 @@ def qwen4_gdn_tp8(
         active,
         staged,
         block_norm=block_hc,
+        wide_tree=wide_tree,
     )
     finish_2048(
         c,
@@ -493,13 +598,15 @@ def delta_2560(
     W,
     G,
     T,
+    hc_down,
     peers=None,
     rank=0,
     active: gl.constexpr = None,
     ROWS: gl.constexpr = 4,
+    wide_tree: gl.constexpr = False,
 ):
-    R: gl.constexpr = ROWS
-    _, State, Page, _, _, Replay, strides = G
+    R: gl.constexpr = 16 if len(G) == 9 else ROWS
+    _, State, Page, _, _, Replay, strides = G[:7]
     StateStride = strides[5]
     X = T.mixed
     Values = T.recurrent
@@ -512,51 +619,69 @@ def delta_2560(
     page_base = State + page * StateStride
     L: gl.constexpr = gl.BlockedLayout([1, 4], [1, 32], [4, 1], [1, 0])
     k = gl.arange(0, 128, layout=gl.SliceLayout(0, L))
-    # Load the eight independent state rows per CTA while the
-    # activation is quantized on the first R CTAs.
-    state_i = pid * 8 + gl.arange(0, 8, layout=gl.SliceLayout(1, L))
-    state = gl.load(
-        page_base + state_i[:, None] * 128 + k[None, :],
-        (pid < 96) & (page >= 0),
-        0.0,
-    ).to(gl.float32)
+    if R != 16 or wide_tree:
+        # Load the eight independent state rows per CTA while the
+        # activation is quantized on the first R CTAs.
+        state_i = pid * 8 + gl.arange(0, 8, layout=gl.SliceLayout(1, L))
+        state = gl.load(
+            page_base + state_i[:, None] * 128 + k[None, :],
+            (pid < 96) & (page >= 0),
+            0.0,
+        ).to(gl.float32)
     quant_2560(C, X, A, Scale, R, 2560)
     project_tiles_2560(A, W[0], None, T.partial, R, 2048, 2560, 4, True)
-    # Four K splits of 32 column tiles. Only the producers of Q/K
-    # (8 columns), V (12), or the output gate (12) need to meet.
-    col = pid % 32
-    split = pid // 32
-    if pid < 128:
-        group = gl.where(col < 8, 0, gl.where(col < 20, 1, 2))
-        leader = (pid == 0) | (pid == 8) | (pid == 20)
-        step = gl.where(leader, 2147483647 - gl.where(col < 8, 30, 46), 1)
-        counter = C + 2 + group
-        if R == 6:
-            # Only the three splits with convolution or gate readers
-            # wait. All producers meet again before counter reuse.
-            if (col < 22) & (split < 3):
-                grid_sync(counter.to(gl.int64), step)
-            else:
-                gl.barrier()
-                gl.atomic_add(counter, 1, sem="release", scope="gpu")
+    if R == 16:
+        _sync(C)
+        for job in range(pid, 160, gl.num_programs(0)):
+            head = job % 10
+            path = gl.load(G[8] + job // 10).to(gl.int32)
+            _convolve(
+                W, G, T, page, head * 128 + lanes(128), job // 10, head, path, R, 6
+            )
+        # Use the CTAs outside the 96 recurrent tiles to hold the gates.
+        if wide_tree:
+            gate_row = gl.where(pid >= 96, pid - 96, R)
         else:
-            grid_sync(counter.to(gl.int64), step)
-    if (col < 20) & (split < R // 2):
-        head = col // 2
-        slot = split * 2 + col % 2
-        for pos in gl.static_range(R):
-            if slot == pos:
-                _convolve(W, G, T, page, head * 128 + lanes(128), pos, head, R, 6)
-    if R == 6:
-        # Use spare CTAs above the 128 projection tiles for the first
-        # A/B dots. Gate producers retain the remaining dots.
-        gate_row = gl.where((col >= 20) & (col < 22), split * 2 + col - 20, R)
-        u = gl.where((col >= 22) & (col < 31), split * 9 + col - 22, -1)
-        spare = gl.num_programs(0) - 128
-        u = gl.where(pid >= 128, pid - 128, gl.where(u >= spare, u, -1))
+            gate_row = pid
+        u = pid
     else:
-        gate_row = gl.where((pid < 128) & (col == 20), split, 4)
-        u = gl.where(col < 20, (split - 2) * 20 + col, -1)
+        # Four K splits of 32 column tiles. Only the producers of Q/K
+        # (8 columns), V (12), or the output gate (12) need to meet.
+        col = pid % 32
+        split = pid // 32
+        if pid < 128:
+            group = gl.where(col < 8, 0, gl.where(col < 20, 1, 2))
+            leader = (pid == 0) | (pid == 8) | (pid == 20)
+            step = gl.where(leader, 2147483647 - gl.where(col < 8, 30, 46), 1)
+            counter = C + 2 + group
+            if R == 6:
+                # Only the three splits with convolution or gate readers
+                # wait. All producers meet again before counter reuse.
+                if (col < 22) & (split < 3):
+                    grid_sync(counter.to(gl.int64), step)
+                else:
+                    gl.barrier()
+                    gl.atomic_add(counter, 1, sem="release", scope="gpu")
+            else:
+                grid_sync(counter.to(gl.int64), step)
+        if (col < 20) & (split < R // 2):
+            head = col // 2
+            slot = split * 2 + col % 2
+            for pos in gl.static_range(R):
+                if slot == pos:
+                    _convolve(
+                        W, G, T, page, head * 128 + lanes(128), pos, head, None, R, 6
+                    )
+        if R == 6:
+            # Use spare CTAs above the 128 projection tiles for the first
+            # A/B dots. Gate producers retain the remaining dots.
+            gate_row = gl.where((col >= 20) & (col < 22), split * 2 + col - 20, R)
+            u = gl.where((col >= 22) & (col < 31), split * 9 + col - 22, -1)
+            spare = gl.num_programs(0) - 128
+            u = gl.where(pid >= 128, pid - 128, gl.where(u >= spare, u, -1))
+        else:
+            gate_row = gl.where((pid < 128) & (col == 20), split, 4)
+            u = gl.where(col < 20, (split - 2) * 20 + col, -1)
     if (u >= 0) & (u < R * 6):
         h = u % 6
         token = u // 6
@@ -603,15 +728,31 @@ def delta_2560(
         norm = gl.load(W[6] + d).to(gl.float32)
     prefetch_weight(W[2], pid, 132, 2560 * 768)
     _sync(C, active)
-    if pid < 96:
+    if wide_tree:
+        if pid < 96:
+            # Two nodes at a time keep the unrolled working set small
+            # with two V rows per warp and six heads per shard.
+            _tree_recurrence(G[7], state_i, k, pid // 16, state, T, decay, update, 6, 2)
+    elif R == 16:
+        # Keep the 32 KiB snapshot budget of four value rows per CTA.
+        for job in range(pid, 192, gl.num_programs(0)):
+            state_i = job * 4 + gl.arange(0, 4, layout=gl.SliceLayout(1, L))
+            state = gl.load(
+                page_base + state_i[:, None] * 128 + k[None, :],
+                page >= 0,
+                0.0,
+            ).to(gl.float32)
+            _tree_recurrence(G[7], state_i, k, job // 32, state, T, decay, update, 6, 4)
+    elif pid < 96:
         # Two rows per warp fit all six heads in a single wave.
         _chain_recurrence_2560(state_i, k, pid // 16, state, T, decay, update, R)
     # Six-row stripes can read the independent O weights while the
     # remaining recurrent CTAs finish. Only z depends on their stores.
     if R != 6:
         _sync(C, active)
-    tile = (pid % 4) * (gl.num_programs(0) // 4) + pid // 4
-    pre = _pre_o_2560(W[2], tile)
+    if R != 16:
+        tile = (pid % 4) * (gl.num_programs(0) // 4) + pid // 4
+        pre = _pre_o_2560(W[2], tile)
     if R == 6:
         _sync(C, active)
     t = gate_row
@@ -622,14 +763,23 @@ def delta_2560(
         v = bf(z * inv[:, None] * gate * norm[None, :])
         m = gl.maximum(1.0e-12, gl.max(gl.abs(v), None))
         gl.store(Scale + t, gl.div_rn(m, 448.0))
-        q_offset = t * 768 + idx
+        if R == 16:
+            q_offset = _tree_fp_offset(t, idx)
+        else:
+            q_offset = t * 768 + idx
         gl.store(
             A + q_offset,
             (v * gl.div_rn(448.0, m)).to(gl.float8e4nv).to(gl.uint8, bitcast=True),
             valid,
         )
     _sync(C, active)
-    _chain_o_2560(C, T, W, pre, R, peers, rank)
+    if R != 16:
+        _chain_o_2560(C, T, W, pre, R, peers, rank)
+    else:
+        project_tiles_2560(A, W[2], None, T.partial, R, 2560, 768, 4, True)
+        _sync(C)
+        reduce_tiles_2560(T.partial, T.local, Scale, W[3], R, 2560, 4)
+        _sync(C)
 
 
 @gluon.jit(do_not_specialize=["rank"])
@@ -652,10 +802,10 @@ def qwen38_gdn_tp8(
     ple,
     ROWS: gl.constexpr = 4,
     block_hc: gl.constexpr = False,
+    wide_tree: gl.constexpr = False,
 ):
-    gl.static_assert(ple is None)
     active: gl.constexpr = None
-    R: gl.constexpr = ROWS
+    R: gl.constexpr = 16 if len(state) == 9 else ROWS
     if not prepared:
         mixer_2560(
             c, x, hc[0], t, R, WIDTH, 0, False, next_projection=w[0], active=active
@@ -664,7 +814,7 @@ def qwen38_gdn_tp8(
     # spills at block entry. The quantization fence publishes the epoch
     # before any output projection can read it.
     begin(c)
-    delta_2560(c, w, state, t, peers, rank, active, R)
+    delta_2560(c, w, state, t, hc[1][1], peers, rank, active, R, wide_tree)
     finish_2560(
         c,
         peers,
@@ -679,6 +829,8 @@ def qwen38_gdn_tp8(
         R,
         WIDTH,
         False,
+        w[3],
+        None,
         next_hc,
         continuation,
         active,

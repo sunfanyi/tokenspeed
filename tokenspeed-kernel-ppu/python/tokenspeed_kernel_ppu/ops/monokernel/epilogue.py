@@ -37,6 +37,7 @@ from tokenspeed_kernel_ppu.ops.monokernel.moe import (
     _route_top8_2048,
     _route_top10_2560,
     fragment,
+    tree_moe_tp8_2048,
     tree_moe_tp8_2560,
 )
 from tokenspeed_kernel_ppu.ops.monokernel.primitives import (
@@ -113,6 +114,19 @@ def finish_2048(
     )
     if DRAFT:
         draft_moe_2048(c, t, experts, s, R)
+    elif R == 16:
+        pairs = tree_moe_tp8_2048(
+            t.mixed,
+            experts,
+            s,
+            t.local,
+            c,
+            next_hc,
+            prefetched[2],
+            active,
+            REGISTER_PAIR=True,
+            packed_router=t.partial,
+        )
     else:
         gl.static_assert(R == 4)
         _qwen4_moe_tp8(
@@ -146,8 +160,13 @@ def finish_2048(
             projection_tile=prefetched[2],
             active=active,
         )
-    gl.barrier()
-    source = t.local
+    # Each tree CTA owns a complete TP publication in its registers.
+    DIRECT: gl.constexpr = R == 16 and not DRAFT
+    if not DIRECT:
+        gl.barrier()
+        source = t.local
+    else:
+        source = pairs
     if continuation is None:
         exchange_2048(
             c,
@@ -162,6 +181,7 @@ def finish_2048(
             t.residual,
             t.inject,
             next_hc=next_hc,
+            REGISTER_PAIR=DIRECT,
         )
     else:
         # The MoE sum feeds the next layer's input HC. Preserve the four
@@ -178,6 +198,7 @@ def finish_2048(
             residual=t.residual,
             post_hc=follow,
             next_hc=next_hc,
+            REGISTER_PAIR=DIRECT,
         )
         mixer_2048(
             c,
@@ -244,13 +265,61 @@ def _draft_projection_2048(parts, N: gl.constexpr, R: gl.constexpr = 1):
 
 
 @gluon.jit
+def _draft_down_fragment(a, w, expert, tile, lane, task, HIDDEN: gl.constexpr):
+    STEPS: gl.constexpr = HIDDEN // 512
+    zero = gl.full((128,), 0.0, gl.float32, layout=lane.type.layout)
+    acc = (zero,) * 8
+    for j in gl.static_range(STEPS):
+        p = a + (task * STEPS + j) * 8 + lane % 4
+        v = fragment(w, ((expert * (HIDDEN // 64) + tile) * STEPS + j) * 4)
+        acc = mma(gl.load(p), gl.load(p + 4), v, acc, False)
+    return (acc[0], acc[1], acc[4], acc[5])
+
+
+@gluon.jit
+def _draft_tree_down_2048(t, weight, s):
+    pid = gl.program_id(0)
+    if pid < 128:
+        # One CTA publishes 64 channels for one row. Accumulate in the same
+        # order as the shared path and eight stored expert projections.
+        lane = lanes(128)
+        row = pid // 32
+        tile = pid % 32
+        a = t.normal.to(gl.pointer_type(gl.int32)) + row * 288
+        down = weight.to(gl.pointer_type(gl.int32))
+        shared = _draft_down_fragment(a, down, 256, tile, lane, 8, 2048)
+        factor = sigmoid(gl.load(t.qkv + 384 + row).to(gl.float32))
+        total = ()
+        for i in gl.static_range(4):
+            total += (shared[i] * factor,)
+        for start in range(0, 8, 4):
+            for j in gl.static_range(4):
+                route = start + j
+                expert = gl.load(s.ids + row * 8 + route)
+                prob = gl.load(s.probs + row * 8 + route)
+                value = _draft_down_fragment(a, down, expert, tile, lane, route, 2048)
+                updated = ()
+                for i in gl.static_range(4):
+                    updated += (total[i] + value[i] * prob,)
+                total = updated
+        for i in gl.static_range(4):
+            n = lane // 32 * 16 + lane % 4 * 2 + i % 2 + i // 2 * 8
+            gl.store(t.local + pid * 64 + n, total[i], lane % 32 < 4)
+
+
+@gluon.jit
 def draft_moe_2048(c, t, w, s, R: gl.constexpr = 1):
-    gl.static_assert(R == 1)
+    # A tree step projects the four live branches together. Routing and
+    # BF16 rounding still apply separately to each branch.
+    gl.static_assert(R == 1 or R == 4)
     pid = gl.program_id(0)
     project_tiles_2048(t.mixed, w[0], None, t.partial, R, 448, 2048, 16, False)
     # Only the routing, activation and final mixing CTAs need to wait.
     # A full grid barrier separates successive uses of c + 48.
-    _publish(c + 48, 3)
+    if R == 1:
+        _publish(c + 48, 3)
+    else:
+        _sync(c)
     row = pid % R
     parts = t.partial + row * 448
     if pid < R:
@@ -269,14 +338,17 @@ def draft_moe_2048(c, t, w, s, R: gl.constexpr = 1):
     L: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0])
     d = gl.arange(0, 64, layout=gl.SliceLayout(0, L))
     dense_expert(t.mixed, w[1], s.ids, s.parts, True, R, 2048)
-    _publish(c + 48, 8)
+    if R == 1:
+        _publish(c + 48, 8)
+    else:
+        _sync(c)
     if pid < R * 8:
         sp = gl.arange(0, 8, layout=gl.SliceLayout(1, L))
         ptr = s.parts + (pid * 8 + sp[:, None]) * 128 + d[None, :]
         g = bf(gl.sum(gl.load(ptr), 0))
         u = bf(gl.sum(gl.load(ptr + 64), 0))
         gl.store(t.normal + (pid + pid // 8) * 64 + d, g * sigmoid(g) * u)
-    else:
+    elif R == 1:
         # Warm the selected experts' BF16 down matrices as eight CTAs
         # finish the SwiGLU. Each helper touches exactly two 64x64 tiles.
         if pid < 136:
@@ -285,16 +357,19 @@ def draft_moe_2048(c, t, w, s, R: gl.constexpr = 1):
             base = (expert * 16 + pair % 16) * 8192
             prefetch_weight(w[2] + base, 0, 1, 16384)
     _sync(c)
-    dense_expert(t.normal, w[2], s.ids, t.partial, False, R, 2048)
-    _publish(c + 48, 16)
-    # For one live row, spread the nine projections over the whole grid.
-    if pid < 16:
-        i = pid * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, L))
-        base = t.partial + i
-        v = gl.load(base + 8 * 2048) * sigmoid(gl.load(t.qkv + 384).to(gl.float32))
-        for k in gl.static_range(8):
-            v += gl.load(base + k * 2048) * gl.load(s.probs + k)
-        gl.store(t.local + i, v)
+    if R == 4:
+        _draft_tree_down_2048(t, w[2], s)
+    else:
+        dense_expert(t.normal, w[2], s.ids, t.partial, False, R, 2048)
+        _publish(c + 48, 16)
+        # For one live row, spread the nine projections over the whole grid.
+        if pid < 16:
+            i = pid * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, L))
+            base = t.partial + i
+            v = gl.load(base + 8 * 2048) * sigmoid(gl.load(t.qkv + 384).to(gl.float32))
+            for k in gl.static_range(8):
+                v += gl.load(base + k * 2048) * gl.load(s.probs + k)
+            gl.store(t.local + i, v)
 
 
 @gluon.jit
@@ -312,6 +387,8 @@ def finish_2560(
     R: gl.constexpr,
     WIDTH: gl.constexpr,
     DRAFT: gl.constexpr,
+    out_scale,
+    projected=None,
     next_hc=None,
     continuation=None,
     active: gl.constexpr = None,
@@ -326,7 +403,7 @@ def finish_2560(
         _prefetch_owned_hc_2560(w[1], rank)
     else:
         prefetch_weight(w[1], gl.program_id(0), 132, 336 * 10240 * 2)
-    chain: gl.constexpr = not DRAFT
+    chain: gl.constexpr = not DRAFT and R != 16
     up = (_stage_chain_up_2560(w[2], rank), peers, rank) if chain else None
     if not block_hc:
         exchange_2560(
@@ -438,7 +515,38 @@ def _draft_projection_2560(parts, N: gl.constexpr, R: gl.constexpr):
 
 
 @gluon.jit
+def _draft_tree_down_2560(t, weight, s):
+    for job in range(gl.program_id(0), 4 * 40, gl.num_programs(0)):
+        # The shared path and all ten routes contribute to a single
+        # 64-column tile. Avoid materializing eleven down projections.
+        lane = lanes(128)
+        row = job // 40
+        tile = job % 40
+        a = t.normal.to(gl.pointer_type(gl.int32)) + row * 440
+        down = weight.to(gl.pointer_type(gl.int32))
+        shared = _draft_down_fragment(a, down, 512, tile, lane, 10, 2560)
+        factor = sigmoid(gl.load(t.qkv + 672 + row).to(gl.float32))
+        total = ()
+        for i in gl.static_range(4):
+            total += (shared[i] * factor,)
+        for start in range(0, 10, 2):
+            for j in gl.static_range(2):
+                route = start + j
+                expert = gl.load(s.ids + row * 10 + route)
+                prob = gl.load(s.probs + row * 10 + route)
+                value = _draft_down_fragment(a, down, expert, tile, lane, route, 2560)
+                updated = ()
+                for i in gl.static_range(4):
+                    updated += (total[i] + value[i] * prob,)
+                total = updated
+        for i in gl.static_range(4):
+            n = lane // 32 * 16 + lane % 4 * 2 + i % 2 + i // 2 * 8
+            gl.store(t.local + job * 64 + n, total[i], lane % 32 < 4)
+
+
+@gluon.jit
 def draft_moe_2560(c, t, w, s, R: gl.constexpr = 1, draft_send=None):
+    gl.static_assert(R == 1 or R == 4)
     pid = gl.program_id(0)
     project_tiles_2560(t.mixed, w[0], None, t.partial, R, 704, 2560, 10, False)
     _sync(c)
@@ -468,16 +576,19 @@ def draft_moe_2560(c, t, w, s, R: gl.constexpr = 1, draft_send=None):
         u = bf(gl.sum(gl.load(ptr + 80, d[None, :] < 80, 0.0), 0))
         gl.store(t.normal + (pid + pid // 10) * 80 + d, g * sigmoid(g) * u, d < 80)
     _sync(c)
-    dense_expert(t.normal, w[2], s.ids, t.partial, False, R, 2560)
-    _sync(c)
-    if pid < 20:
-        i = pid * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, L))
-        base = t.partial + i
-        v = gl.load(base + 10 * 2560) * sigmoid(gl.load(t.qkv + 672).to(gl.float32))
-        for k in gl.static_range(10):
-            v += gl.load(base + k * 2560) * gl.load(s.probs + k)
-        if draft_send is not None:
-            links, sender = draft_send
-            _draft_publish_2560(c, links, sender, pid, v, 128, 1)
-        else:
-            gl.store(t.local + i, v)
+    if R == 4:
+        _draft_tree_down_2560(t, w[2], s)
+    else:
+        dense_expert(t.normal, w[2], s.ids, t.partial, False, R, 2560)
+        _sync(c)
+        if pid < 20:
+            i = pid * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, L))
+            base = t.partial + i
+            v = gl.load(base + 10 * 2560) * sigmoid(gl.load(t.qkv + 672).to(gl.float32))
+            for k in gl.static_range(10):
+                v += gl.load(base + k * 2560) * gl.load(s.probs + k)
+            if draft_send is not None:
+                links, sender = draft_send
+                _draft_publish_2560(c, links, sender, pid, v, 128, 1)
+            else:
+                gl.store(t.local + i, v)

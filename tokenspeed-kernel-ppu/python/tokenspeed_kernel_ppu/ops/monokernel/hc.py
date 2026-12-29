@@ -29,6 +29,7 @@ from tokenspeed_kernel_ppu.ops.monokernel.moe import (
 )
 from tokenspeed_kernel_ppu.ops.monokernel.peer import receive
 from tokenspeed_kernel_ppu.ops.monokernel.primitives import (
+    _hc_a_offset,
     bf,
     lanes,
     mma,
@@ -72,6 +73,9 @@ def mix_up_2048(
     normal,
     out,
     R: gl.constexpr,
+    packed: gl.constexpr = False,
+    draft_pairs: gl.constexpr = False,
+    router_input=None,
 ):
     # Each lane accumulates all four streams in order without a CTA reduction.
     idx = lanes(128)
@@ -82,26 +86,56 @@ def mix_up_2048(
     tile = gl.program_id(0)
     if tile < 128:
         n = tile * 16 + idx // 32 * 4 + off
-        residual = ()
-        for v in gl.static_range(4):
-            residual += (gl.load(normal + row * 8192 + v * 2048 + n),)
+        if R != 16:
+            residual = ()
+            for v in gl.static_range(4):
+                residual += (gl.load(normal + row * 8192 + v * 2048 + n),)
         acc = (gl.full((128,), 0.0, gl.float32, layout=idx.type.layout),) * 8
         for j in gl.static_range(16):
             b = pre[j]
-            ai = xx + (row * 16 + j) * 8 + off
-            acc = mma_rows(ai, b, acc, False, 16, False)
-        total = gl.full((128,), 0.0, gl.float32, layout=idx.type.layout)
-        for v in gl.static_range(4):
-            z = residual[v].to(gl.float32)
-            part = z * sigmoid(bf(acc[v % 2 + v // 2 * 4]))
-            total = total + part
-        loc = row * 2048 + n
-        activated = (total * 0.25).to(gl.bfloat16)
-        gl.store(out + loc, activated, lane // 4 < R)
+            if R == 16:
+                # All warps use the same A tile, with different B tiles.
+                a = fragment(xx, j, 0)
+                acc = mma(a[0], a[2], b, acc, False, a[1], a[3])
+            else:
+                ai = xx + (row * 16 + j) * 8 + off
+                acc = mma_rows(ai, b, acc, False, 16, False)
+        values = ()
+        for h in gl.static_range(2 if R == 16 else 1):
+            rr = row + 8 * h
+            total = gl.full((128,), 0.0, gl.float32, layout=idx.type.layout)
+            for v in gl.static_range(4):
+                if R == 16:
+                    if packed:
+                        z_idx = _hc_a_offset(rr, v * 2048 + n)
+                    else:
+                        z_idx = rr * 8192 + v * 2048 + n
+                    z = gl.load(normal + z_idx).to(gl.float32)
+                else:
+                    z = residual[v].to(gl.float32)
+                part = z * sigmoid(bf(acc[v % 2 + v // 2 * 4 + 2 * h]))
+                total = total + part
+            if draft_pairs:
+                # Per K step, place columns (2i, 2i+1, 2i+8, 2i+9)
+                # next to one another for a single load in _draft_pair.
+                gl.static_assert(R == 4)
+                loc = tile * 64 + rr * 16 + n % 8 // 2 * 4 + n % 16 // 8 * 2 + n % 2
+            else:
+                loc = rr * 2048 + n
+            activated = (total * 0.25).to(gl.bfloat16)
+            gl.store(out + loc, activated, lane // 4 < R)
+            if router_input is not None:
+                values += (activated,)
+        if router_input is not None:
+            # The router consumes the same BF16 values in MMA operand order.
+            # Reuse 64 KiB of completed HC-down partials until routing ends.
+            gl.static_assert(R == 16)
+            for h in gl.static_range(2):
+                gl.store(router_input + _hc_a_offset(row + h * 8, n), values[h])
 
 
 @gluon.jit
-def _hc_down(x, w, tmp, R: gl.constexpr, HIDDEN: gl.constexpr):
+def _hc_down(x, w, tmp, R: gl.constexpr, packed: gl.constexpr, HIDDEN: gl.constexpr):
     U: gl.constexpr = 16 if HIDDEN == 2048 else 8
     TILES: gl.constexpr = HIDDEN // 128 + 1
     STEPS: gl.constexpr = HIDDEN // 64
@@ -116,18 +150,44 @@ def _hc_down(x, w, tmp, R: gl.constexpr, HIDDEN: gl.constexpr):
     n0 = ordinal % TILES * 16 + off * 2
     xx = x.to(gl.pointer_type(gl.int32))
     ww = w.to(gl.pointer_type(gl.int32))
+    if packed:
+        # One CTA can straddle two split groups.
+        L: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [4, 1], [1, 0])
+        i = gl.arange(0, 128, layout=gl.SliceLayout(1, L))
+        word = gl.arange(0, 4, layout=gl.SliceLayout(0, L))
+        k_base = (pid * 4 + i // 32) // TILES * 128 + i % 32 * 4
+        a_tile = xx + k_base[:, None] + word[None, :]
     # 16 K splits times TILES column tiles, packed four per CTA.
     if pid < 4 * TILES:
         acc = (gl.full((128,), 0.0, gl.float32, layout=idx.type.layout),) * 8
         for start in range(0, STEPS, U):
             for j in gl.static_range(U):
-                ai = xx + (row * (HIDDEN // 4) + split + (start + j) * 16) * 8 + off
-                # Start activation reads before fetching the weight fragment.
-                a0 = gl.load(ai)
-                a2 = gl.load(ai + 4)
-                b = fragment(ww, (pid * STEPS + start + j) * 4)
-                acc = mma(a0, a2, b, acc, False)
-        if HIDDEN == 2048 and R == 4:
+                if packed:
+                    a = unpack_fragment(gl.load(a_tile + (start + j) * 16 * 128))
+                    b = fragment(ww, (pid * STEPS + start + j) * 4)
+                    acc = mma(a[0], a[2], b, acc, False, a[1], a[3])
+                else:
+                    ai = xx + (row * (HIDDEN // 4) + split + (start + j) * 16) * 8 + off
+                    # Start activation reads before fetching the weight fragment.
+                    a0 = gl.load(ai)
+                    a2 = gl.load(ai + 4)
+                    b = fragment(ww, (pid * STEPS + start + j) * 4)
+                    if R == 16:
+                        a1 = gl.load(ai + 8 * (HIDDEN // 4) * 8)
+                        a3 = gl.load(ai + 8 * (HIDDEN // 4) * 8 + 4)
+                        acc = mma(a0, a2, b, acc, False, a1, a3)
+                    else:
+                        acc = mma(a0, a2, b, acc, False)
+        if R == 16:
+            # Each lane's eight accumulators are already in the order needed
+            # by the next projection. Adjacent lane records form one stripe.
+            even = gl.join(gl.join(acc[0], acc[4]), gl.join(acc[2], acc[6]))
+            odd = gl.join(gl.join(acc[1], acc[5]), gl.join(acc[3], acc[7]))
+            data = gl.reshape(gl.join(even, odd), (1024,))
+            word_slot = gl.arange(0, 1024, layout=gl.BlockedLayout([8], [32], [4], [0]))
+            addr = pid * 1024 + word_slot
+            gl.store(tmp + addr, gl.convert_layout(data, word_slot.type.layout))
+        elif HIDDEN == 2048 and R == 4:
             _store_projection4_2048(tmp, (split * R + row) * STRIDE, n0, lane, acc)
         else:
             for u in gl.static_range(4):
@@ -137,6 +197,31 @@ def _hc_down(x, w, tmp, R: gl.constexpr, HIDDEN: gl.constexpr):
                     acc[u % 2 + u // 2 * 4],
                     lane // 4 < R,
                 )
+
+
+@gluon.jit
+def _reduce_hc_stripes(t, HIDDEN: gl.constexpr):
+    TILES: gl.constexpr = HIDDEN // 128 + 1
+    pid = gl.program_id(0) - 4 * TILES
+    # Each K split has contiguous 16x16 fragments in HC-up order.
+    # The readers reduce two 128-value stripes per fragment.
+    B: gl.constexpr = 128
+    if (pid >= 0) & (pid < 2 * TILES):
+        L: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0])
+        i = gl.arange(0, B, layout=gl.SliceLayout(0, L))
+        split = gl.arange(0, 16, layout=gl.SliceLayout(1, L))
+        j = pid * B + i
+        v = bf(
+            gl.sum(gl.load(t.partial + split[:, None] * (256 * TILES) + j[None, :]), 0)
+        )
+        if pid < HIDDEN // 64:
+            gl.store(t.low + j, v * sigmoid(v))
+        else:
+            # The last fragment has only four valid injection weights per row.
+            lane = j % 256 // 8
+            r = lane // 4 + i // 2 % 2 * 8
+            q = lane % 4 * 2 + i % 2 + i // 4 % 2 * 8
+            gl.store(t.inject + r * 4 + q, 2.0 * sigmoid(v), q < 4)
 
 
 @gluon.jit
@@ -178,7 +263,19 @@ def mixer_2048(
             gl.store(dst + pid * 2048 + d, v)
         inv = gl.rsqrt(gl.sum(v * v, 0) / 2048.0 + 1.0e-6)
         g = g.to(gl.float32)
-        gl.store(t.normal + pid * 2048 + d, v * inv * (1.0 + g))
+        if R == 16 and up_tile is not None:
+            # Each adjacent BF16 pair stays together in the packed A tile.
+            normal = (v * inv * (1.0 + g)).to(gl.bfloat16).to(gl.uint16, bitcast=True)
+            lo, hi = gl.split(gl.reshape(normal, (1024, 2)))
+            packed = lo.to(gl.uint32) | (hi.to(gl.uint32) << 16)
+            j = gl.arange(0, 1024, layout=gl.BlockedLayout([4], [32], [4], [0]))
+            pos = _hc_a_offset(r, b * 2048 + 2 * j) // 2
+            gl.store(
+                t.normal.to(gl.pointer_type(gl.uint32)) + pos,
+                gl.convert_layout(packed, j.type.layout),
+            )
+        else:
+            gl.store(t.normal + pid * 2048 + d, v * inv * (1.0 + g))
     mix_normalized_2048(
         c,
         w,
@@ -227,14 +324,22 @@ def mix_normalized_2048(
     up_tile=None,
     handoff: gl.constexpr = False,
     active: gl.constexpr = None,
+    draft_pairs: gl.constexpr = False,
     block_hc: gl.constexpr = False,
 ):
     pid = gl.program_id(0)
+    # Only a staged mixer has a matching producer of packed activations.
+    packed: gl.constexpr = R == 16 and up_tile is not None
     # Only the first 68 CTAs produce or consume the down projection.
     # The others can start reading up weights while it runs.
     _sync_first(c, 68)
-    _hc_down(t.normal, w[1], t.partial, R, 2048)
-    if block_hc:
+    _hc_down(t.normal, w[1], t.partial, R, packed, 2048)
+    if R == 16:
+        # CTAs 0..67 publish without waiting. Let 68..101 load the up
+        # weights during the down projection before joining this counter.
+        if pid < 68:
+            _publish(c + 48, 34, 102, 68)
+    elif block_hc:
         # Release HC-down partials before waiting for staged HC-up weights.
         # CTAs 68..76 have no down projection and can prepare their own
         # HC-up fragments while the 68 producers finish.
@@ -252,14 +357,23 @@ def mix_normalized_2048(
         if pid >= 68:
             size: gl.constexpr = router_width * 2048 * 2 if POST else 1536 * 2048
             prefetch_weight(next_projection, pid - 68, 64, size)
-    if block_hc:
+    if R == 16:
+        # Only the 34 reducers wait. All CTAs meet at the subsequent
+        # grid barrier before the counter or the partials can be reused.
+        if (pid >= 68) & (pid < 102):
+            _publish(c + 48, 34, 102, 68)
+        _reduce_hc_stripes(t, 2048)
+    elif block_hc:
         if (pid >= 68) & (pid < 77):
             _publish(c + 48, 9, 77, FIRST=68)
             _reduce_hc_2048(t.partial, t.low, t.inject, R, FIRST=68)
     else:
         _reduce_hc_2048(t.partial, t.low, t.inject, R)
     _sync(c, active)
-    mix_up_2048(t.low, pre, t.normal, t.mixed, R)
+    router_input = (
+        t.partial.to(gl.pointer_type(gl.bfloat16)) if R == 16 and stage_router else None
+    )
+    mix_up_2048(t.low, pre, t.normal, t.mixed, R, packed, draft_pairs, router_input)
     if stage_router:
         # HC-up has consumed the tile. Start the 16 KiB BF16 router read
         # before waiting for the other input channels to be published.
@@ -369,7 +483,9 @@ def _tail_up_2560(t, R: gl.constexpr, c, info, suffix, handoff: gl.constexpr):
 
 
 @gluon.jit
-def mix_up_2560(low, weight, normal, out, R: gl.constexpr, staged=None):
+def mix_up_2560(
+    low, weight, normal, out, R: gl.constexpr, packed: gl.constexpr = False, staged=None
+):
     # Each lane accumulates all four streams in order without a CTA reduction.
     idx = lanes(128)
     lane = idx % 32
@@ -398,16 +514,26 @@ def mix_up_2560(low, weight, normal, out, R: gl.constexpr, staged=None):
                     )
                 else:
                     b = staged[1][j - 16]
-                ai = xx + (row * 20 + j) * 8 + off
-                acc = mma_rows(ai, b, acc, False, 20, False)
+                if R == 16:
+                    # All warps use the same A tile, with different B tiles.
+                    a = fragment(xx, j, 0)
+                    acc = mma(a[0], a[2], b, acc, False, a[1], a[3])
+                else:
+                    ai = xx + (row * 20 + j) * 8 + off
+                    acc = mma_rows(ai, b, acc, False, 20, False)
             n = tile * 16 + idx // 32 * 4 + off
-            total = gl.full((128,), 0.0, gl.float32, layout=idx.type.layout)
-            for v in gl.static_range(4):
-                z_idx = row * 10240 + v * 2560 + n
-                z = gl.load(normal + z_idx).to(gl.float32)
-                part = z * sigmoid(bf(acc[v % 2 + v // 2 * 4]))
-                total = total + part
-            gl.store(out + row * 2560 + n, total * 0.25, lane // 4 < R)
+            for h in gl.static_range(2 if R == 16 else 1):
+                rr = row + 8 * h
+                total = gl.full((128,), 0.0, gl.float32, layout=idx.type.layout)
+                for v in gl.static_range(4):
+                    if packed:
+                        z_idx = _hc_a_offset(rr, v * 2560 + n)
+                    else:
+                        z_idx = rr * 10240 + v * 2560 + n
+                    z = gl.load(normal + z_idx).to(gl.float32)
+                    part = z * sigmoid(bf(acc[v % 2 + v // 2 * 4 + 2 * h]))
+                    total = total + part
+                gl.store(out + rr * 2560 + n, total * 0.25, lane // 4 < R)
 
 
 @gluon.jit
@@ -458,7 +584,20 @@ def mixer_2560(
             gl.store(dst + pid * 2560 + d, v, d < 2560)
         inv = gl.rsqrt(gl.sum(v * v, 0) / 2560.0 + 1.0e-6)
         g = g.to(gl.float32)
-        gl.store(t.normal + pid * 2560 + d, v * inv * (1.0 + g), d < 2560)
+        if R == 16:
+            # Each adjacent BF16 pair stays together in the packed A tile.
+            normal = (v * inv * (1.0 + g)).to(gl.bfloat16).to(gl.uint16, bitcast=True)
+            lo, hi = gl.split(gl.reshape(normal, (2048, 2)))
+            packed = lo.to(gl.uint32) | (hi.to(gl.uint32) << 16)
+            j = gl.arange(0, 2048, layout=gl.BlockedLayout([4], [32], [4], [0]))
+            pos = _hc_a_offset(r, b * 2560 + 2 * j) // 2
+            gl.store(
+                t.normal.to(gl.pointer_type(gl.uint32)) + pos,
+                gl.convert_layout(packed, j.type.layout),
+                j < 1280,
+            )
+        else:
+            gl.store(t.normal + pid * 2560 + d, v * inv * (1.0 + g), d < 2560)
     mix_normalized_2560(
         c,
         w,
@@ -633,7 +772,7 @@ def mix_normalized_2560(
             _publish(c + 48, 18, 42, FIRST=60)
     else:
         _sync_first(c, 84)
-        _hc_down(t.normal, w[1], t.partial, R, 2560)
+        _hc_down(t.normal, w[1], t.partial, R, R == 16, 2560)
     if up_tile is not None:
         # Non-producers skip _sync_first and _hc_down. They arrive here
         # while the producers are still computing partials.
@@ -644,6 +783,10 @@ def mix_normalized_2560(
         if (pid >= 60) & (pid < 78):
             _publish(c + 48, 18, 42, FIRST=60)
         _exchange_hc_low_2560(c, t, up_tile[1], up_tile[2], handoff)
+    elif R == 16:
+        if pid < 126:
+            _publish(c + 48, 42, 126, 84)
+        _reduce_hc_stripes(t, 2560)
     else:
         if pid < 84:
             _publish(c + 48, R * 6, 84)
@@ -657,6 +800,6 @@ def mix_normalized_2560(
     if up_tile is not None:
         _tail_up_2560(t, R, c, up_tile, suffix, handoff)
     else:
-        mix_up_2560(t.low, w[2], t.normal, t.mixed, R)
+        mix_up_2560(t.low, w[2], t.normal, t.mixed, R, R == 16)
     if not handoff:
         _sync(c, active)
