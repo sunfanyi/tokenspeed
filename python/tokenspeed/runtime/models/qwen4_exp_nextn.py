@@ -25,6 +25,7 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Iterable, Iterator
+from functools import partial
 from typing import Any
 
 import torch
@@ -36,6 +37,7 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
 from tokenspeed_kernel.ops.model.qwen4_exp.monokernel.triton import (
     MTP_FUSE_INPUTS_MAX_ROWS,
 )
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -400,6 +402,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         if self.moe_quantization != "none":
             _check_only_experts_quantized(self)
         self.lm_head = _build_mtp_lm_head(config, mapping, quant_config, prefix)
+        self.tp8_draft = None
         # Set by post_quant_warmup when the draft layer runs the decode
         # monokernel: the kernel that runs _fuse_inputs in one launch for a
         # decode step's rows.
@@ -420,6 +423,11 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
 
     def post_quant_warmup(self) -> None:
         _warmup_qwen4_kernels(self.model)
+        if self.config.decode_monokernel and current_platform().is_ppu:
+            from tokenspeed.runtime.models.qwen4_tp8 import TP8Draft
+
+            self.tp8_draft = TP8Draft(self.model.layers[0], self._checkpoint_dir)
+            return
         # The draft layer is a monokernel layer unless the draft steps reuse
         # the first step's top-k (Qwen4ExpDraftModel._decode_monokernel).
         enable_decode_monokernels(self.model)
@@ -427,6 +435,15 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
             self.fuse_inputs_kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(
                 MTP_FUSE_INPUTS_MAX_ROWS
             )
+
+    @property
+    def fused_draft_chain(self):
+        if self.tp8_draft is None:
+            return None
+        # The target shares its LM head after post_quant_warmup.
+        return partial(
+            self.tp8_draft.chain, processor=self.logits_processor, lm_head=self.lm_head
+        )
 
     def _can_fuse_inputs(self) -> bool:
         """Whether the fused input kernel reads this model's weights as they are:
@@ -553,6 +570,19 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         else:
             if input_embeds is not None:
                 raise ValueError("Qwen4-Exp MTP does not accept input_embeds")
+            if (
+                self.tp8_draft is not None
+                and ctx.forward_mode.is_decode()
+                and ctx.bs == 1
+            ):
+                return self.tp8_draft.forward(
+                    ctx,
+                    input_ids,
+                    positions,
+                    captured_hidden_states,
+                    self.logits_processor,
+                    self.lm_head,
+                )
             rows = input_ids.shape[0]
             if (
                 self.fuse_inputs_kernel is not None

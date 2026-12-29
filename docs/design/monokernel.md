@@ -23,6 +23,34 @@ Model discovery imports the runtime seams on every platform. Keep GPU-only
 communication imports guarded on Ascend, where Triton does not provide Gluon
 dtypes, so discovery does not require an unused monokernel backend.
 
+## Qwen on PPU
+
+On one host, `--decode-monokernel` runs MTP with attention TP8/DP1. The
+target and draft have separate peer buffers and reuse the page pools from
+prefill. Both layouts require MXFP4 target experts, per-channel FP8 target
+projections, FP8 E4M3 KV, BF16 QSA indices and BF16 ReplaySSM. The peer
+exchange needs Gluon `atomic_load` and `atomic_store` (Triton for SAIL 3.9.0).
+
+| Model | MoE TP/EP | Chain (steps / top-k / tokens) | Chain sampler |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B | 8/1 | 3/1/4 | Greedy, Triton or Sonic |
+| Qwen3.8 Flash Next | 1/8 | 3/1/4 or 5/1/6 | Sonic |
+
+For Qwen4 checkpoints with MXFP4 experts and BF16 dense projections, set
+`--hf-overrides '{"quantize_dense_fp8":true}'` to quantize the target's GDN,
+attention and shared expert projections at load time. Prefill and TP8 decode
+compute the same per-channel FP8 scales from full rows before TP sharding.
+Omit the override for checkpoints that already store FP8 projections.
+
+Flash Next requires LM head TP8. For its 5/1/6 chain with Sonic batch
+sampling, `TOKENSPEED_PPU_DRAFT_HEAD=int8` selects an INT8 proposal head.
+This approximation can change acceptance lengths.
+
+For one Qwen4 3/1/4 or Flash Next 5/1/6 request,
+`TOKENSPEED_PPU_CHAIN_BLOCK_FUSION=1` runs each group of GDN layers and its
+following QSA in one grid. Layer zero runs separately for PLE. A grid fence
+completes the residual handoff before the peer epoch advances.
+
 ## Invariants
 
 **A forward launches every layer or none.** A monokernel layer takes the

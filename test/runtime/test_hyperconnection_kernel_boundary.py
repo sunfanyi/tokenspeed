@@ -592,6 +592,7 @@ def _tail_fusion_model(
         config, use_mix=True, use_combine=False
     )
     model.monokernel_state = None
+    model.tp8_target = None
     model = model.to(device="cuda", dtype=dtype)
     with torch.no_grad():
         for module in model.modules():

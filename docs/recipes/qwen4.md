@@ -68,3 +68,17 @@ ts serve --model-path "$MODEL_PATH" --trust-remote-code \
     --kv-cache-dtype fp8_e4m3 --mamba-ssm-dtype bfloat16 \
     --reasoning-parser qwen3_thinking --tool-call-parser qwen_coder
 ```
+
+For low-latency single-request decode on eight PPUs, use the
+[TP8 chain plan](../design/monokernel.md#qwen-on-ppu). The checkpoint above
+stores BF16 dense projections, so enable online FP8 conversion for this plan.
+
+```bash
+ts serve --model-path "$MODEL_PATH" --trust-remote-code \
+    --tensor-parallel-size 8 --moe-backend deep_gemm \
+    --decode-monokernel --hf-overrides '{"quantize_dense_fp8":true}' \
+    --speculative-algorithm MTP --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
+    --sampling-backend sonic --kv-cache-dtype fp8_e4m3 --mamba-ssm-dtype bfloat16 \
+    --reasoning-parser qwen3_thinking --tool-call-parser qwen_coder
+```

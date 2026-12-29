@@ -337,6 +337,12 @@ def create_model_executor(
             tp_group=model_runner.mapping.attn.tp_group,
         )
 
+    if server_args.decode_monokernel:
+        backbone = getattr(model_runner.model, "model", None)
+        plan = getattr(backbone, "tp8_target", None)
+        if plan is not None:
+            sampling_backend.verify_broadcast = plan.broadcast_verify
+
     return ModelExecutor(
         config=config,
         model_runner=model_runner,

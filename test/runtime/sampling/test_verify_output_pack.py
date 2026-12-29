@@ -102,6 +102,19 @@ def test_broadcast_verify_outputs_sends_the_whole_pack_once(monkeypatch) -> None
     pack = backend._output_pack_buf
     assert calls == [(pack.data_ptr(), pack.numel(), 3, group)]
 
+    from tokenspeed.runtime.models.qwen4_tp8 import TP8Target
+
+    plan = TP8Target.__new__(TP8Target)
+    plan.run = SimpleNamespace(
+        verify_capacity=pack.numel(), broadcast_verify=lambda x: x.fill_(7)
+    )
+    backend.verify_broadcast = plan.broadcast_verify
+    backend.broadcast_verify_outputs()
+    assert (pack == 7).all() and len(calls) == 1
+    backend._allocate_verify_outputs(2 * MAX_BS, MAX_N)
+    backend.broadcast_verify_outputs()
+    assert calls[-1][0] == backend._output_pack_buf.data_ptr()
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="verify kernels need CUDA")
 def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
