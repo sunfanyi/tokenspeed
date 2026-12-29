@@ -114,6 +114,9 @@ def checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "tokenspeed.runtime.utils.server_args.current_platform", lambda: ppu
     )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.sampling.registry.current_platform", lambda: ppu
+    )
     config = {
         "architectures": ["Qwen4MoeForConditionalGeneration"],
         "model_type": "qwen4_moe",
@@ -173,6 +176,35 @@ def _args(path, sampling_backend="greedy", *extra):
     )
 
 
+_TREE_ARGS = (
+    "--speculative-num-steps",
+    "5",
+    "--speculative-eagle-topk",
+    "4",
+    "--speculative-num-draft-tokens",
+    "16",
+    "--grammar-backend",
+    "none",
+)
+
+
+@pytest.mark.parametrize(
+    "sampling_backend,draft_head", [("greedy", "bf16"), ("sonic", "int8")]
+)
+def test_tree_contract(checkpoint, monkeypatch, sampling_backend, draft_head):
+    monkeypatch.setenv("TOKENSPEED_PPU_DRAFT_HEAD", draft_head)
+    args = _args(checkpoint, sampling_backend, *_TREE_ARGS)
+    config = get_config(checkpoint, trust_remote_code=False).text_config
+    validate_tp8_decode(config, args)
+    with monkeypatch.context() as invalid:
+        invalid.setattr(args, "speculative_num_draft_tokens", 15)
+        with pytest.raises(ValueError, match="5/4/16"):
+            validate_tp8_decode(config, args)
+    args.mapping.lm_head.tp_size = 1
+    with pytest.raises(ValueError, match="LM head TP8"):
+        validate_tp8_decode(config, args)
+
+
 def test_flash_next_serves_prefill_with_ep_and_packs_tp8_for_decode(
     checkpoint, monkeypatch
 ):
@@ -186,14 +218,24 @@ def test_flash_next_serves_prefill_with_ep_and_packs_tp8_for_decode(
     config.num_experts = 512
     config.num_experts_per_tok = 10
     config.moe_intermediate_size = config.shared_expert_intermediate_size = 640
-    args = _args(checkpoint, "sonic", "--ep-size", "8", "--moe-tp-size", "1")
+    args = _args(
+        checkpoint, "sonic", "--ep-size", "8", "--moe-tp-size", "1", *_TREE_ARGS
+    )
     validate_tp8_decode(config, args)
+    with monkeypatch.context() as tree_env:
+        tree_env.setenv("TOKENSPEED_PPU_DRAFT_HEAD", "int8")
+        with pytest.raises(ValueError, match="5/1/6"):
+            validate_tp8_decode(config, args)
     with pytest.raises(ValueError, match="EP8"):
         validate_tp8_decode(config, _args(checkpoint, "greedy"))
     config.linear_num_value_heads = 32
     with pytest.raises(ValueError, match="Flash-Next"):
         validate_tp8_decode(config, args)
     config.linear_num_value_heads = 48
+    args.speculative_num_steps = 3
+    args.speculative_eagle_topk = 1
+    args.speculative_num_draft_tokens = 4
+    validate_tp8_decode(config, args)
     args.sampling_backend = "greedy"
     with pytest.raises(ValueError, match="sonic"):
         validate_tp8_decode(config, args)
@@ -222,7 +264,7 @@ def test_qwen4_chain_requires_bf16_draft_head(checkpoint, monkeypatch):
     config = get_config(checkpoint, trust_remote_code=False).text_config
     args = _args(checkpoint)
     monkeypatch.setenv(key, "int8")
-    with pytest.raises(ValueError, match="Flash Next 5/1/6"):
+    with pytest.raises(ValueError, match="Tree 5/4/16"):
         validate_tp8_decode(config, args)
     monkeypatch.setenv(key, "int4")
     with pytest.raises(ValueError, match="must be bf16 or int8"):
@@ -299,6 +341,9 @@ def test_rejects_incompatible_target_config(checkpoint, field, value):
         (1, 4, True, True),
         (1, 4, False, False),
         (2, 8, True, False),
+        (1, 16, True, True),
+        (1, 16, False, False),
+        (2, 16, True, False),
         (1, 1, True, False),
     ],
 )
@@ -419,7 +464,7 @@ def test_flash_next_chain_passes_proposal_scores(monkeypatch, sharded, rows):
     plan.layer = SimpleNamespace(hidden_size=2560)
     plan.weights = plan.embedding = plan.head = object()
     written = []
-    cache = object()
+    cache = SimpleNamespace(tree=None)
     monkeypatch.setattr(tp, "_paged", lambda *args, **kwargs: cache)
 
     def draft(ids, h, selected, y, packed, kv, emb, head, logits, token):

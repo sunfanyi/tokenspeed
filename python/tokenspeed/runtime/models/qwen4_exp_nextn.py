@@ -428,9 +428,16 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
     def enable_sharded_tree_scoring(self) -> None:
         """Score raw LM head shards only when no logit transform is needed."""
         processor = self.logits_processor
-        if processor.logit_scale is None and not processor.final_logit_softcapping:
-            processor.keep_sampled_logits_vocab_sharded(
+        sharded = (
+            processor.logit_scale is None
+            and not processor.final_logit_softcapping
+            and processor.keep_sampled_logits_vocab_sharded(
                 self.lm_head, supports=logprob_topk_shard_supports
+            )
+        )
+        if not sharded and self.config.decode_monokernel and current_platform().is_ppu:
+            raise ValueError(
+                "Qwen4 TP8 tree proposals require untransformed BF16 vocabulary shards"
             )
 
     def get_hot_token_id(self):

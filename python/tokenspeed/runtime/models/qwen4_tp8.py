@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -40,6 +41,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
     qwen4_exp_backend,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+from tokenspeed.runtime.layers.attention.qsa.metadata import qsa_forward_layout
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import qwen4_dense_weights
 
@@ -106,7 +108,7 @@ class _Weights:
 
 
 def _paged(
-    layer, backend, pool, mode, positions, *, draft: bool, narrowing=None
+    layer, backend, pool, mode, positions, *, draft: bool, narrowing=None, ctx=None
 ) -> tp8.PagedCache:
     indexer = qwen4_exp_backend(backend).indexer_backend
     meta = indexer.metadata_for(mode)
@@ -125,7 +127,37 @@ def _paged(
     if pos.shape[-1] > 1 and pos.stride(-1) != 1:
         pos = pos.contiguous()
     rows = pos.shape[-1]
-    if draft:
+    tree = None
+    lanes = draft and indexer.tree_draft is not None and indexer.tree_draft.active
+    if lanes or (not draft and rows == 16):
+        layout = qsa_forward_layout(
+            ctx,
+            rows,
+            compressed_token_page_size=256,
+            recent_page_size=64,
+            compress_ratio=4,
+            reset_draft_tags=None,
+            block_topk=512,
+        )
+        nodes = layout.tree
+        if nodes is None:
+            raise ValueError("TP8 tree attention requires a live tree layout")
+        if lanes:
+            raw, rope, boundary = indexer.tree_lane_buffers(layer.layer_id)
+            slots = backend.padded_write_locations(layer.attn, mode, rows)
+            staging = (raw, rope, layout.logical_positions, slots)
+        else:
+            boundary = indexer.tree_boundary_keys(layer.layer_id, 1)
+            staging = indexer.verify_staging_buffers(layer.layer_id, 1)
+        tree = (
+            nodes.path,
+            nodes.prefix,
+            layout.logical_positions,
+            boundary,
+            nodes.self_slots,
+            nodes.width,
+        )
+    elif draft:
         scratch = layer.indexer.draft_scratch(1, torch.bfloat16, k.device)
         if narrowing is not None:
             narrowing.publish_accepted_prefix()
@@ -156,11 +188,12 @@ def _paged(
         strides,
         scores,
         pitch,
+        tree,
     )
 
 
 class TP8Target:
-    """One all-layer plan for chain verification on TP8."""
+    """One all-layer plan for chain and tree verification on TP8."""
 
     def __init__(self, model, directory: str, *, online_fp8: frozenset[str]):
         device = torch.device("cuda", torch.cuda.current_device())
@@ -176,7 +209,7 @@ class TP8Target:
         self.block_rows = (
             self.kernels.LAYOUT.chain_block_rows if use_chain_block_fusion() else 0
         )
-        self.run = self.kernels.TP8Decode(dist.group.WORLD, device)
+        self.run = self.kernels.TP8Decode(dist.group.WORLD, device, max_rows=16)
         self.final = self.kernels.pack_hc(
             checkpoint.read(f"{checkpoint.text_prefix}hyper_connection_mixer."),
             "",
@@ -244,19 +277,25 @@ class TP8Target:
         projected = raw.new_empty((4, 10240))
         return raw, self.ple_weight, projected, torch.empty_like(raw)
 
-    def _delta_state(self, layer, ctx):
+    def _delta_state(self, layer, ctx, rows):
         backend = ctx.attn_backend.linear_attn_backend
         i = layer.layer_id
         page, _, conv, state = backend.layer_state(i)
         windows, dest, replay = backend.fused_verify_operands(
             i, layer.linear_attn.A_log.detach(), layer.linear_attn.dt_bias.detach()
         )
-        return self.kernels.DeltaState(conv, state, page, windows, dest, replay)
+        tree = None
+        if rows == 16:
+            verify = backend.tree_verify
+            tree = (verify.parent, verify.mask)
+        return self.kernels.DeltaState(conv, state, page, windows, dest, replay, tree)
 
     def _block(self, layers, x, positions, ctx, end):
         first = max(1, end - 3)
         last = end == len(self.weights) - 1
-        states = tuple(self._delta_state(layers[i], ctx) for i in range(first, end))
+        states = tuple(
+            self._delta_state(layers[i], ctx, x.shape[0]) for i in range(first, end)
+        )
         cache = _paged(
             layers[end],
             ctx.attn_backend,
@@ -264,6 +303,7 @@ class TP8Target:
             ctx.forward_mode,
             positions,
             draft=False,
+            ctx=ctx,
         )
         y = torch.empty_like(x)
         self.run.block(
@@ -296,6 +336,7 @@ class TP8Target:
                 ctx.forward_mode,
                 positions,
                 draft=False,
+                ctx=ctx,
             )
             self.run.qsa(
                 x,
@@ -315,7 +356,7 @@ class TP8Target:
                 x,
                 y,
                 self.weights[i],
-                self._delta_state(layer, ctx),
+                self._delta_state(layer, ctx, x.shape[0]),
                 next_hc=next_hc,
                 prepared=i > 1,
                 next_layer=next_layer,
@@ -335,7 +376,7 @@ class TP8Draft:
         tp8 = _tp8()
         self.kernels = tp8.for_hidden_size(layer.hidden_size)
         self.flash_next = self.kernels is tp8.flash_next
-        self.run = self.kernels.TP8Decode(dist.group.WORLD, device)
+        self.run = self.kernels.TP8Decode(dist.group.WORLD, device, max_rows=16)
 
         def shard(key):
             return (
@@ -349,13 +390,20 @@ class TP8Draft:
             shard(f"{checkpoint.text_prefix}embed_tokens.weight"), self.weights
         )
         weight = shard("lm_head.weight")
-        # Catch-up always uses the BF16 head, including INT8 proposal chains.
-        self.head = tp8.pack_matrix(weight)
-        self.chain_head = (
-            self.run.prepare_q38_proposal(weight, self.head)
-            if use_int8_draft_head()
-            else None
-        )
+        self.chain_head = None
+        int8 = use_int8_draft_head()
+        if int8 and not self.flash_next:
+            self.head = self.run.prepare_int8_tree_head(weight)
+            logger.info(f"Tree INT8 proposal head on rank {self.run.rank}")
+        else:
+            # Flash Next keeps BF16 for catch-up and requests outside the
+            # compact sampler's top-k range. Qwen4 chains always use BF16.
+            self.head = tp8.pack_matrix(weight)
+            if int8:
+                self.chain_head = self.run.prepare_q38_proposal(weight, self.head)
+                logger.info(
+                    f"Qwen3.8 5/1/6 private int8 proposal head, rank {self.run.rank}"
+                )
         logger.info(
             f"{self.kernels.__name__} TP8 monokernel ready: MTP draft on rank {self.run.rank}"
         )
@@ -363,8 +411,9 @@ class TP8Draft:
     def forward(self, ctx, ids, positions, hidden, processor, lm_head):
         rows = ids.numel()
         narrowing = ctx.draft_narrowing is not None
-        if rows not in ((4, 6) if narrowing else (1,)):
-            raise ValueError("Unexpected TP8 MTP catch-up or decode width")
+        tree = rows == 16 or (rows == 4 and not narrowing)
+        if rows not in ((4, 6, 16) if narrowing else (1, 4)):
+            raise ValueError("Unexpected TP8 MTP catch-up or lane count")
         cache = _paged(
             self.layer,
             ctx.attn_backend,
@@ -373,12 +422,16 @@ class TP8Draft:
             positions,
             draft=True,
             narrowing=ctx.draft_narrowing,
+            ctx=ctx,
         )
         gather = ctx.gather_ids if narrowing else ids
-        logits = hidden.new_empty((1, _SHARD_COLUMNS))
-        sampled = self.flash_next or not processor.do_argmax
-        token = None if sampled else ids.new_empty((1,), dtype=torch.long)
-        y = hidden.new_empty((1, self.run.scratch.hidden.shape[-1]))
+        if tree and not narrowing and cache.tree is None:
+            raise ValueError("Four parallel MTP lanes require tree visibility")
+        live = 1 if narrowing else rows
+        logits = hidden.new_empty((live, _SHARD_COLUMNS))
+        sampled_chain = not tree and (self.flash_next or not processor.do_argmax)
+        token = None if tree or sampled_chain else ids.new_empty((1,), dtype=torch.long)
+        y = hidden.new_empty((live, self.run.scratch.hidden.shape[-1]))
         self.run.draft(
             ids.contiguous().view(-1),
             hidden.contiguous(),
@@ -394,8 +447,33 @@ class TP8Draft:
         if ctx.draft_narrowing is not None:
             ctx.attn_backend.sparse_topk.clear_qsa()
         captured = y if ctx.capture_hidden_mode.need_capture() else None
-        if sampled:
+        if sampled_chain:
             return self._sampled_output(logits, processor, lm_head, captured)
+        if tree:
+            # The MTP scorer can send four candidates and their normalizer
+            # directly to its peers. Wider proposal pools keep the usual gather.
+            shard = processor.sampled_vocab_shard(logits, lm_head)
+            if (
+                processor.config.vocab_size == 248320
+                and shard.tp_size == 8
+                and tuple(shard.tp_group) == tuple(range(8))
+                and shard.softcap is None
+                and shard.logit_scale in (None, 1.0)
+                and logits.dtype == torch.bfloat16
+            ):
+                if (
+                    shard.vocab_start != self.run.rank * _SHARD_COLUMNS
+                    or shard.columns != _SHARD_COLUMNS
+                ):
+                    raise ValueError(
+                        "Qwen4 TP8 requires evenly partitioned LM head shards"
+                    )
+                shard = replace(shard, tree_top4=self.run.tree_top4)
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                vocab_shard=shard,
+                hidden_states=captured,
+            )
         return LogitsProcessorOutput(
             next_token_logits=logits,
             next_token_ids=token,

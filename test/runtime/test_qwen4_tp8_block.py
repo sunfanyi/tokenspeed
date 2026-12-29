@@ -33,8 +33,7 @@ class _CPUDecode:
 
     rank = 0
 
-    def __init__(self, group, device):
-        max_rows = 6
+    def __init__(self, group, device, *, max_rows):
         self.scratch = SimpleNamespace(
             hidden=torch.empty(max_rows, 1), mixed=torch.empty(max_rows, 1)
         )
@@ -57,6 +56,7 @@ class _CPUDecode:
             assert (final_hc is None) != (next_layer is None)
         y.copy_(x)
         for weight, state in zip(packed[: len(states)], states, strict=True):
+            assert (state.tree is not None) == (len(x) == 16)
             y.add_(weight[0][0])
             state.replay.copy_(y)
         if cache is not None:
@@ -146,8 +146,8 @@ def _target(monkeypatch, tmp_path, width, n, rows):
         __name__="mock_tp8",
         LAYOUT=SimpleNamespace(chain_block_rows={2048: 4, 2560: 6}[width]),
         TP8Decode=_CPUDecode,
-        DeltaState=lambda conv, state, page, windows, dest, replay: (
-            SimpleNamespace(replay=replay)
+        DeltaState=lambda conv, state, page, windows, dest, replay, tree: (
+            SimpleNamespace(replay=replay, tree=tree)
         ),
         pack_target=lambda w, rank, device: ((w["value"],),),
         pack_hc=lambda w, *args: w["value"],
@@ -171,6 +171,8 @@ def _target(monkeypatch, tmp_path, width, n, rows):
         (2560, 48, 6, "1", 12),
         (2048, 40, 4, None, 0),
         (2560, 48, 4, "1", 0),
+        (2048, 40, 16, "1", 0),
+        (2560, 48, 16, "1", 0),
     ],
 )
 def test_chain_block_dispatch(monkeypatch, tmp_path, width, n, rows, setting, blocks):
@@ -185,6 +187,7 @@ def test_chain_block_dispatch(monkeypatch, tmp_path, width, n, rows, setting, bl
     backend = SimpleNamespace(
         layer_state=lambda i: (ids, None, ids, ids),
         fused_verify_operands=lambda i, a, b: (ids, ids, writes[i]),
+        tree_verify=SimpleNamespace(parent=ids, mask=ids),
     )
     ctx = SimpleNamespace(
         attn_backend=SimpleNamespace(linear_attn_backend=backend),

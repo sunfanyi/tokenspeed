@@ -626,7 +626,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             and ctx.bs == 1
             and input_ids is not None
             and (
-                input_ids.shape == (4,)
+                input_ids.shape in ((4,), (16,))
                 or (input_ids.shape == (6,) and self.tp8_target.flash_next)
             )
             and input_deepstack_embeds is None

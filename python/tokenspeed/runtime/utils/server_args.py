@@ -6225,7 +6225,7 @@ class ServerArgs:
                 "steps (each model's seam names the steps and parallel "
                 "layouts its kernels serve). Models: "
                 f"{', '.join(DECODE_MONOKERNEL_ARCHITECTURES)} on gfx950. "
-                "On T-Head PPU, Qwen4 and Flash Next support TP8 chain MTP. "
+                "On T-Head PPU, Qwen4 and Flash Next support TP8 chain and tree MTP. "
                 "Startup fails when a layer cannot be packed for its "
                 "monokernel. A speculative draft with monokernels of its "
                 "own takes the switch too when its target is one they serve ("

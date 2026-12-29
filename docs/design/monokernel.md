@@ -42,9 +42,14 @@ attention and shared expert projections at load time. Prefill and TP8 decode
 compute the same per-channel FP8 scales from full rows before TP sharding.
 Omit the override for checkpoints that already store FP8 projections.
 
-Flash Next requires LM head TP8. For its 5/1/6 chain with Sonic batch
-sampling, `TOKENSPEED_PPU_DRAFT_HEAD=int8` selects an INT8 proposal head.
-This approximation can change acceptance lengths.
+Both models support 5/4/16 trees with greedy or Sonic sampling. Trees and
+all Flash Next chains require LM head TP8. For a tree, GDN stages the full
+convolution window at each node and commits the last accepted node's window.
+QSA reads the accepted path from the shared cache.
+
+`TOKENSPEED_PPU_DRAFT_HEAD=int8` replaces the BF16 proposal projection for
+Qwen4 trees or Flash Next 5/1/6 chains. The latter require Sonic batch
+sampling for INT8. This approximation can change acceptance lengths.
 
 For one Qwen4 3/1/4 or Flash Next 5/1/6 request,
 `TOKENSPEED_PPU_CHAIN_BLOCK_FUSION=1` runs each group of GDN layers and its

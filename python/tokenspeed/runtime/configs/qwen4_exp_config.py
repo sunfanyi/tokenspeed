@@ -414,28 +414,42 @@ def validate_tp8_decode(config: Qwen4ExpTextConfig, args) -> None:
         args.speculative_eagle_topk,
         args.speculative_num_draft_tokens,
     )
+    tree = proposal == (5, 4, 16)
     long_chain = flash_next and proposal == (5, 1, 6)
     if (
         args.speculative_algorithm != "MTP"
-        or not (long_chain or proposal == (3, 1, 4))
+        or not (tree or long_chain or proposal == (3, 1, 4))
         or args.speculative_draft_moe_quantization != "none"
         or args.speculative_draft_lm_head_quantization != "none"
     ):
         raise ValueError(
-            "Qwen4 PPU --decode-monokernel needs MTP 3/1/4 or Flash Next 5/1/6 with the BF16 draft"
+            "Qwen4 PPU --decode-monokernel needs MTP 3/1/4, Flash Next 5/1/6 or tree 5/4/16 with the BF16 draft"
         )
-    if use_int8_draft_head() and not (long_chain and args.sampling_stream == "batch"):
-        raise ValueError(
-            "The INT8 proposal head requires Flash Next 5/1/6 and --sampling-stream batch"
-        )
-    if flash_next:
+    # Tree drafts expose raw vocabulary shards to the ordinary tree scorer.
+    # Sonic can sample these proposals and verify the target without draft q.
+    if use_int8_draft_head():
+        if flash_next and not (
+            long_chain
+            and args.sampling_backend == "sonic"
+            and args.sampling_stream == "batch"
+        ):
+            raise ValueError(
+                "The Flash Next INT8 proposal head requires 5/1/6, sonic, "
+                "--sampling-stream batch"
+            )
+        if not flash_next and not tree:
+            raise ValueError("The Qwen4 INT8 proposal head requires Tree 5/4/16")
+    if tree:
+        if args.sampling_backend not in ("greedy", "sonic"):
+            raise ValueError("Tree MTP requires greedy or sonic")
+    elif flash_next:
         if args.sampling_backend != "sonic":
             raise ValueError("Flash Next chain MTP requires sonic")
     elif args.sampling_backend not in ("greedy", "triton", "sonic"):
         raise ValueError(
             "Qwen4 PPU --decode-monokernel requires --sampling-backend greedy, triton or sonic"
         )
-    if flash_next and mapping.lm_head.tp_size != 8:
+    if (tree or flash_next) and mapping.lm_head.tp_size != 8:
         raise ValueError("Sharded TP8 proposals require LM head TP8")
     if (
         not args.enable_replay_ssm
@@ -443,7 +457,7 @@ def validate_tp8_decode(config: Qwen4ExpTextConfig, args) -> None:
         or args.kv_cache_dtype != "fp8_e4m3"
     ):
         raise ValueError(
-            "Qwen4 PPU --decode-monokernel requires BF16 ReplaySSM and FP8 E4M3 KV"
+            "Qwen4 PPU --decode-monokernel requires BF16 ReplaySSM and QSA indices, and FP8 E4M3 KV"
         )
     if args.enable_memory_saver or args.model_update_config is not None:
         raise ValueError(
