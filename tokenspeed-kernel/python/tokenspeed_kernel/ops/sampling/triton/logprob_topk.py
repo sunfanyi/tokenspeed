@@ -31,11 +31,115 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import current_platform
 
 __all__ = ["logprob_topk", "logprob_topk_partials", "merge_logprob_topk"]
 
 # Vocabulary per split: enough splits to fill the GPU at small row counts.
 _SPLIT_VOCAB = 8192
+
+
+@triton.jit
+def _top4_bf16_value(order):
+    bits = tl.where(order >= 0x8000, order ^ 0x8000, order ^ 0xFFFF)
+    return (bits << 16).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _top4_bf16_split(
+    logits,
+    records,
+    stride_row,
+    columns,
+    vocab_start,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    split = tl.program_id(1)
+    local = tl.arange(0, BLOCK)
+    col = split * BLOCK + local
+    valid = col < columns
+    x = tl.load(logits + row.to(tl.int64) * stride_row + col, valid, float("-inf"))
+    # BF16 order above, reversed local column below. Canonicalize both
+    # zeros so that the lowest token id also wins a tie between +0 and -0.
+    bits = x.to(tl.uint16, bitcast=True).to(tl.int32)
+    bits = tl.where(bits == 0x8000, 0, bits)
+    order = tl.where(bits >= 0x8000, bits ^ 0xFFFF, bits ^ 0x8000)
+    keys = tl.where(valid, (order << 15) | (0x7FFF - local), -1)
+    record = records + (row * SPLITS + split) * 6
+    # Each key occurs once. No second reduction to find its column, and
+    # no sorting the temporary winners or finding a slot to evict.
+    first = tl.max(keys, 0)
+    tl.store(record, first)
+    peak = tl.where(first >= 0, _top4_bf16_value(first >> 15), 0.0)
+    shift = tl.where(peak == float("-inf"), 0.0, peak)
+    mass = tl.sum(tl.exp(x.to(tl.float32) - shift), 0)
+    keys = tl.where(keys == first, -1, keys)
+    for j in tl.static_range(1, 4):
+        best = tl.max(keys, 0)
+        tl.store(record + j, best)
+        keys = tl.where(keys == best, -1, keys)
+    tl.store(record + 4, vocab_start + split * BLOCK)
+    tl.store(record + 5, mass.to(tl.int32, bitcast=True))
+
+
+@triton.jit
+def _top4_bf16_merge(
+    records,
+    scores,
+    ids,
+    stride_rank,
+    stride_row,
+    SPLITS: tl.constexpr,
+    COUNT: tl.constexpr,
+    PAD: tl.constexpr,
+):
+    row = tl.program_id(0)
+    idx = tl.arange(0, PAD)
+    base = records + row * stride_row
+    ptr = base + idx // SPLITS * stride_rank + idx % SPLITS * 6
+    first = tl.load(ptr, idx < COUNT, -1)
+    maximum = tl.where(first >= 0, _top4_bf16_value(first >> 15), float("-inf"))
+    mass = tl.load(ptr + 5, idx < COUNT, 0).to(tl.float32, bitcast=True)
+    peak = tl.max(maximum, 0)
+    shift = tl.where(maximum == float("-inf"), peak, maximum)
+    lse = peak + tl.log(tl.sum(mass * tl.exp(shift - peak), 0))
+
+    candidate = tl.arange(0, PAD * 4)
+    block = candidate // 4
+    addr = base + block // SPLITS * stride_rank + block % SPLITS * 6
+    key = tl.load(addr + candidate % 4, block < COUNT, -1)
+    start = tl.load(addr + 4, block < COUNT, 0)
+    token = start + (0x7FFF - (key & 0x7FFF))
+    # Local keys from different shards are incomparable on ties. Include
+    # the global token id even if the gather returns ranks in another order.
+    order = key >> 15
+    for j in tl.static_range(4):
+        high = tl.max(order, 0)
+        winner = tl.min(tl.where(order == high, token, 0x7FFFFFFF), 0)
+        tl.store(scores + row * 4 + j, _top4_bf16_value(high) - lse)
+        tl.store(ids + row * 4 + j, winner)
+        order = tl.where(token == winner, -1, order)
+
+
+def _bf16_top4_partials(logits, columns, vocab_start, block, num_warps):
+    rows, vocab = logits.shape
+    splits = triton.cdiv(vocab, block)
+    # Three int64 transport words per block distinguish these records from
+    # the generic FP32 layout and keep the exchange aligned for the TP gather.
+    parts = torch.empty((rows, splits * 3), device=logits.device, dtype=torch.int64)
+    _top4_bf16_split[(rows, splits)](
+        logits,
+        parts.view(torch.int32),
+        logits.stride(0),
+        columns,
+        vocab_start,
+        SPLITS=splits,
+        BLOCK=block,
+        num_warps=num_warps,
+    )
+    return parts
 
 
 @triton.jit
@@ -252,6 +356,17 @@ def logprob_topk_partials(
     if logits.stride(-1) != 1:
         raise ValueError("logprob_topk needs unit stride along the vocabulary")
     rows, vocab = logits.shape
+    if (
+        k == 4
+        and logits.dtype == torch.bfloat16
+        and 1 <= rows <= 4
+        and vocab >= _SPLIT_VOCAB
+        and current_platform().is_ppu
+    ):
+        # A 31,040-token shard benefits from extra blocks with four lanes,
+        # while a single row is faster with the smaller all-gather payload.
+        block = 4096 if rows == 4 else _SPLIT_VOCAB
+        return _bf16_top4_partials(logits, columns, vocab_start, block, 8)
     splits = triton.cdiv(vocab, _SPLIT_VOCAB)
     k_pad = max(2, triton.next_power_of_2(k))
     parts = torch.empty(
@@ -283,6 +398,25 @@ def merge_logprob_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge gathered rank-major block summaries into globally normalized candidates."""
     num_ranks, rows, width = parts.shape
+    if parts.dtype == torch.int64:
+        if k != 4 or width % 3:
+            raise ValueError("Packed BF16 records require four candidates per block")
+        splits = width // 3
+        words = parts.view(torch.int32)
+        scores = torch.empty((rows, k), device=parts.device, dtype=torch.float32)
+        ids = torch.empty((rows, k), device=parts.device, dtype=torch.int64)
+        _top4_bf16_merge[(rows,)](
+            words,
+            scores,
+            ids,
+            words.stride(0),
+            words.stride(1),
+            SPLITS=splits,
+            COUNT=num_ranks * splits,
+            PAD=triton.next_power_of_2(num_ranks * splits),
+            num_warps=1,
+        )
+        return scores, ids
     k_pad = max(2, triton.next_power_of_2(k))
     splits = width // (2 * k_pad + 2)
     scores = parts.new_empty((rows, k))
