@@ -161,7 +161,7 @@ def _target(monkeypatch, tmp_path, width, n, rows):
     monkeypatch.setattr(
         tp, "_paged", lambda layer, backend, pool, *a, **kw: pool[layer.layer_id]
     )
-    return tp.TP8Target(model, str(tmp_path)), model
+    return tp.TP8Target(model, str(tmp_path), online_fp8=frozenset()), model
 
 
 @pytest.mark.parametrize(

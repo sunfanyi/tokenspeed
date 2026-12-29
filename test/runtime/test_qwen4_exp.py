@@ -3794,6 +3794,8 @@ def test_ple_online_fp8_checkpoint_prescan(tmp_path, draft, offload):
     model.quant_config = None
     if draft:
         model.moe_quantization = "bf16"
+    else:
+        model.online_fp8 = frozenset()
     model.model = torch.nn.Module()
     model.model.ple = ple
 

@@ -43,6 +43,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.layers.attention.qsa.metadata import qsa_forward_layout
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+from tokenspeed.runtime.models.qwen4_exp import qwen4_dense_weights
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import tp8
@@ -66,14 +67,15 @@ class _Weights:
     Map the same checkpoint shards as the model loader, excluding PLE tables.
     """
 
-    def __init__(self, directory: str):
+    def __init__(self, directory: str, *, online_fp8: frozenset[str]):
+        self.online_fp8 = online_fp8
         if not directory:
             raise ValueError("Qwen4 TP8 requires a local safetensors checkpoint")
         self.directory = Path(directory).resolve()
         config = json.loads((self.directory / "config.json").read_text())
         quant = config.get("quantization_config") or {}
         if quant.get("quant_method") != "mxfp4":
-            raise ValueError("Qwen4 TP8 requires the MXFP4/FP8 checkpoint")
+            raise ValueError("Qwen4 TP8 requires an MXFP4 checkpoint")
         index = self.directory / "model.safetensors.index.json"
         self.shards = json.loads(index.read_text())["weight_map"]
         # Native text checkpoints omit the multimodal language_model wrapper.
@@ -99,8 +101,9 @@ class _Weights:
             with safe_open(
                 str(self.directory / shard), framework="pt", device="cpu"
             ) as f:
-                for key in keys:
-                    result[key.removeprefix(prefix)] = f.get_tensor(key)
+                weights = ((key, f.get_tensor(key)) for key in keys)
+                for key, tensor in qwen4_dense_weights(weights, self.online_fp8):
+                    result[key.removeprefix(prefix)] = tensor
         return result
 
 
@@ -192,9 +195,9 @@ def _paged(
 class TP8Target:
     """One all-layer plan for chain and tree verification on TP8."""
 
-    def __init__(self, model, directory: str):
+    def __init__(self, model, directory: str, *, online_fp8: frozenset[str]):
         device = torch.device("cuda", torch.cuda.current_device())
-        checkpoint = _Weights(directory)
+        checkpoint = _Weights(directory, online_fp8=online_fp8)
         if tuple(model.mapping.attn.tp_group) != tuple(range(8)):
             raise ValueError("Qwen4 TP8 requires attention ranks in global rank order")
         self.full_attention = tuple(
@@ -410,7 +413,7 @@ class TP8Draft:
     def __init__(self, layer, directory: str):
         self.layer = layer
         device = torch.device("cuda", torch.cuda.current_device())
-        checkpoint = _Weights(directory)
+        checkpoint = _Weights(directory, online_fp8=frozenset())
         tp8 = _tp8()
         self.kernels = tp8.for_hidden_size(layer.hidden_size)
         self.flash_next = self.kernels is tp8.flash_next

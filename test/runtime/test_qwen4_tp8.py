@@ -71,9 +71,53 @@ def test_native_weight_layout(tmp_path, prefix):
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(tensors, shard)})
     )
-    weights = _Weights(str(tmp_path))
+    weights = _Weights(str(tmp_path), online_fp8=frozenset())
     for i, name in enumerate(names):
         assert weights.read(weights.text_prefix + name)[""].item() == i
+
+
+def test_dense_fp8_matches_channelwise_export(tmp_path):
+    from safetensors.torch import save_file
+
+    from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4MoeTextConfig
+    from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
+    from tokenspeed.runtime.models.qwen4_exp import (
+        _target_quant_config,
+        qwen4_dense_weights,
+    )
+    from tokenspeed.runtime.models.qwen4_tp8 import _Weights
+
+    prefix = "model.language_model.layers.0."
+    proj = prefix + "linear_attn.out_proj"
+    draft = "mtp.layers.0.self_attn.o_proj"
+    quant = {"quant_method": "mxfp4", "ignore": [proj, draft]}
+    # 57 / (84 / 448) is a half-way case between 288 and 320 in E4M3.
+    weight = torch.tensor([[57, 84], [0, 0]], dtype=torch.bfloat16)
+    tensors = {f"{proj}.weight": weight, f"{draft}.weight": weight.clone()}
+    shard = "model.safetensors"
+    save_file(tensors, str(tmp_path / shard))
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": quant}))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, shard)})
+    )
+
+    mixed, online = _target_quant_config(
+        Qwen4MoeTextConfig(quantize_dense_fp8=True), Mxfp4Config.from_config(quant)
+    )
+    assert mixed.fp8_override_route("model.layers.0.linear_attn.out_proj") == "w8a8"
+    ordinary = dict(qwen4_dense_weights(tensors.items(), online))
+    assert ordinary[f"{draft}.weight"].dtype == torch.bfloat16
+    packed = _Weights(str(tmp_path), online_fp8=online).read(prefix)
+    for name, expected in (
+        ("weight", torch.tensor([[288, 448], [0, 0]], dtype=torch.float8_e4m3fn)),
+        ("weight_scale", torch.tensor([[84.0], [448.0]]) * (1 / 448)),
+    ):
+        for actual in (
+            ordinary[f"{proj}.{name}"],
+            packed[f"linear_attn.out_proj.{name}"],
+        ):
+            assert actual.dtype == expected.dtype
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
 @pytest.fixture

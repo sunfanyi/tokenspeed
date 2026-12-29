@@ -36,6 +36,12 @@ exchange needs Gluon `atomic_load` and `atomic_store` (Triton for SAIL 3.9.0).
 | Qwen4-35B-A3B | 8/1 | 3/1/4 | Greedy, Triton or Sonic |
 | Qwen3.8 Flash Next | 1/8 | 3/1/4 or 5/1/6 | Sonic |
 
+For Qwen4 checkpoints with MXFP4 experts and BF16 dense projections, set
+`--hf-overrides '{"quantize_dense_fp8":true}'` to quantize the target's GDN,
+attention and shared expert projections at load time. Prefill and TP8 decode
+compute the same per-channel FP8 scales from full rows before TP sharding.
+Omit the override for checkpoints that already store FP8 projections.
+
 Both models support 5/4/16 trees with greedy or Sonic sampling. Trees and
 all Flash Next chains require LM head TP8. For a tree, GDN stages the full
 convolution window at each node and commits the last accepted node's window.
