@@ -87,6 +87,7 @@ __all__ = [
     "sample_synthetic_targets",
     "VOCAB_SHARD_DRAFT_BLOCK",
     "VOCAB_SHARD_DRAFT_FIELDS",
+    "vocab_shard_chain_supports",
     "vocab_shard_draft_record",
     "vocab_shard_draft_stats",
     "vocab_shard_draft_stats_width",
@@ -580,6 +581,20 @@ def vocab_shard_draft_stats_width(shard_columns: int) -> int:
     return blocks * VOCAB_SHARD_DRAFT_FIELDS
 
 
+def vocab_shard_chain_supports(
+    logits: _torch.Tensor, batch_size: int, width: int, ranks: int
+) -> bool:
+    """Whether this TP8 BF16 shard supports a single 3/1/4 or 5/1/6 chain."""
+    return (
+        batch_size == 1
+        and width in (4, 6)
+        and ranks == 8
+        and logits.shape[1] == 31040
+        and logits.dtype == _torch.bfloat16
+        and current_platform().is_ppu
+    )
+
+
 def vocab_shard_draft_stats(
     logits: _torch.Tensor,
     vocab_start: int,
@@ -591,6 +606,7 @@ def vocab_shard_draft_stats(
     *,
     logit_scale: float | None,
     softcap: float | None,
+    batch_offset: tuple[int, int] | None = None,
 ) -> None:
     """Reduce one rank's shard of draft logits to the partials every rank gathers.
 
@@ -609,7 +625,10 @@ def vocab_shard_draft_stats(
         slots: ``[>= M]`` int32 or int64 pool slot of each row.
         temperature_pool: ``[P]`` temperature by slot (floored at 1e-20).
         seed_pool: ``[P]`` int64 Philox seed by slot.
-        offsets_pool: ``[P]`` int64 Philox offset by slot.
+        offsets_pool: ``[P]`` int64 Philox offsets, or int32/int64 cache lengths
+            by slot when batch_offset is supplied.
+        batch_offset: Optional (chain width, salted step) to derive each
+            offset as length * width + salted step.
         out: ``[>= M, >= vocab_shard_draft_stats_width(N)]`` fp32 partials.
         logit_scale: The logits processor's multiplier, rounded to the
             logits' dtype, or None.
@@ -631,6 +650,7 @@ def vocab_shard_draft_stats(
         out,
         logit_scale=logit_scale,
         softcap=softcap,
+        batch_offset=batch_offset,
     )
 
 

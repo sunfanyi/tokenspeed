@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling import sonic
@@ -196,3 +198,161 @@ def test_tree_ancestor_offset_past_int32():
     ranks = Ranks(logits, state, slots, offsets, ancestors, steps, 2)
     ranks.draw(output)
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("ranks", [2, 4, 8])
+def test_tied_bf16_tree_draws_across_shards(ranks):
+    width, rows = 4096, 16
+    vocab = ranks * width
+    logits = torch.full(
+        (rows, vocab), -float("inf"), device="cuda", dtype=torch.bfloat16
+    )
+    logits[:, ::width] = -2.0
+    logits[:, 3::width] = -2.0
+    logits[::2, 180:400] = -2.0
+    state = SlotState.allocate(2, 1, vocab, 163, "cuda")
+    state.top_k.fill_(20)
+    state.top_p.fill_(0.95)
+    state.indicators.fill_(int(Indicator.from_params(top_k=20, top_p=0.95)))
+    slots = torch.ones(rows, dtype=torch.int64, device="cuda")
+    offsets = torch.tensor([0, 50000], device="cuda", dtype=torch.int64)
+    ancestors = torch.full((rows, 15), -1, dtype=torch.int32, device="cuda")
+    depths = torch.arange(rows, device="cuda", dtype=torch.int32)
+    shards = Ranks(logits, state, slots, offsets, ancestors, depths, ranks)
+    full = torch.empty(rows, 1, device="cuda", dtype=torch.int32)
+    actual = torch.empty_like(full)
+    workspace = scratch(logits)
+    for step in range(4):
+        offsets[1] = 50000 + step * 23
+        sonic.tree_targets(
+            logits,
+            state,
+            slots,
+            offsets,
+            depths,
+            ancestors,
+            full,
+            workspace,
+            sonic.pick(vocab, rows),
+            False,
+        )
+        shards.draw(actual)
+        torch.testing.assert_close(actual, full, atol=0, rtol=0)
+
+
+class _Pools(NamedTuple):
+    temperature: torch.Tensor
+    top_k: torch.Tensor
+    top_p: torch.Tensor
+    seed: torch.Tensor
+
+
+@pytest.mark.parametrize("step", range(5))
+def test_tp8_shared_proposal_matches_depth_draw(step):
+    """Shared alternatives cannot displace the row's own top-p draw."""
+    vocab = 4096
+    rows, beam = (4, 3) if step else (1, 1)
+    ids = torch.tensor([[17, 53, 119, 149]] * rows, device="cuda")
+    scores = torch.tensor([[0.0, -0.75, -1.5, -4.0]] * rows, device="cuda")
+    logits = torch.full((rows, vocab), -100.0, device="cuda")
+    logits.scatter_(1, ids, scores)
+    state = SlotState.allocate(2, 1, vocab, 42, "cuda")
+    state = state.with_scalars(
+        torch.tensor(
+            [[1.0, 0.95, 0.0, 1.0, 0.0, 0.0]] * 2, device="cuda"
+        ).T.contiguous()
+    )
+    state.top_k.fill_(20)
+    state.indicators.fill_(int(Indicator.from_params(top_k=20, top_p=0.95)))
+    pools = _Pools(state.temperature, state.top_k, state.top_p, state.seeds)
+    slot = torch.ones(1, dtype=torch.int64, device="cuda")
+    frontier = torch.tensor([50000], dtype=torch.int32, device="cuda")
+    offsets = torch.tensor([0, 50001], dtype=torch.int64, device="cuda")
+    steps = torch.full((rows,), step, dtype=torch.int32, device="cuda")
+    paths = torch.full((rows, 15), -1, dtype=torch.int32, device="cuda")
+    expected = torch.empty((rows, 1), dtype=torch.int32, device="cuda")
+    for _ in range(8):
+        sonic.tree_targets(
+            logits,
+            state,
+            slot.repeat(rows),
+            offsets,
+            steps,
+            paths,
+            expected,
+            scratch(logits),
+            sonic.pick(vocab, rows),
+            False,
+        )
+        args = scores, ids, slot, frontier, pools, step, 4, beam
+        scores_new, proposed = sonic.tp8_tree_proposal(*args)
+        _, old = sonic.tree_proposal(*args)
+        assert torch.equal(proposed[:, 0], expected.flatten().long())
+        assert torch.equal(proposed[:, 0], old[:, 0])
+        assert torch.equal(proposed.sort(1).values, ids)
+        assert torch.isfinite(scores_new[:beam]).all()
+        if step:
+            assert torch.isneginf(scores_new[beam:]).all()
+        frontier.add_(59)
+        offsets.add_(59)
+
+
+def test_tp8_shared_proposal_caps_outside_winner_on_replay():
+    """An out-of-nucleus token can be a tempting backup, never the first draw."""
+    slot = torch.zeros(1, dtype=torch.int64, device="cuda")
+    frontier = torch.tensor([50000], dtype=torch.int32, device="cuda")
+    pools = _Pools(
+        torch.ones(1, device="cuda"),
+        torch.tensor([20], dtype=torch.int32, device="cuda"),
+        torch.tensor([0.95], device="cuda"),
+        torch.tensor([42], device="cuda"),
+    )
+    # The first token has more than 95% of the four-token mass.
+    scores = torch.tensor([[0.0, -4.0, -4.1, -4.25]], device="cuda")
+    ids = torch.tensor([[11, 17, 53, 109]], device="cuda")
+    all_tokens = pools._replace(top_p=torch.ones_like(pools.top_p))
+
+    def sample():
+        uncapped = sonic.tree_proposal(scores, ids, slot, frontier, all_tokens, 0, 4, 1)
+        args = scores, ids, slot, frontier, pools, 0, 4, 1
+        old = sonic.tree_proposal(*args)
+        new = sonic.tp8_tree_proposal(*args)
+        return uncapped, old, new
+
+    sample()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        (_, open_ids), old, new = sample()
+    snapshots = []
+    for _ in range(256):
+        frontier.add_(31)
+        graph.replay()
+        snapshots.append(
+            (open_ids.clone(), old[1].clone(), new[1].clone(), new[0].clone())
+        )
+    free, original, proposed, priorities = (torch.cat(part) for part in zip(*snapshots))
+    outside = free[:, 0] != 11
+    assert outside.any()
+    assert (proposed[:, 0] == 11).all()
+    assert (proposed[:, 1:] != original[:, 1:]).any()
+    # A 0.5 cap before the existing factor of 1.5 gives a 0.75 margin.
+    gap = priorities[outside, 0] - priorities[outside, 1]
+    torch.testing.assert_close(gap, torch.full_like(gap, 0.75), atol=2e-5, rtol=0)
+    for limit, temperature in [(1, 1.0), (2, 1.0), (3, 1.0), (20, 0.0)]:
+        pools.top_k.fill_(limit)
+        pools.temperature.fill_(temperature)
+        graph.replay()
+        torch.testing.assert_close(new, old, atol=0, rtol=0)
+
+
+def test_tp8_shared_proposal_rejects_wrong_geometry():
+    state = SlotState.allocate(1, 1, 4096, 42, "cuda")
+    pools = _Pools(state.temperature, state.top_k, state.top_p, state.seeds)
+    slot = torch.zeros(1, dtype=torch.int64, device="cuda")
+    frontier = torch.tensor([50000], dtype=torch.int32, device="cuda")
+    for pool, k, step, beam in [(8, 4, 0, 1), (4, 2, 0, 1), (4, 4, 5, 3), (4, 4, 2, 4)]:
+        scores = torch.zeros((4 if step else 1, pool), device="cuda")
+        with pytest.raises(ValueError, match="5/4/16"):
+            sonic.tp8_tree_proposal(
+                scores, scores.long(), slot, frontier, pools, step, k, beam
+            )

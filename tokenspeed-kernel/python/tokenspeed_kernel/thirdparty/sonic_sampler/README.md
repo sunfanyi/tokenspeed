@@ -91,6 +91,12 @@ The vendored sources differ from `src/sonic_sampler` at that commit only by:
   `draw_step`), and `decode_counts` reads a singular row's drafted tokens at
   its row (`margin`) instead of its slot, so rows sharing a slot count their
   own paths;
+- sampled BF16 tree draws and TP8 chain verification on PPU: `ops/shard.py`
+  folds the sorted candidate lists from the ranks in alternating order.
+  Each key contains an ordered BF16 score and a reverse 16-bit rank-major
+  index. Chain verification also gathers draft probabilities from the
+  winning slots. Other rows retain their original merge and every draw
+  keeps its original noise key;
 - the Gumbel noise: `ops/base.py`'s `philox_gumbel` computes `log(-log u)`
   from the Philox draw's raw bits (`exponential_log`, on the same counters):
   `u` and `1 - u` come exactly from the bits and `-log u` from a short series below

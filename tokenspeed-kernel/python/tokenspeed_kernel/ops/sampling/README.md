@@ -489,3 +489,10 @@ IDs. The merge uses the same per-depth random key and ancestor penalties
 as a full-vocabulary draw. FP32 score reads follow the node's ancestor
 path. Ancestor offsets use 64-bit arithmetic before multiplication by the
 row stride. Consumers that need full logits still receive complete rows.
+
+## PPU draft lanes
+
+For K² up to 16, the PPU expansion ranks the child tile with pairwise
+comparisons, preserving the lower candidate ID on ties. For wide hidden
+states, a second launch copies the selected rows in parallel. The winning
+entry IDs already identify the source rows, including repeated parents.
