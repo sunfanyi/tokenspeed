@@ -65,6 +65,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.warmup import kernel_launcher
 
 __all__ = [
     "PAD_SLOT_ID",
@@ -859,7 +860,24 @@ def triton_causal_conv1d_update(
         gate_a_heads = gate_b_heads = replay_first_channel = 0
         replay_strides = (0, 0, 0)
 
-    _causal_conv1d_update_kernel[grid](
+    # Banked verify reads all taps and projection rows without modifying state.
+    # Full channel tiles let the PPU load one packed quartet per channel.
+    packed = (
+        windows is not None
+        and width == seqlen == 4
+        and (stride_w_dim, stride_w_width) == (4, 1)
+        and weight.shape[0] == dim
+        and dim % block_n == 0
+        and x.dtype == weight.dtype == torch.bfloat16
+        and current_platform().is_ppu
+    )
+    if packed:
+        # With enough requests to fill the grid, reduce thread count per CTA.
+        num_warps = 2 if batch >= 16 else 4
+        launch = kernel_launcher(_causal_conv1d_update_kernel, grid)
+    else:
+        launch = _causal_conv1d_update_kernel[grid]
+    launch(
         # Pointers to matrices
         x,
         weight,
@@ -923,6 +941,7 @@ def triton_causal_conv1d_update(
         HAS_OUTPUT_STATE_INDICES=output_state_indices is not None,
         HAS_REPLAY_PAYLOAD=replay_payload is not None,
         REPLAY_FIRST_CHANNEL=replay_first_channel,
+        PACKED_TAPS=packed,
         GATE_A_HEADS=gate_a_heads,
         GATE_B_HEADS=gate_b_heads,
         GATE_A_BLOCK=triton.next_power_of_2(max(gate_a_heads, 1)),

@@ -36,6 +36,7 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.warmup import register_triton_warmup
 
 PAD_SLOT_ID = -1
 
@@ -535,6 +536,7 @@ def _causal_conv1d_update_kernel(
     GATE_B_BLOCK: tl.constexpr,
     NP2_SEQLEN: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    PACKED_TAPS: tl.constexpr,
 ):
     # ruff: noqa: E501
     idx_seq = tl.program_id(0).to(tl.int64)
@@ -565,6 +567,16 @@ def _causal_conv1d_update_kernel(
     if replay_bank is not None:
         bank = tl.load(replay_bank).to(tl.int64)
         replay_ptr += bank * replay_bank_stride
+
+    x_base = x_ptr + idx_seq * stride_x_seq + idx_feats * stride_x_dim
+    if PACKED_TAPS:
+        # Overlap the four adjacent taps and input rows with the history lookup.
+        taps = tl.load(w_ptr + idx_feats[:, None] * 4 + tl.arange(0, 4)[None, :])
+        even, odd = tl.split(tl.reshape(taps, (BLOCK_N, 2, 2)))
+        w0, w2 = tl.split(even)
+        w1, w3 = tl.split(odd)
+        weights = (w0, w1, w2, w3)
+        x_tokens = _load_conv_taps(x_base, stride_x_token, mask_w, seqlen)
     if HAS_REPLAY_PAYLOAD:
         # Channel block 0 copies the gates: payload row = [REPLAY_FIRST_CHANNEL on | a | b].
         if tl.program_id(1) == 0:
@@ -667,8 +679,6 @@ def _causal_conv1d_update_kernel(
     if KERNEL_WIDTH >= 4:
         col2 = history[2]
 
-    x_base = x_ptr + (idx_seq * stride_x_seq) + (idx_feats * stride_x_dim)  # [BLOCK_N]
-
     if not SAVE_INTERMEDIATE and not HAS_OUTPUT_STATE_INDICES and windows is None:
         # STEP 2: update conv_state in place.  Speculative verify uses
         # SAVE_INTERMEDIATE and scatters the accepted intermediate window after
@@ -729,18 +739,13 @@ def _causal_conv1d_update_kernel(
     else:
         acc_preload = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
-    if not prefetch_history:
-        weights = _load_conv_taps(
-            w_ptr + idx_feats * stride_w_dim, stride_w_width, mask_w, KERNEL_WIDTH
-        )
-
-    x_base_1d = x_base  # starting of chunk [BLOCK_N]
-    mask_x_1d = idx_feats < dim
-    # Load every token's input before any output store, which may alias x and so pins later loads.
-    x_tokens = ()
-    for idx_token in tl.static_range(seqlen):
-        x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-        x_tokens = x_tokens + (tl.load(x_ptrs_1d, mask=mask_x_1d),)
+    if not PACKED_TAPS:
+        if not prefetch_history:
+            weights = _load_conv_taps(
+                w_ptr + idx_feats * stride_w_dim, stride_w_width, mask_w, KERNEL_WIDTH
+            )
+        # Output can alias x. Read all tokens before the first store.
+        x_tokens = _load_conv_taps(x_base, stride_x_token, mask_w, seqlen)
 
     # STEP 5: compute each token
     for idx_token in tl.static_range(seqlen):
@@ -849,6 +854,9 @@ def _causal_conv1d_update_kernel(
                     tl.store(output_base + 1 * stride_conv_state_tok, col1, mask=mask_w)
                 if KERNEL_WIDTH >= 4:
                     tl.store(output_base + 2 * stride_conv_state_tok, col2, mask=mask_w)
+
+
+register_triton_warmup(_causal_conv1d_update_kernel, variants=({"num_warps": (2, 4)},))
 
 
 @triton.jit()
