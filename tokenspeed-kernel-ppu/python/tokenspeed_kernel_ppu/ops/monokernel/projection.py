@@ -29,8 +29,10 @@ from tokenspeed_kernel_ppu.ops.monokernel.moe import (
 )
 from tokenspeed_kernel_ppu.ops.monokernel.primitives import (
     _bf16_key,
+    _tree_fp_offset,
     bf,
     lanes,
+    mma,
     mma_rows,
     sigmoid,
     unpack_fragment,
@@ -51,8 +53,9 @@ def preload_o_2048(w):
 
 @gluon.jit
 def project_o_2048(x, pre, R: gl.constexpr = 4):
-    # Reduce the four interleaved K splits before publishing.
-    gl.static_assert(R == 4)
+    # Reduce the four interleaved K splits before publishing. For a tree,
+    # each lane owns four pairs spanning both row and column halves.
+    gl.static_assert(R == 4 or R == 16)
     idx = lanes(128)
     warp = idx // 32
     lane = idx % 32
@@ -60,14 +63,35 @@ def project_o_2048(x, pre, R: gl.constexpr = 4):
     row = lane // 4 % R
     acc = (gl.full((128,), 0.0, gl.float32, layout=idx.type.layout),) * 8
     for u in gl.static_range(4):
-        ai = xx + (row * 16 + warp + u * 4) * 8 + lane % 4
-        acc = mma_rows(ai, pre[u], acc, True, 16, False)
-    x0 = gl.where(lane < 16, acc[0], acc[4])
-    x1 = gl.where(lane < 16, acc[1], acc[5])
+        if R == 16:
+            a = fragment(xx, u * 4)
+            acc = mma(a[0], a[2], pre[u], acc, True, a[1], a[3])
+        else:
+            ai = xx + (row * 16 + warp + u * 4) * 8 + lane % 4
+            acc = mma_rows(ai, pre[u], acc, True, 16, False)
+    if R == 16:
+        x0 = gl.join(gl.join(acc[0], acc[4]), gl.join(acc[2], acc[6]))
+        x1 = gl.join(gl.join(acc[1], acc[5]), gl.join(acc[3], acc[7]))
+    else:
+        x0 = gl.where(lane < 16, acc[0], acc[4])
+        x1 = gl.where(lane < 16, acc[1], acc[5])
     L: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
     a0 = gl.convert_layout(gl.reshape(x0, (4, R * 8)), L)
     a1 = gl.convert_layout(gl.reshape(x1, (4, R * 8)), L)
     return gl.sum(a0, 0), gl.sum(a1, 0)
+
+
+@gluon.jit
+def _draft_pair_2048(x, step):
+    # The four lanes per row load their two BF16 pairs together. All four
+    # warps read the same 4 x 16 activation tile for different B fragments.
+    L: gl.constexpr = gl.BlockedLayout([1, 2], [32, 1], [4, 1], [1, 0])
+    lane = gl.arange(0, 128, layout=gl.SliceLayout(1, L))
+    word = gl.arange(0, 2, layout=gl.SliceLayout(0, L))
+    pair = gl.load(x + step * 32 + lane[:, None] % 16 * 2 + word[None, :])
+    a0, a2 = gl.split(pair)
+    V: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+    return gl.convert_layout(a0, V), gl.convert_layout(a2, V)
 
 
 @gluon.jit
@@ -135,6 +159,7 @@ def project_tiles_2048(
     LOCAL_ARGMAX: gl.constexpr = False,
     SHARD_ONLY: gl.constexpr = False,
     tile_id=None,
+    draft_pairs: gl.constexpr = False,
 ):
     # At TP8 an output tile spans four warps and up to 16 tokens.
     pid = gl.program_id(0) if tile_id is None else tile_id
@@ -177,8 +202,16 @@ def project_tiles_2048(
                 for step_idx in gl.static_range(unroll):
                     j = sp + S * (start + step_idx)
                     b = fragment(ww, (col * count + j) * 4)
-                    ai = xx + (t * count + j) * 8 + off
-                    acc = mma_rows(ai, b, acc, FP8, count, R == 16)
+                    if draft_pairs:
+                        gl.static_assert(R == 4 and not FP8)
+                        a0, a2 = _draft_pair_2048(xx, j)
+                        acc = mma(a0, a2, b, acc, False)
+                    elif R == 16 and FP8:
+                        a = fragment(xx, j, 0)
+                        acc = mma(a[0], a[2], b, acc, True, a[1], a[3])
+                    else:
+                        ai = xx + (t * count + j) * 8 + off
+                        acc = mma_rows(ai, b, acc, FP8, count, R == 16)
 
             if R == 4 and S > 1:
                 first = col * 64 + idx // 32 * 16 + off * 2
@@ -272,9 +305,16 @@ def quant_2048(
             + pid * K
             + gl.arange(0, K, layout=gl.BlockedLayout([8], [32], [4], [0]))
         ).to(gl.float32)
-        _quantize_fp8_2048(v, x + pid * K, scale + pid)
+        if R == 16:
+            i = gl.arange(0, K, layout=v.type.layout)
+            peak = gl.maximum(gl.max(gl.abs(v), 0), 1.0e-12)
+            gl.store(scale + pid, gl.div_rn(peak, 448.0))
+            q = (v * gl.div_rn(448.0, peak)).to(gl.float8e4nv)
+            gl.store(x + _tree_fp_offset(pid, i), q.to(gl.uint8, bitcast=True))
+        else:
+            _quantize_fp8_2048(v, x + pid * K, scale + pid)
     if qkv:
-        gl.static_assert(R == 4 and K == 2048)
+        gl.static_assert((R == 4 or R == 16) and K == 2048)
         _sync_first(c, 96 + R)
     else:
         _sync(c)
@@ -330,8 +370,12 @@ def project_tiles_2560(
                 for step_idx in gl.static_range(unroll):
                     j = sp + S * (start + step_idx)
                     b = fragment(ww, (col * count + j) * 4)
-                    ai = xx + (t * count + j) * 8 + off
-                    acc = mma_rows(ai, b, acc, FP8, count, R == 16)
+                    if R == 16 and FP8:
+                        a = fragment(xx, j, 0)
+                        acc = mma(a[0], a[2], b, acc, True, a[1], a[3])
+                    else:
+                        ai = xx + (t * count + j) * 8 + off
+                        acc = mma_rows(ai, b, acc, FP8, count, R == 16)
 
             for v in gl.static_range(4):
                 n = col * 64 + idx // 32 * 16 + off * 2 + v % 2 + v // 2 * 8
@@ -522,11 +566,19 @@ def _chain_o_2560(c, T, W, pre, R: gl.constexpr, peers, rank):
 
 
 @gluon.jit
-def quant_2560(c, src, x, scale, R: gl.constexpr, K: gl.constexpr):
+def quant_2560(
+    c, src, x, scale, R: gl.constexpr, K: gl.constexpr, qkv: gl.constexpr = False
+):
     pid = gl.program_id(0)
     if pid < R:
         size: gl.constexpr = 4096 if K == 2560 else 1024
         i = gl.arange(0, size, layout=gl.BlockedLayout([8], [32], [4], [0]))
         v = gl.load(src + pid * K + i, i < K, 0.0).to(gl.float32)
-        _quantize_fp8_2560(v, x + pid * K, scale + pid, K)
+        if R == 16:
+            peak = gl.maximum(gl.max(gl.abs(v), 0), 1.0e-12)
+            gl.store(scale + pid, gl.div_rn(peak, 448.0))
+            q = (v * gl.div_rn(448.0, peak)).to(gl.float8e4nv)
+            gl.store(x + _tree_fp_offset(pid, i), q.to(gl.uint8, bitcast=True), i < K)
+        else:
+            _quantize_fp8_2560(v, x + pid * K, scale + pid, K)
     _sync(c)

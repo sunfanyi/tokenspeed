@@ -199,8 +199,8 @@ class _TP8Workspace:
 
 class TP8Workspace2048(_TP8Workspace):
     def __init__(self, device: torch.device, max_rows: int = 4) -> None:
-        if max_rows != 4:
-            raise ValueError("Qwen4 TP8 requires four-row verify")
+        if max_rows not in (4, 16):
+            raise ValueError("TP8 workspace supports four-row or sixteen-row verify")
         super().__init__(
             device,
             max_rows,
@@ -367,7 +367,7 @@ class TP8Workspace2560(_TP8Workspace):
     def __init__(self, device: torch.device, max_rows: int = 4) -> None:
         if max_rows not in (4, 6, 16):
             raise ValueError("TP8 workspace supports 4-, 6- or 16-row verify")
-        # Keep the shared workspace capacity for the packed MXFP4 and BF16 tiles.
+        # Four live BF16 branches each retain 10 routes × 8 partial tiles.
         super().__init__(
             device,
             max_rows,

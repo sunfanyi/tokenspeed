@@ -37,7 +37,7 @@ from tokenspeed_kernel_ppu.ops.monokernel.moe import (
     _route_top8_2048,
     _route_top10_2560,
     fragment,
-    qwen38_moe_tp8,
+    tree_moe_tp8_2560,
 )
 from tokenspeed_kernel_ppu.ops.monokernel.primitives import (
     bf,
@@ -357,7 +357,7 @@ def finish_2560(
     if DRAFT:
         draft_moe_2560(c, t, experts, s, R, (peers, rank) if direct_draft else None)
     else:
-        qwen38_moe_tp8(
+        tree_moe_tp8_2560(
             t.mixed,
             experts,
             s,

@@ -27,6 +27,7 @@ from tokenspeed_kernel_ppu.ops.monokernel.primitives import (
     _bf16_key,
     _key_score,
     _mx_product,
+    mma,
     mma_rows,
     prefetch_weight,
     unpack_fragment,
@@ -152,11 +153,15 @@ def _dense_tile_2048(
     midscale=None,
     ws=None,
     tile=None,
+    FULL: gl.constexpr = False,
+    PACKED: gl.constexpr = False,
 ):
     L: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
     idx = gl.arange(0, 128, layout=L)
     lane = idx % 32
-    if tile is not None:
+    if FULL:
+        r = lane // 4
+    elif tile is not None:
         r = lane // 4 % 4
     else:
         r = lane // 4 % rows
@@ -176,20 +181,26 @@ def _dense_tile_2048(
         else:
             frag = unpack_fragment(tile.slice(z * 128, 128).load(layout))
         p = a + (r * count + j) * 8 + lane % 4
-        if FP8 and K != 64:
+        if PACKED:
+            gl.static_assert(FULL and not FP8)
+            # HC-up has arranged all four words for one lane contiguously.
+            # All four warps share an A tile and read distinct weight tiles.
+            src = fragment(a, j, 0)
+            acc = mma(src[0], src[2], frag, acc, False, src[1], src[3])
+        elif FP8 and K != 64:
             # Shared up rounds each independent MMA before summing. The down
             # projection and router accumulate directly in their MMA registers.
-            v = mma_rows(p, frag, zero, True, count, False)
+            v = mma_rows(p, frag, zero, True, count, FULL)
             summed = ()
             for element in gl.static_range(8):
-                if element % 4 < 2:
+                if FULL or element % 4 < 2:
                     summed += (acc[element] + v[element],)
                 else:
                     summed += (zero[element],)
             acc = summed
         else:
-            acc = mma_rows(p, frag, acc, FP8, count, False)
-    if tile is not None:
+            acc = mma_rows(p, frag, acc, FP8, count, FULL)
+    if not FULL and tile is not None:
         # The four-row verifier duplicates MMA inputs in the second half-warp.
         base = (split * 4 + r) * stride
         first = column + idx // 32 * 16 + lane % 4 * 2
@@ -198,15 +209,17 @@ def _dense_tile_2048(
     else:
         for j in gl.static_range(4):
             n = column + idx // 32 * 16 + lane % 4 * 2 + j % 2 + j // 2 * 8
-            out = acc[j % 2 + j // 2 * 4]
-            if ws is not None:
-                out = (
-                    (out * gl.load(midscale + r, r < rows, 0.0) * gl.load(ws + n))
-                    .to(gl.bfloat16)
-                    .to(gl.float32)
-                )
-            slot = split * 4 + r
-            gl.store(dest + slot * stride + n, out, lane // 4 < rows)
+            for h in gl.static_range(2 if FULL else 1):
+                rr = r + h * 8
+                out = acc[j % 2 + j // 2 * 4 + 2 * h]
+                if ws is not None:
+                    out = (
+                        (out * gl.load(midscale + rr, rr < rows, 0.0) * gl.load(ws + n))
+                        .to(gl.bfloat16)
+                        .to(gl.float32)
+                    )
+                slot = split * (16 if FULL else 4) + rr
+                gl.store(dest + slot * stride + n, out, lane // 4 < rows)
 
 
 @gluon.jit
@@ -763,6 +776,283 @@ def _routed_down_2048(
             gl.store(out + job * 64 + n, result, i % 32 < 4)
 
 
+@gluon.jit
+def _tree_gate_up_2048(s, w, route, expert, codes, scales):
+    # Adjacent warps issue a full 64-column gate tile and its corresponding
+    # up tile. Each lane can form its own SiLU product before reducing scales.
+    row = route // 8
+    L: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+    index = gl.arange(0, 128, layout=L)
+    results = ()
+    for column in gl.static_range(2):
+        parts = ()
+        for split in gl.static_range(2):
+            parts += (
+                _packed_mx(
+                    s.packed + row * 1024,
+                    s.scales + row * 64,
+                    w.gate_up + expert * 131072,
+                    w.gate_up_scales + expert * 8192,
+                    column * 64,
+                    split * 16,
+                    2048,
+                    16,
+                ),
+            )
+        for half in gl.static_range(2):
+            first = parts[0][half] + parts[1][half]
+            second = parts[0][half + 2] + parts[1][half + 2]
+            results += (
+                gl.where(index % 8 < 4, first, second).to(gl.bfloat16).to(gl.float32),
+            )
+        prefetch_weight(w.down + expert * 65536, column, 2, 65536)
+    lo = results[0] / (1.0 + gl.exp(-results[0])) * results[2]
+    hi = results[1] / (1.0 + gl.exp(-results[1])) * results[3]
+    # Two warps produce one group. The first eight lanes of each warp
+    # hold its 16 values. Maxima are invariant to the fourfold replication.
+    G: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [2, 2], [1, 0])
+    group = gl.arange(0, 2, layout=gl.SliceLayout(1, G))
+    slot = gl.arange(0, 64, layout=gl.SliceLayout(0, G))
+    g0 = gl.convert_layout(gl.reshape(lo, (2, 64)), G)
+    g1 = gl.convert_layout(gl.reshape(hi, (2, 64)), G)
+    peak = gl.max(gl.maximum(gl.abs(g0), gl.abs(g1)), 1)
+    norm = gl.maximum(peak, 1.0e-10) * (1.0 / 6.0)
+    exponent = (norm.to(gl.int32, bitcast=True) + 0x007FFFFF) >> 23
+    scale = (exponent << 23).to(gl.float32, bitcast=True)[:, None]
+    value = _e2m1_2048(g0 / scale) | (_e2m1_2048(g1 / scale) << 4)
+    address = (
+        route * 32 + group[:, None] * 16 + (slot[None, :] // 32 * 8 + slot[None, :] % 8)
+    )
+    gl.store(codes + address, value, slot[None, :] % 32 < 8)
+    gl.store(scales + route * 2 + group, exponent)
+
+
+@gluon.jit
+def _tree_routed_down_2048(pid, s, w, codes, scales, out):
+    # One CTA owns 256 columns of the TP publication. Explicitly retain
+    # all eight MXFP4 rows in registers for its four 64-column tiles.
+    row = pid // 8
+    offset = pid % 8 * 256
+    L: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+    idx = gl.arange(0, 128, layout=L)
+    lane = idx % 32
+    warp = idx // 32
+    a = codes.to(gl.pointer_type(gl.int32))
+    b = w.down.to(gl.pointer_type(gl.int32))
+    sa = scales.to(gl.pointer_type(gl.uint16))
+    sb = w.down_scales.to(gl.pointer_type(gl.uint32))
+    experts = ()
+    weights = ()
+    inputs = ()
+    for route in gl.static_range(8):
+        rid = row * 8 + route
+        experts += (gl.load(s.ids + rid),)
+        weights += (gl.load(s.probs + rid),)
+        ap = a + rid * 8 + lane % 4
+        inputs += (
+            (gl.load(ap), gl.load(ap + 4), gl.load(sa + rid).to(gl.uint32) + idx * 0),
+        )
+    gate = gl.load(s.gate + row)
+    zero = (gl.full((128,), 0.0, gl.float32, layout=L),) * 8
+    # Each input row is replicated across the eight low MMA rows. Use
+    # each warp for a contiguous 64-column tile. Its four stripes of
+    # eight lanes select successive 16-column fragments of that tile.
+    columns = idx * 2
+    base = out + pid * 256 + columns
+    selected = (zero[0],) * 2
+    for tile in range(4):
+        column = offset + tile * 16
+        acc = (zero[0],) * 2
+        for route in gl.static_range(8):
+            expert = experts[route]
+            a0, a2, s0 = inputs[route]
+            data = fragment(b, expert * 128 + column // 16, WARP_STRIDE=4)
+            s1 = gl.load(sb + expert * 1024 + column // 2 + warp * 32 + lane // 4)
+            y = _mx_product(a0, a2, data, zero, s0, s1, idx)
+            # Round each route before the slot-order sum, as in _routed_down.
+            updated = ()
+            for v in gl.static_range(2):
+                part = (
+                    (zero[v] + gl.where(lane % 8 < 4, y[v], y[v + 4]))
+                    .to(gl.bfloat16)
+                    .to(gl.float32)
+                )
+                updated += (acc[v] + part * weights[route],)
+            acc = updated
+        selected = (
+            gl.where(lane // 8 == tile, acc[0], selected[0]),
+            gl.where(lane // 8 == tile, acc[1], selected[1]),
+        )
+    pairs = ()
+    for v in gl.static_range(2):
+        shared = gl.load(base + v)
+        value = selected[v].to(gl.bfloat16).to(gl.float32)
+        result = (value + gate * shared).to(gl.bfloat16)
+        pairs += (result,)
+    return pairs
+
+
+@gluon.jit
+def _local_route_2048(s, pid):
+    # A CTA derives its own expert from the published router partials.
+    # One owner per row saves the choices for the ordered down reduction.
+    row = pid // 8
+    scores = _finish_projection_2048(s.proj + row * 384, 256, 16)
+    L: gl.constexpr = gl.SliceLayout(
+        0, gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+    )
+    index = gl.arange(0, 256, layout=L)
+    keys = _bf16_key(
+        gl.convert_layout(scores.to(gl.bfloat16).to(gl.float32), L), index, 255
+    )
+    j = gl.arange(0, 8, layout=L)
+    slot = pid % 8
+    chosen = gl.full((8,), -1, gl.int32, layout=L)
+    pick = slot * 0
+    # Only the eighth route needs all eight maxima. That CTA also saves
+    # the full softmax in the same slot order as the four-row path.
+    for k in range(0, slot + 1):
+        pick = gl.max(keys, 0)
+        chosen = gl.where(j == k, pick, chosen)
+        keys = gl.where(keys == pick, -2147483648, keys)
+    if slot == 7:
+        scores8 = _key_score(chosen)
+        weights = gl.exp(scores8 - gl.max(scores8, 0))
+        gl.store(s.ids + row * 8 + j, 255 - (chosen & 255))
+        gl.store(s.probs + row * 8 + j, weights / gl.sum(weights, 0))
+    return 255 - (pick & 255)
+
+
+@gluon.jit
+def tree_moe_tp8_2048(
+    x,
+    w,
+    s,
+    out,
+    c,
+    next_hc,
+    tile,
+    active: gl.constexpr = None,
+    REGISTER_PAIR: gl.constexpr = False,
+    packed_router=None,
+):
+    # Every warp computes all 16 rows of its BF16 or FP8 weight fragment.
+    # Only routed experts depend on a row-specific choice of weights.
+    pid = gl.program_id(0)
+    if pid < 64:
+        _dense_tile_2048(
+            x if packed_router is None else packed_router,
+            w.router,
+            s.proj,
+            16,
+            pid % 4 * 64,
+            pid // 4,
+            384,
+            2048,
+            8,
+            False,
+            tile=tile,
+            FULL=True,
+            PACKED=packed_router is not None,
+        )
+    if (pid >= 64) & (pid < 80):
+        r = pid - 64
+        _shared_gate_2048(
+            x + r * 2048, w.shared_gate, s.gate + r, s.x8 + r * 2048, s.xscale + r
+        )
+    if (pid >= 80) & (pid < 112):
+        task = pid - 80
+        gl.barrier()
+        stage_tile_2048(tile, w.shared_up, task % 2 * 16 + task // 2, 4)
+    if (pid >= 112) & (pid < 128):
+        # One CTA packs all 64 MXFP4 scale groups of one input row.
+        r = pid - 112
+        L: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [4, 1], [1, 0])
+        group = gl.arange(0, 64, layout=gl.SliceLayout(1, L))
+        pair = gl.arange(0, 16, layout=gl.SliceLayout(0, L))
+        ptr = x + r * 2048 + group[:, None] * 32 + pair[None, :] * 2
+        _quantize_pair_2048(
+            gl.load(ptr).to(gl.float32),
+            gl.load(ptr + 1).to(gl.float32),
+            s.packed + r * 1024,
+            s.scales + r * 64,
+        )
+    # Every route needs its input codes and all 16 router splits.
+    _sync(c, active)
+    if (pid >= 16) & (pid < 48):
+        gl.barrier()
+        stage_tile_2048(tile, w.shared_down, pid - 16, 2)
+    if (pid >= 80) & (pid < 112):
+        task = pid - 80
+        _dense_tile_2048(
+            s.x8,
+            w.shared_up,
+            s.proj + 256,
+            16,
+            task % 2 * 64,
+            task // 2,
+            384,
+            2048,
+            4,
+            True,
+            tile=tile,
+            FULL=True,
+        )
+    if (pid >= 64) & (pid < 112):
+        _publish(c + 8, 16, 48, FIRST=64)
+
+    # Independent CTAs can start routed gate/up as soon as routing is
+    # published, overlapping shared activation and down.
+    if (pid >= 64) & (pid < 80):
+        r = pid - 64
+        _shared_activation_2048(
+            s.proj + r * 384 + 256,
+            s.mid + r * 64,
+            s.xscale + r,
+            w.shared_up_scale,
+            s.midscale + r,
+            16,
+        )
+        _publish(c + 48, 32, 48, FIRST=16)
+    codes = s.parts.to(gl.pointer_type(gl.uint8))
+    scales = codes + 128 * 32
+    if pid < 128:
+        expert = _local_route_2048(s, pid)
+        if (pid >= 16) & (pid < 48):
+            _publish(c + 48, 32, 48, FIRST=16)
+            _dense_tile_2048(
+                s.mid,
+                w.shared_down,
+                out,
+                16,
+                (pid - 16) * 64,
+                0,
+                2048,
+                64,
+                2,
+                True,
+                s.midscale,
+                w.shared_down_scale,
+                tile=tile,
+                FULL=True,
+            )
+        _tree_gate_up_2048(s, w, pid, expert, codes, scales)
+    if next_hc is not None:
+        if pid < 68:
+            _prefetch_hc_2048(next_hc, pid)
+    _sync(c, active)
+    V: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+    pairs = (gl.full((128,), 0.0, gl.bfloat16, layout=V),) * 2
+    if pid < 128:
+        pairs = _tree_routed_down_2048(pid, s, w, codes, scales, out)
+        if not REGISTER_PAIR:
+            n = pid * 256 + gl.arange(0, 128, layout=V) * 2
+            gl.store(out + n, pairs[0])
+            gl.store(out + n + 1, pairs[1])
+    if REGISTER_PAIR:
+        return pairs
+
+
 def qwen4_moe_tp8(
     x: torch.Tensor,
     weights: PackedExperts,
@@ -860,11 +1150,12 @@ def _dense_tile_2560(
     midscale=None,
     ws=None,
     tile=None,
+    FULL: gl.constexpr = False,
 ):
     L: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
     idx = gl.arange(0, 128, layout=L)
     lane = idx % 32
-    r = lane // 4 % rows
+    r = lane // 4 if FULL else lane // 4 % rows
     a = x.to(gl.pointer_type(gl.int32))
     b = w.to(gl.pointer_type(gl.int32))
     count: gl.constexpr = K // (32 if FP8 else 16)
@@ -884,27 +1175,29 @@ def _dense_tile_2560(
         if FP8 and ws is None:
             # Shared up rounds each independent MMA before summing. The down
             # projection and router accumulate directly in their MMA registers.
-            v = mma_rows(p, frag, zero, True, count, False)
+            v = mma_rows(p, frag, zero, True, count, FULL)
             summed = ()
             for element in gl.static_range(8):
-                if element % 4 < 2:
+                if FULL or element % 4 < 2:
                     summed += (acc[element] + v[element],)
                 else:
                     summed += (zero[element],)
             acc = summed
         else:
-            acc = mma_rows(p, frag, acc, FP8, count, False)
+            acc = mma_rows(p, frag, acc, FP8, count, FULL)
     for j in gl.static_range(4):
         n = column + idx // 32 * 16 + lane % 4 * 2 + j % 2 + j // 2 * 8
-        out = acc[j % 2 + j // 2 * 4]
-        if ws is not None:
-            out = (
-                (out * gl.load(midscale + r, r < rows, 0.0) * gl.load(ws + n))
-                .to(gl.bfloat16)
-                .to(gl.float32)
-            )
-        slot = split * rows + r
-        gl.store(dest + slot * stride + n, out, lane // 4 < rows)
+        for h in gl.static_range(2 if FULL else 1):
+            rr = r + h * 8
+            out = acc[j % 2 + j // 2 * 4 + 2 * h]
+            if ws is not None:
+                out = (
+                    (out * gl.load(midscale + rr, rr < rows, 0.0) * gl.load(ws + n))
+                    .to(gl.bfloat16)
+                    .to(gl.float32)
+                )
+            slot = split * rows + rr
+            gl.store(dest + slot * stride + n, out, lane // 4 < rows)
 
 
 @gluon.jit
@@ -976,7 +1269,7 @@ def _route_top10_2560(scores, ids, probs):
 
 
 @gluon.jit
-def _quantize_pair_2560(lo, hi, codes, scales):
+def _quantize_pair_2560(lo, hi, codes, scales, CHAIN: gl.constexpr = False):
     # Pack adjacent channels in each group of 32, lower channel first.
     L: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [4, 1], [1, 0])
     group = gl.arange(0, lo.shape[0], layout=gl.SliceLayout(1, L))
@@ -993,31 +1286,50 @@ def _quantize_pair_2560(lo, hi, codes, scales):
         is_pure=True,
         pack=1,
     )
-    # 4 consecutive MX groups, transposed at 4-byte granularity. A
-    # single 16-byte load supplies the activation for two MX MMAs.
-    g = group[:, None]
-    p = pair[None, :]
-    addr = g // 4 * 64 + p // 4 * 16 + g % 4 * 4 + p % 4
-    gl.store(codes + addr, packed)
+    if CHAIN:
+        # 4 consecutive MX groups, transposed at 4-byte granularity. A
+        # single 16-byte load supplies the activation for two MX MMAs.
+        g = group[:, None]
+        p = pair[None, :]
+        addr = g // 4 * 64 + p // 4 * 16 + g % 4 * 4 + p % 4
+        gl.store(codes + addr, packed)
+    else:
+        gl.store(codes + group[:, None] * 16 + pair[None, :], packed)
     gl.store(scales + group, exponent)
 
 
 @gluon.jit
-def _verify_gate_up_2560(s, w, codes, out_scales, expert, route, group):
+def _verify_gate_up_2560(
+    s, w, codes, out_scales, expert, route, group, CHAIN: gl.constexpr = False
+):
     # Pair each gate group with its own up group in one packed 64-column tile.
     row = route // 10
     partials = ()
     for split in gl.static_range(2):
-        partials += (
-            _packed_up_pair_2560(
-                s.packed + row * 1280,
-                s.scales + row * 80,
-                w.gate_up + expert * 192 * 1280,
-                w.gate_up_scales + expert * 192 * 80,
-                group,
-                split,
-            ),
-        )
+        if CHAIN:
+            partials += (
+                _packed_up_pair_2560(
+                    s.packed + row * 1280,
+                    s.scales + row * 80,
+                    w.gate_up + expert * 192 * 1280,
+                    w.gate_up_scales + expert * 192 * 80,
+                    group,
+                    split,
+                ),
+            )
+        else:
+            partials += (
+                _packed_mx(
+                    s.packed + row * 1280,
+                    s.scales + row * 80,
+                    w.gate_up + expert * 192 * 1280,
+                    w.gate_up_scales + expert * 192 * 80,
+                    group * 64,
+                    split * 20,
+                    2560,
+                    20,
+                ),
+            )
     # Each warp gets columns [gate0..7, up0..7] for its eight channels.
     # Adjacent gate/up pairs are already in the same lane. Only the scale
     # reduction needs to cross warp boundaries.
@@ -1044,6 +1356,50 @@ def _verify_gate_up_2560(s, w, codes, out_scales, expert, route, group):
     index = route * 4 + group
     gl.store(codes + index * 16 + i // 32 * 4 + i % 4, packed, i % 32 < 4)
     gl.store(out_scales + index, exponent)
+
+
+@gluon.jit
+def _routed_down_2560(job, s, w, codes, scales, out, CHAIN: gl.constexpr = False):
+    row = job // 40
+    column = job % 40 * 64
+    V: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+    i = gl.arange(0, 128, layout=V)
+    acc = (gl.full((128,), 0.0, gl.float32, layout=V),) * 4
+    # Chain verification can keep five independent expert IDs and
+    # probabilities live while fetching weights. Accumulate in route order.
+    U: gl.constexpr = 5 if CHAIN else 2
+    for start in range(0, 10, U):
+        if CHAIN:
+            ids = ()
+            weights = ()
+            for n in gl.static_range(U):
+                ids += (gl.load(s.ids + row * 10 + start + n),)
+                weights += (gl.load(s.probs + row * 10 + start + n),)
+        for j_expert in gl.static_range(U):
+            route = row * 10 + start + j_expert
+            expert = ids[j_expert] if CHAIN else gl.load(s.ids + route)
+            value = _packed_mx(
+                codes + route * 64,
+                scales + route * 4,
+                w.down + expert * 2560 * 64,
+                w.down_scales + expert * 2560 * 4,
+                column,
+                0,
+                128,
+                2,
+            )
+            weight = weights[j_expert] if CHAIN else gl.load(s.probs + route)
+            updated = ()
+            for j in gl.static_range(4):
+                updated += (acc[j] + value[j].to(gl.bfloat16).to(gl.float32) * weight,)
+            acc = updated
+    gate = gl.load(s.gate + row)
+    for j in gl.static_range(4):
+        n = i // 32 * 16 + i % 4 * 2 + j % 2 + j // 2 * 8
+        ptr = out + job * 64 + n
+        shared = gl.load(ptr, i % 32 < 4, 0.0)
+        routed = acc[j].to(gl.bfloat16).to(gl.float32)
+        gl.store(ptr, (routed + gate * shared).to(gl.bfloat16), i % 32 < 4)
 
 
 @gluon.jit
@@ -1171,20 +1527,20 @@ def _chain_down128_2560(
 
 
 @gluon.jit
-def qwen38_moe_tp8(
+def tree_moe_tp8_2560(
     x,
     w,
     s,
     out,
     c,
     rank,
-    R: gl.constexpr,
     active: gl.constexpr = None,
+    R: gl.constexpr = 16,
     peers=None,
     block_hc: gl.constexpr = False,
 ):
-    gl.static_assert(R == 4 or R == 6)
     # At 132/144 resident CTAs, overlap router, shared gate and MXFP4 pack.
+    gl.static_assert(R == 4 or R == 6 or R == 16)
     pid = gl.program_id(0)
     grid = gl.num_programs(0) if active is None else active
     if pid < 80:
@@ -1199,6 +1555,7 @@ def qwen38_moe_tp8(
             2560,
             16,
             False,
+            FULL=R == 16,
         )
     if (pid >= 80) & (pid < 80 + R):
         r = pid - 80
@@ -1232,6 +1589,7 @@ def qwen38_moe_tp8(
             2560,
             8,
             True,
+            FULL=R == 16,
         )
     if (pid >= 46) & (pid < 46 + R * 5):
         # Each CTA quantizes sixteen independent groups of 32 channels.
@@ -1245,6 +1603,7 @@ def qwen38_moe_tp8(
             gl.load(ptr + 1).to(gl.float32),
             s.packed + chunk * 256,
             s.scales + chunk * 16,
+            R == 4 or R == 6,
         )
     _sync(c, active)
     if pid < R:
@@ -1272,6 +1631,7 @@ def qwen38_moe_tp8(
             True,
             s.midscale,
             w.shared_down_scale,
+            FULL=R == 16,
         )
 
     codes = s.parts.to(gl.pointer_type(gl.uint8))
@@ -1309,10 +1669,12 @@ def qwen38_moe_tp8(
         has_third = ((expert + rank) & 1) != 0
         # Distribute L2 reads across the three gate/up tasks per route,
         # including padded groups. Six rows touch at most 9.375 MiB.
-        if not block_hc:
+        if not block_hc and (R == 4 or R == 6):
             prefetch_weight(w.down + expert * 163840, group, 3, 163840)
         if (group < 2) | has_third:
-            _verify_gate_up_2560(s, w, codes, scales, expert, route, group)
+            _verify_gate_up_2560(
+                s, w, codes, scales, expert, route, group, R == 4 or R == 6
+            )
         if block_hc:
             gl.static_assert(R == 6)
             _prefetch_down_2560(w.down, expert, group, has_third)
@@ -1323,16 +1685,20 @@ def qwen38_moe_tp8(
             if has_third == 0:
                 gl.store(scales + route * 4 + 2, 127)
     _sync(c, active)
-    for job in range(pid, R * 20, grid):
-        _chain_down128_2560(
-            job,
-            s,
-            w,
-            codes,
-            scales,
-            out,
-            peers,
-            rank,
-            gl.load(c + 1),
-            block_hc=block_hc,
-        )
+    if R == 4 or R == 6:
+        for job in range(pid, R * 20, grid):
+            _chain_down128_2560(
+                job,
+                s,
+                w,
+                codes,
+                scales,
+                out,
+                peers,
+                rank,
+                gl.load(c + 1),
+                block_hc=block_hc,
+            )
+    else:
+        for job in range(pid, R * 40, grid):
+            _routed_down_2560(job, s, w, codes, scales, out)

@@ -22,7 +22,10 @@
 
 from dataclasses import dataclass
 
+# Peer mailboxes use 64-bit words. Each new generation must fit even when
+# all 16 tree rows and eight ranks are active.
 VERIFY_SYNC_WORDS = 512
+TREE_TOP4_ROW_WORDS = 8 * 8 * 8
 
 
 @dataclass(frozen=True)
@@ -66,8 +69,12 @@ class QwenLayout:
         return self.embedding + 2 * 8 * 16 * (self.hidden // 2)
 
     @property
-    def sample(self):
+    def tree_top4(self):
         return self.ple + 2 * (32768 + 20480)
+
+    @property
+    def sample(self):
+        return self.tree_top4 + 2 * 4 * TREE_TOP4_ROW_WORDS
 
     @property
     def peer_words(self):

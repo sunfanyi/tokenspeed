@@ -41,16 +41,16 @@ if _ON_PPU:
         pack_draft_experts_2560 as pack_draft_experts,
     )
     from tokenspeed_kernel_ppu.ops.monokernel.moe import (
-        qwen38_moe_tp8,
+        tree_moe_tp8_2560 as tree_moe_tp8,
     )
 
     @gluon.jit
     def verify(c, x, w, s, out, rank, rows: gl.constexpr):
-        qwen38_moe_tp8(x, w, s, out, c, rank, R=rows)
+        tree_moe_tp8(x, w, s, out, c, rank, R=rows)
 
     @gluon.jit
     def verify_block(c, x, w, s, out, rank):
-        qwen38_moe_tp8(x, w, s, out, c, rank, R=6, block_hc=True)
+        tree_moe_tp8(x, w, s, out, c, rank, R=6, block_hc=True)
 
     @gluon.jit
     def draft(c, t, w, s, rows: gl.constexpr):

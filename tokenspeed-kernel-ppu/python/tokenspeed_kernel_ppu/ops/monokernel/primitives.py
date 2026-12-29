@@ -70,6 +70,15 @@ def _hc_a_offset(row, col):
 
 
 @gluon.jit
+def _tree_fp_offset(row, col):
+    # Pack one 16x32 tile in MMA operand order. A lane reads the four
+    # FP8 words for rows r and r+8, then their upper K halves, at once.
+    lane = row % 8 * 4 + col % 16 // 4
+    word = col % 32 // 16 * 2 + row // 8
+    return col // 32 * 512 + lane * 16 + word * 4 + col % 4
+
+
+@gluon.jit
 def prefetch_weight(weight, worker, WORKERS: gl.constexpr, BYTES: gl.constexpr):
     # Each of the 128 threads issues one L2 hint per 128 bytes of packed weights.
     STRIDE: gl.constexpr = 128
@@ -125,7 +134,7 @@ def _mx_product(a0, a2, data, zero, s0, s1, idx):
 
 @gluon.jit
 def mma(a0, a2, w, acc, FP8: gl.constexpr, a1=None, a3=None):
-    # Short tiles duplicate the low eight rows. A full tile supplies
+    # Short tiles duplicate the low eight rows. A full tree supplies
     # both halves of A to the same instruction and reuses B for all rows.
     opcode: gl.constexpr = (
         "ppu.mma.sync.aligned.m16n16k32.row.col.f32.e4m3.e4m3.f32 "
@@ -196,6 +205,21 @@ def _int_product(a, w, acc):
         is_pure=True,
         pack=1,
     )
+
+
+@gluon.jit
+def _tree_positions(path, t):
+    # Parents precede children. Remove this node and prepend the three
+    # committed positions so that even the root has three taps to pop.
+    # The padded mask fits in 19 bits, so its FP32 exponent gives the
+    # highest set bit exactly, without chasing parent pointers.
+    bits = ((path & ((1 << t) - 1)) << 3) | 7
+    positions = (t,)
+    for j in gl.static_range(3):
+        bit = (bits.to(gl.float32).to(gl.int32, bitcast=True) >> 23) - 127
+        positions = (bit - 3,) + positions
+        bits = bits ^ (1 << bit)
+    return positions
 
 
 @gluon.jit
