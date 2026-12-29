@@ -2622,10 +2622,16 @@ def _prefetch_l1_asm(outputs, inputs):
     return "\n".join(f"prefetch.global.L1 [{p}];" for p in ptrs)
 
 
+@gluon.constexpr_function
+def _has_async_load():
+    return hasattr(gl.nvidia.ampere.async_copy, "async_load")
+
+
 @gluon.jit
 def _gdn_stage_async(dst, src, mask, IS_PPU: gl.constexpr):
-    # The PPU SDK exposes the Gluon async copy under its original name.
-    if IS_PPU:
+    # Older PPU SDKs expose only the original name. Newer Gluon retains
+    # that name as a stub that raises at compile time.
+    if IS_PPU and not _has_async_load():
         gl.nvidia.ampere.async_copy.async_copy_global_to_shared(dst, src, mask=mask)
     else:
         gl.nvidia.ampere.async_copy.async_load(dst, src, mask=mask)
