@@ -568,6 +568,16 @@ multistep bitpack/unpack, TP candidate sharding, and verification resolve
   `temperature`, penalties) remains compatible in both whole-vocab and TP-sharded
   paths, and Triton compiles stay invariant to runtime `query_start_loc` extents.
 
+## PPU sharded chain proposals
+
+For one request with a four- or six-token window and eight BF16 vocabulary
+shards of 31,040 columns, Sonic merges the ranks' sorted candidate lists.
+It uses the winning entries to gather both token IDs and draft probabilities.
+Batch-stream proposals derive each Philox offset from the slot's valid length,
+the window width, and the salted draft step. Per-request streams keep their
+explicit offsets. The sampler owns the write slots and records each draft
+token once, including when the fused proposal already wrote its distribution.
+
 ## Canonical draft probability recording
 
 `draft_sample_workspace` requires an explicit `probability_order`. `tiled`

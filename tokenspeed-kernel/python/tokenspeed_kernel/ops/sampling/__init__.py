@@ -49,6 +49,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
 )
 from tokenspeed_kernel.ops.sampling.draft import (
     DraftSampleWorkspace,
+    VocabShardDraftInputs,
     draft_sample_and_record,
     draft_sample_workspace,
 )
@@ -76,6 +77,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 __all__ = [
     "DeferredTargetProbs",
     "DraftSampleWorkspace",
+    "VocabShardDraftInputs",
     "draft_sample_and_record",
     "draft_sample_workspace",
     "DsparkMarkovSampleWorkspace",

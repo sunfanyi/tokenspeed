@@ -58,8 +58,10 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.sampling import (
     DraftSampleWorkspace,
+    VocabShardDraftInputs,
     draft_sample_and_record,
     draft_sample_workspace,
+    vocab_shard_chain_supports,
     vocab_shard_draft_record,
     vocab_shard_draft_stats,
     vocab_shard_draft_stats_width,
@@ -235,6 +237,34 @@ class DraftProposalSampler:
                 )
                 self._inverse_vocab_map.scatter_(0, mapped, draft_columns)
 
+    def batch_shard_inputs(self) -> VocabShardDraftInputs | None:
+        """Expose the active batch's views without transferring sampler ownership.
+
+        Per-request offsets, unsharded sampling and hot vocabularies retain
+        the regular proposal path.
+        """
+        if self._round_offsets is not None or self._shard_ranks is None:
+            return None
+        assert self._shard_stats is not None and self._shard_landing is not None
+        assert self._offsets_pool is not None
+        return VocabShardDraftInputs(
+            slots=self._req_pool_indices_buf,
+            writes=self._state_write_req_pool_indices_buf,
+            temperature=self._pools.temperature,
+            top_k=self._draft_top_k,
+            top_p=self._pools.top_p,
+            seed=self._pools.seed,
+            frontier=self._valid_cache_lengths,
+            offsets=self._offsets_pool,
+            stats=self._shard_stats,
+            landing=self._shard_landing,
+            draft_probs=self._draft_probs,
+            out=self._gumbel_out,
+            sentinel=float(self._sentinel),
+            spec_num_tokens=self._spec_num_tokens,
+            ranks=self._shard_ranks,
+        )
+
     def _check_step(self, step: int) -> None:
         """Refuse a draft step without a verify column."""
         if step < 0 or step >= self._spec_num_tokens - 1:
@@ -382,17 +412,28 @@ class DraftProposalSampler:
         bs = logits.shape[0]
         slots = self._req_pool_indices_buf[:bs]
         stats = self._shard_stats[:bs]
-        self._refresh_offsets(step, bs)
+        offsets = self._offsets_pool
+        batch_offset = None
+        if self._round_offsets is None and vocab_shard_chain_supports(
+            logits, bs, self._spec_num_tokens, self._shard_ranks
+        ):
+            # Derive the active slot's counter in the shard reduction. Explicit
+            # round offsets still need the per-request write indices.
+            offsets = self._valid_cache_lengths
+            batch_offset = (self._spec_num_tokens, DRAFT_SAMPLE_OFFSET_SALT + step)
+        else:
+            self._refresh_offsets(step, bs)
         vocab_shard_draft_stats(
             logits,
             shard.vocab_start,
             slots,
             self._pools.temperature,
             self._pools.seed,
-            self._offsets_pool,
+            offsets,
             stats,
             logit_scale=shard.logit_scale,
             softcap=shard.softcap,
+            batch_offset=batch_offset,
         )
         landing = self._shard_landing[: shard.tp_size * stats.numel()]
         gathered = gather_topk_pairs(
