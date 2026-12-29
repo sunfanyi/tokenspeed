@@ -1075,6 +1075,15 @@ class ModelConfig:
                     decode_tokens_per_request(server_args)
                 )
         is_qwen4_exp_model = is_qwen4_exp(self.hf_config)
+        if (
+            is_qwen4_exp_model
+            and server_args.decode_monokernel
+            and not is_draft_worker
+            and current_platform().is_ppu
+        ):
+            from tokenspeed.runtime.configs.qwen4_exp_config import validate_tp8_decode
+
+            validate_tp8_decode(self.hf_text_config, server_args)
         enable_ple_hot_cache = server_args.enable_ple_hot_cache and not is_draft_worker
         if enable_ple_hot_cache and (
             not is_qwen4_exp_model or not self.hf_text_config.ple_layer_ids

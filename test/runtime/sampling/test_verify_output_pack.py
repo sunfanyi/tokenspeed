@@ -28,6 +28,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends import base
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
@@ -118,7 +119,7 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     candidates = torch.tensor([[7, 10, 11], [8, 13, 9]], device="cuda")
     slots = torch.arange(bs, device="cuda")
     predict, lengths = backend.verify(
-        SimpleNamespace(next_token_logits=logits, next_token_ids=None),
+        LogitsProcessorOutput(next_token_logits=logits),
         SamplingBatchInfo(
             vocab_mask=None,
             req_pool_indices=slots,
@@ -130,8 +131,11 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     _, _, index = _pack_regions(backend)
     assert predict.data_ptr() == backend._output_pack_buf.data_ptr()
     assert lengths.data_ptr() == backend._accept_length_buf.data_ptr()
-    assert predict.tolist() == [10, 11, 12, 13, 14, 0]
+    assert predict.shape == (bs * n,)
     assert lengths.tolist() == [3, 2]
-    # accept_index is an offset table into the flat predict rows.
-    assert index[: bs * n].view(bs, n).tolist() == [[0, 1, 2], [3, 4, -1]]
+    # Some verifiers write the rejected suffix, others leave it untouched.
+    # Only the offsets selected by accept_index are visible to the caller.
+    accepted = index[: bs * n].view(bs, n)
+    assert accepted.tolist() == [[0, 1, 2], [3, 4, -1]]
+    assert predict[accepted[accepted >= 0]].tolist() == [10, 11, 12, 13, 14]
     assert len(sent) == 1 and sent[0].data_ptr() == backend._output_pack_buf.data_ptr()

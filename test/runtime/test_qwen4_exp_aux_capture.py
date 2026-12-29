@@ -231,6 +231,7 @@ def _model(num_layers: int, seed: int = 0) -> Qwen4ExpForCausalLM:
         ]
     )
     backbone.monokernel_state = None
+    backbone.tp8_target = None
     backbone.use_mega_moe = False
     backbone.layers_to_capture = set()
     backbone._dflash_capture_idx_map = {}

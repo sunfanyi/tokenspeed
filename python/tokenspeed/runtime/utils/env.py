@@ -471,6 +471,10 @@ class Envs:
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
+    # Qwen TP8 monokernels validate these raw strings before packing weights.
+    TOKENSPEED_PPU_CHAIN_BLOCK_FUSION = EnvStr("0")
+    TOKENSPEED_PPU_DRAFT_HEAD = EnvStr("bf16")
+
     # Qwen cache
     TOKENSPEED_QWEN_FLAT_KV = EnvBool(True)
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")

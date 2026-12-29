@@ -684,7 +684,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _decode_monokernel(self) -> bool:
         """Whether the layers are the monokernel classes
         (``--decode-monokernel``)."""
-        return self.config.decode_monokernel
+        # The TP8 plan consumes the regular PLE and cache owners in the layer loop.
+        return self.config.decode_monokernel and not current_platform().is_ppu
 
     def __init__(
         self,
@@ -715,6 +716,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         # The state that the monokernel layers share, set after loading by
         # enable_decode_monokernels. None with the regular layers.
         self.monokernel_state: MonokernelState | None = None
+        self.tp8_target = None
         self.use_mega_moe = bool(self.layers) and all(
             isinstance(layer.mlp, Qwen3_5MoeSparseMoeBlock) and layer.mlp.use_mega_moe
             for layer in self.layers
@@ -759,6 +761,21 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         input_deepstack_embeds: torch.Tensor | None = None,
     ):
         del pp_proxy_tensors
+        tp8 = self.tp8_target
+        if (
+            tp8 is not None
+            and ctx.forward_mode.is_decode()
+            and ctx.bs == 1
+            and ctx.query_shard is None
+            and input_ids is not None
+            and (
+                input_ids.shape in ((4,), (16,))
+                or (input_ids.shape == (6,) and self.config.hidden_size == 2560)
+            )
+            and input_deepstack_embeds is None
+            and input_embeds is None
+        ):
+            return tp8.forward(self, input_ids, positions, ctx)
         hidden_states = (
             self.embed_tokens(input_ids, query_shard=ctx.query_shard)
             if input_embeds is None
@@ -1140,7 +1157,7 @@ class _Qwen4ExpAuxCaptureMixin:
         super().require_aux_capture()
         # The decode monokernels run whole layers in one launch and hand over
         # no attention input.
-        if self.model._decode_monokernel():
+        if self.model.config.decode_monokernel:
             raise NotImplementedError(
                 "Qwen4-Exp aux hidden-state capture (EAGLE3/DFLASH) does not "
                 "support --decode-monokernel"
@@ -1157,7 +1174,34 @@ class _Qwen4ExpAuxCaptureMixin:
         return super()._capture_indices(draft, layer_ids)
 
 
-class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
+def _enable_target_decode(module):
+    model = module.model
+    if model.config.decode_monokernel and current_platform().is_ppu:
+        from tokenspeed.runtime.models.qwen4_tp8 import TP8Target
+
+        model.tp8_target = TP8Target(model, module._checkpoint_dir)
+        module.logits_processor.verify_argmax = model.tp8_target.verify_argmax
+    else:
+        enable_decode_monokernels(model)
+
+
+class _Qwen4Head:
+    def exit_logits(self, input_ids, hidden_states, aux_hidden_states, ctx):
+        plan = self.model.tp8_target
+        if plan is not None and plan.sampler is not None:
+            deferred = plan.sampler.defer_head(
+                self.logits_processor,
+                self.lm_head,
+                hidden_states,
+                aux_hidden_states,
+                ctx,
+            )
+            if deferred is not None:
+                return deferred
+        return super().exit_logits(input_ids, hidden_states, aux_hidden_states, ctx)
+
+
+class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, _Qwen4Head, BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
 
     supports_packed_verify = False
@@ -1189,7 +1233,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
     def post_quant_warmup(self) -> None:
         self.model.prepare_prefill_weights()
         _warmup_qwen4_kernels(self.model)
-        enable_decode_monokernels(self.model)
+        _enable_target_decode(self)
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
@@ -1204,7 +1248,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
 
 
 class Qwen4ExpForConditionalGeneration(
-    _Qwen4ExpAuxCaptureMixin, Qwen3_5ForConditionalGeneration
+    _Qwen4ExpAuxCaptureMixin, _Qwen4Head, Qwen3_5ForConditionalGeneration
 ):
     """Multimodal Qwen4-Exp entry class using the Qwen3.5 vision tower."""
 
@@ -1243,7 +1287,7 @@ class Qwen4ExpForConditionalGeneration(
     def post_quant_warmup(self) -> None:
         self.model.prepare_prefill_weights()
         _warmup_qwen4_kernels(self.model)
-        enable_decode_monokernels(self.model)
+        _enable_target_decode(self)
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):

@@ -223,6 +223,13 @@ def _checkpoint_architectures(
 _ALL2ALL_BACKENDS = ("none", "agrs", "deepep", "flashinfer", "gluon_petit")
 _MEGA_MOE_BACKENDS = ("mega_moe", "deep_gemm_mega_moe")
 
+# Qwen4 MoE and Qwen4-Exp targets share the QSA and MTP implementations.
+QWEN4_TARGET_ARCHITECTURES = (
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+)
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
@@ -234,18 +241,10 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
+    *QWEN4_TARGET_ARCHITECTURES,
 )
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
-# Qwen4 MoE and Qwen4-Exp targets share the QSA and MTP implementations.
-QWEN4_TARGET_ARCHITECTURES = (
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4MoeForCausalLM",
-    "Qwen4MoeForConditionalGeneration",
-)
 DRAFT_MOE_QUANTIZATION_ARCHITECTURES = QWEN4_TARGET_ARCHITECTURES
 # Target architectures whose MTP drafts take --speculative-draft-lm-head-
 # quantization (their drafts implement quantize_lm_head).
@@ -262,12 +261,8 @@ DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
 DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
     "GlmLoopForConditionalGenerationNextN": ("GlmLoopForConditionalGeneration",),
-    # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
-    # draft's architecture to it).
-    "Qwen4ExpForCausalLMNextN": (
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-    ),
+    # MTP drafts share the NextN implementation across Qwen4 checkpoints.
+    "Qwen4ExpForCausalLMNextN": QWEN4_TARGET_ARCHITECTURES,
 }
 
 

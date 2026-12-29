@@ -28,8 +28,13 @@ from tokenspeed_kernel.platform import current_platform
 DEFAULT_RANDOM_SEED = 48
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+    from tokenspeed.runtime.sampling.backends.base import (
+        SamplingBackend,
+        SamplingBackendConfig,
+    )
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
@@ -171,21 +176,23 @@ def create_sampling_backend(
     max_req_pool_size: int = 0,
     vocab_size: int = 0,
     tp_group: tuple[int, ...] | None = None,
+    backend_factory: (
+        Callable[[type[SamplingBackend], SamplingBackendConfig], SamplingBackend] | None
+    ) = None,
 ) -> SamplingBackend:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 
     cls = get_sampling_backend_class(server_args)
 
-    return cls(
-        SamplingBackendConfig.from_server_args(
-            server_args,
-            hf_config=hf_config,
-            max_bs=max_bs,
-            max_draft_tokens_per_req=max_draft_tokens_per_req,
-            device=device,
-            random_seed=random_seed,
-            max_req_pool_size=max_req_pool_size,
-            vocab_size=vocab_size,
-            tp_group=tp_group,
-        )
+    config = SamplingBackendConfig.from_server_args(
+        server_args,
+        hf_config=hf_config,
+        max_bs=max_bs,
+        max_draft_tokens_per_req=max_draft_tokens_per_req,
+        device=device,
+        random_seed=random_seed,
+        max_req_pool_size=max_req_pool_size,
+        vocab_size=vocab_size,
+        tp_group=tp_group,
     )
+    return cls(config) if backend_factory is None else backend_factory(cls, config)

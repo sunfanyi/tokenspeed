@@ -90,6 +90,7 @@ def test_qwen4_exp_prefetch_starts_at_preceding_layer(
     )
     model.hyper_connection_mixer = _RecordingMixer()
     model.monokernel_state = None
+    model.tp8_target = None
     model.layers_to_capture = set()
     model.use_mega_moe = False
     capture = _RecordingCapture() if capturing else None

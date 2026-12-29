@@ -440,6 +440,7 @@ class LogitsProcessor(nn.Module):
         """
         super().__init__()
         self.config = config
+        self.verify_argmax = None
         self.skip_all_gather = skip_all_gather
         self.do_argmax = do_argmax
         self.dp_sampling_enabled = False
@@ -2061,6 +2062,10 @@ class LogitsProcessor(nn.Module):
         state = self._dist_argmax_for(logits)
         if state is not None:
             if isinstance(state, VocabParallelArgmax):
+                if self.verify_argmax is not None:
+                    tokens = self.verify_argmax(logits, state)
+                    if tokens is not None:
+                        return tokens
                 return state(logits)
             _, idx = distributed_argmax(state, logits)
             return idx

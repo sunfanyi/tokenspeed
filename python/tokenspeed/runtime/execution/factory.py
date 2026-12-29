@@ -324,6 +324,10 @@ def create_model_executor(
 
     max_bs = config.max_num_seqs // max(config.data_parallel_size, 1)
 
+    plan = None
+    if server_args.decode_monokernel:
+        backbone = getattr(model_runner.model, "model", None)
+        plan = getattr(backbone, "tp8_target", None)
     with token_to_kv_pool.arena.memory_saver_adapter.named_region("runtime_states"):
         sampling_backend = create_sampling_backend(
             server_args,
@@ -335,7 +339,15 @@ def create_model_executor(
             vocab_size=config.vocab_size,
             # Same TP group as LogitsProcessor.
             tp_group=model_runner.mapping.attn.tp_group,
+            backend_factory=(
+                plan.create_sampler
+                if plan is not None and server_args.grammar_backend == "none"
+                else None
+            ),
         )
+
+    if plan is not None:
+        sampling_backend.verify_broadcast = plan.broadcast_verify
 
     return ModelExecutor(
         config=config,
