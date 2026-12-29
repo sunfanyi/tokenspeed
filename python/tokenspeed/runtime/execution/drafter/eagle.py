@@ -886,13 +886,53 @@ class Eagle(HiddenStateDrafter):
             next_tokens[:, 1:] = next_tokens[:, :1]
         return next_tokens
 
+    def _try_fused_draft_chain(self, inp: EagleDraftInput) -> torch.Tensor | None:
+        """Run the model's single-request decode chain over this round's views."""
+        chain = getattr(self.draft_model_runner.model, "fused_draft_chain", None)
+        if (
+            chain is None
+            or inp.num_extends
+            or inp.input_num_tokens != self.spec_num_tokens
+            or inp.query_shard is not None
+            or self.tree_lanes is not None
+            or self.hot_token_ids is not None
+            or self.dp_size != 1
+            or self.input_buffers.all_extends_mid_chunk
+        ):
+            return None
+
+        # Greedy overlap snapshots the window once. Sampled steps keep the
+        # slots live until the sampler has written each proposal and its q.
+        sampler = self.draft_sampler
+        if sampler is None and (
+            self.decode_overlap is None or self.runtime_states.draft_probs is not None
+        ):
+            return None
+
+        self._attach_dsa_topk((None, None))
+        return chain(
+            inp,
+            attn_backend=self.attn_backend,
+            token_to_kv_pool=self.token_to_kv_pool,
+            positions=self.input_buffers.positions_buf[: self.spec_num_tokens],
+            pool_index=self.input_buffers.req_pool_indices_buf[:1],
+            valid_lengths=self.runtime_states.valid_cache_lengths,
+            on_window=self.decode_overlap.record_prefix if sampler is None else None,
+            sample_draft_step=self.sample_draft_step if sampler is not None else None,
+            shard_inputs=sampler.batch_shard_inputs() if sampler is not None else None,
+            record_draft_samples=self.runtime_states.record_draft_samples,
+        )
+
     @override
     def draft(
         self,
         draft_input: EagleDraftInput,
     ) -> torch.Tensor:
-
         bs = draft_input.accept_lengths.shape[0]
+        if bs == 1 and draft_input.forward_mode.is_decode():
+            window = self._try_fused_draft_chain(draft_input)
+            if window is not None:
+                return window
         if self._splits_round(bs, draft_input):
             return self._draft_split_extend(bs, draft_input)
         # Step 0 eager, then the decode steps eager or replayed (the same steps).
