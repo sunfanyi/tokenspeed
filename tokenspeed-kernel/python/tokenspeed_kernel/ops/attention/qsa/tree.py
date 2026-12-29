@@ -221,7 +221,8 @@ def _boundary_scores(
     TD: tl.constexpr,
     TB: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    # Decode scores span the full context capacity even for short prefixes.
+    row = tl.program_id(0).to(tl.int64)
     first = tl.load(prefix_blocks + row)
     end = tl.load(complete + row)
     if first < end:
