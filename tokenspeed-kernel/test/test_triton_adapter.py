@@ -20,6 +20,7 @@
 
 import ast
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -58,11 +59,10 @@ def _load_adapter(*, is_npu, is_ppu=False):
                         modules[".".join(parts[: depth - 1])], parts[depth - 1], module
                     )
     modules["torch"].npu = SimpleNamespace(is_available=lambda: is_npu)
-    # Like a CUDA or Ascend torch build; the adapter picks its launch cache by it.
     modules["torch"].version = SimpleNamespace(hip=None)
-    modules["torch"].cuda = SimpleNamespace(
-        is_available=lambda: is_ppu, get_device_name=lambda: "ZW-M890L"
-    )
+    if is_ppu:
+        modules["torch"].version.sail = "ppu"
+    modules["torch"].cuda = SimpleNamespace(is_available=lambda: False)
     if is_npu:
         provider = modules["tokenspeed_kernel_npu._triton"]
         for name in ("libdevice", "proton", "tl", "triton"):
@@ -135,7 +135,23 @@ class TestGluonAdapter:
         assert adapter["gl"] is modules["tokenspeed_triton.experimental.gluon.language"]
 
 
-def test_ppu_preserves_sdk_triton_imports(monkeypatch):
+def test_platform_import_leaves_cuda_uninitialized():
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("Requires a visible CUDA device")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import torch; import tokenspeed_kernel.platform; "
+            "assert not torch.cuda.is_initialized()",
+        ],
+        check=True,
+    )
+
+
+def test_ppu_preserves_sdk_triton_imports_without_devices(monkeypatch):
     monkeypatch.syspath_prepend(ROOT / "tokenspeed-kernel-ppu/python")
     adapter, modules = _load_adapter(is_npu=False, is_ppu=True)
     with patch.dict(sys.modules, modules):

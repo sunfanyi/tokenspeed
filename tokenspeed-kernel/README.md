@@ -414,7 +414,9 @@ Capability selection must exclude them on Ascend.
 ### T-HEAD PPU source installation
 
 Use the vendor SDK's PyTorch and Triton packages. Keep `ppu-smi` on `PATH`
-for Triton device discovery. Install the [PPU kernels](../tokenspeed-kernel-ppu)
+for Triton device discovery. The adapter selects SDK Triton from
+`torch.version.sail` even when no devices are visible.
+Install the [PPU kernels](../tokenspeed-kernel-ppu)
 and the shared registry from the repository root:
 
 ```bash

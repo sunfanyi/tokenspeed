@@ -32,11 +32,8 @@ from functools import partial
 import torch
 
 _IS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
-_IS_PPU = (
-    not _IS_NPU
-    and torch.cuda.is_available()
-    and torch.cuda.get_device_name().startswith("ZW")
-)
+# SAIL exposes CUDA-compatible APIs. Use its build marker before device selection.
+_IS_PPU = not _IS_NPU and getattr(torch.version, "sail", None) is not None
 
 if _IS_NPU:
     from tokenspeed_kernel_npu._triton import libdevice, proton, tl, triton
