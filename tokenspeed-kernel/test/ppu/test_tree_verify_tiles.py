@@ -23,18 +23,22 @@
 import pytest
 import torch
 from ops.test_attention_gdn import _make_decode_inputs, _tree_ancestors
-from tokenspeed_kernel.ops.attention.gdn.triton import _launch_gdn_tree_verify_chunked
+from tokenspeed_kernel.ops.attention.gdn.triton import (
+    _gdn_tree_verify_chunked_kernel,
+    _launch_gdn_tree_verify_chunked,
+)
 from tokenspeed_kernel.platform import current_platform
+from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
 
 @pytest.mark.parametrize("width", [8, 12, 16])
-@pytest.mark.parametrize("heads", [2, 4, 8, 16, 32])
+@pytest.mark.parametrize("heads", [2, 4, 6, 8, 16, 32])
 @pytest.mark.parametrize("linear", [False, True])
 def test_shared_draw_ppu_tree_value_tile(width, heads, linear):
     """Check output and replay payload across launch grids and graph replay."""
-    h = max(2, heads // 2)
+    h = 2 if heads == 6 else max(2, heads // 2)
     q, k, v, a, b, A, dt, state = _make_decode_inputs(
         device="cuda",
         dtype=torch.bfloat16,
@@ -76,7 +80,8 @@ def test_shared_draw_ppu_tree_value_tile(width, heads, linear):
             draft_tree=True,
         )
 
-    wide = inputs(1 + current_platform().sm_count // (heads * 8))
+    sms = current_platform().sm_count
+    wide = inputs(1 + sms // (heads * 8))
     single = inputs(1)
     contiguous = _launch_gdn_tree_verify_chunked(**single)
     # Serving splits a packed projection into strided Q/K/V views.
@@ -91,6 +96,17 @@ def test_shared_draw_ppu_tree_value_tile(width, heads, linear):
     torch.testing.assert_close(
         single["replay_payload"], expected_payload, rtol=0, atol=0
     )
+    # Warm from a single request, then cross the full V tile and
+    # multi-wave thresholds without compiling during graph capture.
+    _launch_gdn_tree_verify_chunked(**{**inputs(1), "compile_only": True})
+    for batch in (1 + sms // heads, 1 + 7 * sms // heads):
+        large = inputs(batch)
+        with assert_no_triton_compile(_gdn_tree_verify_chunked_kernel):
+            output = _launch_gdn_tree_verify_chunked(**large)
+        torch.testing.assert_close(output, expected.expand_as(output), rtol=0, atol=0)
+        torch.testing.assert_close(
+            large["replay_payload"], expected_payload.repeat(batch, 1), rtol=0, atol=0
+        )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         result = _launch_gdn_tree_verify_chunked(**single)

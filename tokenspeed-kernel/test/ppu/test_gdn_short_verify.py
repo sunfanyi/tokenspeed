@@ -79,9 +79,10 @@ def test_chain_verify_short_rows_preserve_results_across_value_tiles(
 
 
 @pytest.mark.parametrize("nodes", [8, 10, 16])
-def test_bf16_tree_verify_preserves_rows_across_key_tiles(device, nodes):
+@pytest.mark.parametrize("vheads", [4, 6])
+def test_bf16_tree_verify_preserves_rows_across_key_tiles(device, nodes, vheads):
     """Splitting a warm large batch must preserve BF16 results and replay records."""
-    heads, vheads, dim = 2, 4, 128
+    heads, dim = 2, 128
     batch = 4 * (current_platform().sm_count // (4 * vheads) + 1)
     rng = torch.Generator(device=device).manual_seed(31)
 
@@ -92,8 +93,11 @@ def test_bf16_tree_verify_preserves_rows_across_key_tiles(device, nodes):
     v = rand(batch, nodes, vheads, dim)
     a, b = [rand(batch, nodes, vheads) for _ in range(2)]
     log_a, bias = [rand(vheads).float() for _ in range(2)]
-    pool = rand(batch + 1, vheads, dim, dim)
-    pages = torch.arange(1, batch + 1, dtype=torch.int32, device=device)
+    # Leave a gap between pages and mask one request in the last split.
+    pool = rand(batch + 1, vheads + 1, dim, dim)[:, :vheads]
+    saved = pool.clone()
+    pages = torch.arange(batch, 0, -1, dtype=torch.int32, device=device)
+    pages[-1] = -1
     masks = [1]
     for i in range(1, nodes):
         masks.append(masks[(i - 1) // 2] | (1 << i))
@@ -130,3 +134,4 @@ def test_bf16_tree_verify_preserves_rows_across_key_tiles(device, nodes):
     assert torch.equal(actual, expected[:1])
     assert torch.equal(torch.cat([out for out, _ in pieces]), expected)
     assert torch.equal(torch.cat([data for _, data in pieces]), records)
+    assert torch.equal(pool, saved)

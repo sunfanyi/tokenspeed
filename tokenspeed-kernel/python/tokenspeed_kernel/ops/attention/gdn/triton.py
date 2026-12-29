@@ -94,6 +94,7 @@ from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
+    max_active_ctas,
     pdl_enabled,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -807,6 +808,16 @@ def _split_dot_scale(scale):
     return power, scale / tl.where(power != 0.0, power, 1.0)
 
 
+@triton.jit
+def _tree_state_tile(p_h0, o_k, idx, mask_v, K: tl.constexpr):
+    # The page base already includes the 64-bit page offset and V rows.
+    return tl.load(
+        p_h0 + o_k[None, :],
+        mask=(idx >= 0) & mask_v[:, None] & (o_k < K)[None, :],
+        other=0,
+    )
+
+
 @triton.jit(
     do_not_specialize=[
         "T",
@@ -848,6 +859,7 @@ def _gdn_tree_verify_chunked_kernel(
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    PPU_FP32: tl.constexpr,
     STATE_STAGES: tl.constexpr,
     T_BLOCK: tl.constexpr,
     HAS_REPLAY: tl.constexpr,
@@ -913,15 +925,19 @@ def _gdn_tree_verify_chunked_kernel(
         RECORD_WIDTH: tl.constexpr = H * K + HV * (V + 1)
         candidates = record_base + (length.to(tl.int64) + nodes) * RECORD_WIDTH
 
-    b_v = tl.load(
+    p_v = (
         v
         + i_n * V_STRIDES[0]
         + nodes[:, None] * V_STRIDES[1]
         + i_hv * V_STRIDES[2]
-        + o_v[None, :] * V_STRIDES[3],
-        mask=valid[:, None] & mask_v[None, :],
-        other=0,
+        + o_v[None, :] * V_STRIDES[3]
     )
+    v_mask = valid[:, None] & mask_v[None, :]
+    # At full V width the FP32 accumulators and the solve fill the register
+    # file. Defer the entire V tile (including its raw replay copy) there.
+    late_v: tl.constexpr = PPU_FP32 and BV == 128
+    if not late_v:
+        b_v = tl.load(p_v, mask=v_mask, other=0)
     b_a = tl.load(
         a + i_n * A_STRIDES[0] + nodes * A_STRIDES[1] + i_hv * A_STRIDES[2],
         mask=valid,
@@ -934,17 +950,16 @@ def _gdn_tree_verify_chunked_kernel(
     )
     REPLAY_WIDTH: tl.constexpr = H * K + HV * V + 2 * HV
     p_replay = replay + (i_n * T + nodes).to(tl.int64) * REPLAY_WIDTH
+    p_replay_v = p_replay[:, None] + H * K + i_hv * V + o_v[None, :]
     # Gates come from each value head's first V tile, k from each key head's first value head.
     writes_k = HAS_REPLAY & (i_v == 0) & (i_hv % (HV // H) == 0)
     if HAS_REPLAY:
-        tl.store(
-            p_replay[:, None] + H * K + i_hv * V + o_v[None, :],
-            b_v,
-            mask=valid[:, None] & mask_v[None, :],
-        )
+        if not late_v:
+            tl.store(p_replay_v, b_v, mask=v_mask)
         tl.store(p_replay + H * K + HV * V + i_hv, b_a, mask=valid & (i_v == 0))
         tl.store(p_replay + H * K + HV * V + HV + i_hv, b_b, mask=valid & (i_v == 0))
-    b_v = b_v.to(tl.float32)
+    if not (BF16_DOT or late_v):
+        b_v = b_v.to(tl.float32)
     b_a = b_a.to(tl.float32)
     b_b = b_b.to(tl.float32)
 
@@ -955,7 +970,8 @@ def _gdn_tree_verify_chunked_kernel(
         sq_k = tl.zeros([T_BLOCK], dtype=tl.float32)
         # Preserve the original Q/K reduction order even for wider state tiles.
         NORM_BK: tl.constexpr = 32 if BF16_DOT and BK > 32 else BK
-        for kc in tl.static_range(0, K, NORM_BK):
+        # Limit live normalization strips on PPU.
+        for kc in (tl.range if BF16_DOT else tl.static_range)(0, K, NORM_BK):
             norm_k = kc + tl.arange(0, NORM_BK)
             norm_mask = valid[:, None] & (norm_k < K)[None, :]
             x_q = tl.load(p_q + norm_k[None, :] * Q_STRIDES[3], mask=norm_mask, other=0)
@@ -981,6 +997,8 @@ def _gdn_tree_verify_chunked_kernel(
     # Pipelined: a small grid is latency-bound on the cold state rows.
     for kc in tl.range(0, K, BK, num_stages=STATE_STAGES):
         o_k = kc + tl.arange(0, BK)
+        if BF16_DOT:
+            c_h = _tree_state_tile(p_h0, o_k, idx, mask_v, K)
         mask_qk = valid[:, None] & (o_k < K)[None, :]
         c_q = tl.load(p_q + o_k[None, :] * Q_STRIDES[3], mask=mask_qk, other=0)
         c_k = tl.load(p_k + o_k[None, :] * K_STRIDES[3], mask=mask_qk, other=0)
@@ -988,12 +1006,8 @@ def _gdn_tree_verify_chunked_kernel(
             tl.store(
                 p_replay[:, None] + i_h * K + o_k[None, :], c_k, mask=mask_qk & writes_k
             )
-        # The K-last pool row loads as [BV, BK] with K contiguous.
-        c_h = tl.load(
-            p_h0 + o_k[None, :],
-            mask=(idx >= 0) & mask_v[:, None] & (o_k < K)[None, :],
-            other=0,
-        )
+        if not BF16_DOT:
+            c_h = _tree_state_tile(p_h0, o_k, idx, mask_v, K)
         if RAW_DOT:
             kk += tl.dot(c_k, tl.trans(c_k))
             qk += tl.dot(c_q, tl.trans(c_k))
@@ -1095,10 +1109,16 @@ def _gdn_tree_verify_chunked_kernel(
             input_precision=DOT_PRECISION,
         )
 
+    if late_v:
+        b_v = tl.load(p_v, mask=v_mask, other=0)
+        if HAS_REPLAY:
+            tl.store(p_replay_v, b_v, mask=v_mask)
     decay_h0 = tl.exp(gate)[:, None]
     # A vanished decay drops the h0 terms even where an extreme state overflowed them.
     kh = tl.where(decay_h0 > 0, decay_h0 * kh, 0.0)
     qh = tl.where(decay_h0 > 0, decay_h0 * qh, 0.0)
+    if BF16_DOT or late_v:
+        b_v = b_v.to(tl.float32)
     u = tl.dot(inv, b_beta[:, None] * (b_v - kh), input_precision=DOT_PRECISION)
     if HAS_RETAINED:
         tl.store(
@@ -1212,10 +1232,19 @@ def _launch_gdn_tree_verify_chunked(
         and q.dtype == initial_state.dtype == torch.bfloat16
     )
 
+    fp32_panel = fp32_tree and K == V == 128
+
     def state_stages(tile_v: int) -> int:
-        # Keep the original pipeline for shards that fit one wave at
-        # BV16, including their wider graph buckets and warmup launches.
-        if not fp32_tree or narrow_wave or K != 128 or V != 128:
+        if bf16_tree and K > block_k(tile_v):
+            # Prefetch one panel while consuming its predecessor.
+            return 2
+        # A full FP32 panel is already 16 KiB. Match the delayed V load
+        # above and limit the number of panels held across the products.
+        if fp32_panel and tile_v == 128:
+            return 1
+        # Smaller tiles retain the original pipeline for shards fitting
+        # one wave at BV16, independent of the graph batch.
+        if not fp32_panel or narrow_wave:
             return 3
         if tile_v == 64:
             return 2
@@ -1256,7 +1285,9 @@ def _launch_gdn_tree_verify_chunked(
         if raw_dot:
             return key_tile
         # Keep up to 4096 BF16 state elements per CTA on sparse PPU grids.
-        limit = 128 if bf16_tree and tile_v <= 32 else 64 if amd_32 else 32
+        if bf16_tree:
+            return min(key_tile, 128, 4096 // tile_v)
+        limit = 64 if amd_32 else 32
         return min(key_tile, limit)
 
     arguments = dict(
@@ -1292,6 +1323,7 @@ def _launch_gdn_tree_verify_chunked(
         V=V,
         BK=block_k(BV),
         BV=BV,
+        PPU_FP32=fp32_panel,
         STATE_STAGES=state_stages(BV),
         T_BLOCK=T_BLOCK,
         HAS_REPLAY=replay_payload is not None,
@@ -1321,7 +1353,8 @@ def _launch_gdn_tree_verify_chunked(
             else {}
         ),
     )
-    if compile_only or is_warming_up():
+    warm = compile_only or is_warming_up()
+    if warm:
         # Include the wide and half-width tiles reachable at later batches.
         tiles = {min(value_tile, width) for width in (64, 128)}
         tiles |= {tile // 2 for tile in tiles if tile >= 32}
@@ -1331,6 +1364,8 @@ def _launch_gdn_tree_verify_chunked(
         if narrow_wave:
             tiles.add(16)
         for tile in sorted(tiles):
+            if fp32_panel and tile == 128:
+                continue  # Both schedules are prepared below.
             compiled = _gdn_tree_verify_chunked_kernel.warmup(
                 **{
                     **arguments,
@@ -1342,6 +1377,21 @@ def _launch_gdn_tree_verify_chunked(
             )
             if bf16_tree and compiled is not None:
                 compiled._init_handles()
+    if fp32_panel and (warm or BV == 128):
+        # A second panel can hide memory latency but costs registers.
+        # Use it for multi-wave grids only if it adds no extra wave.
+        # The driver's occupancy query is cached per compiled kernel.
+        def wave_count(stages: int) -> int:
+            kernel = _gdn_tree_verify_chunked_kernel.warmup(
+                **{**arguments, "BV": 128, "STATE_STAGES": stages}, grid=(1, B * HV)
+            )
+            return triton.cdiv(
+                B * HV, current_platform().sm_count * max_active_ctas(kernel)
+            )
+
+        single, double = wave_count(1), wave_count(2)
+        if BV == 128 and single > 1 and double <= single:
+            arguments["STATE_STAGES"] = 2
     if not compile_only:
         _gdn_tree_verify_chunked_kernel[(triton.cdiv(V, BV), B * HV)](**arguments)
     return o

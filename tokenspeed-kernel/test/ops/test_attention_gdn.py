@@ -2546,6 +2546,8 @@ def test_gdn_tree_verify_compiles_once_across_batch_sizes(
     device: str, state_dtype: torch.dtype, require
 ):
     """Both tree kernels compile once per tree size and V tile width, never per batch."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
     require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
     from tokenspeed_kernel.ops.attention.gdn.triton import (
         _fused_gdn_decode_update_kernel,
@@ -2588,20 +2590,21 @@ def test_gdn_tree_verify_compiles_once_across_batch_sizes(
             **replay,
         )
 
-    # V tile tiers: half width at a few requests, full up to one program per SM, wider past it.
-    full_batch = current_platform().sm_count // num_v_heads
+    # Fixed warmup batches can miss an entire tile tier on smaller grids.
+    # Exercise the same variant enumeration used before graph capture.
+    full_batch = max(1, current_platform().sm_count // num_v_heads)
     for T, rows, payload in (
         (14, False, False),
         (14, False, True),
         (24, False, False),
         (14, True, False),
     ):
-        for batch in (4, full_batch, full_batch + 1):
-            run(batch, T, rows, payload)
+        with kernel_warmup(enabled=True):
+            run(full_batch, T, rows, payload)
         with assert_no_triton_compile(
             _gdn_tree_verify_chunked_kernel, _fused_gdn_decode_update_kernel
         ):
-            for batch in (1, 2, 3, 5, 8, 17, 33):
+            for batch in (1, 2, 3, 4, 5, 8, 17, 33, full_batch + 1):
                 run(batch, T, rows, payload)
 
 
