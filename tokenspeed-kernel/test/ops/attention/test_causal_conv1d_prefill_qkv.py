@@ -93,6 +93,7 @@ def _inputs(lengths, key_heads, value_heads, row_pad, seed=0):
         ([848], [False]),
         ([5000, 3, 1, 2, 3189], [True, False, True, True, False]),
         ([1, 2], [True, True]),
+        ([7, 8, 9, 15, 16, 17], [True, False] * 3),
     ],
 )
 @pytest.mark.parametrize("key_heads,value_heads", [(12, 12), (2, 4), (4, 2)])

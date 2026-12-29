@@ -60,6 +60,7 @@ from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
+    current_platform,
     pdl_enabled,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -272,6 +273,15 @@ def _launch_causal_conv1d_prefill(
         assert (dim, width) == weight.shape
         assert is_channel_last, "Need to run in channel-last layout"
 
+    if (
+        split_out is not None
+        and prefill_metadata.block_m == 8
+        and width == 4
+        and x.stride(0) == 1
+        and x.dtype == weight.dtype == torch.bfloat16
+        and current_platform().is_ppu
+    ):
+        split_args.update(UNROLL_ROWS=True, num_warps=2)
     grid = (batch_ptr.numel(), triton.cdiv(dim, _PREFILL_BLOCK_CHANNELS))
     _causal_conv1d_fwd_kernel[grid](
         # Pointers to matrices

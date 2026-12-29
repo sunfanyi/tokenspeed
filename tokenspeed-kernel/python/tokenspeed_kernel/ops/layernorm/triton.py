@@ -542,41 +542,48 @@ def _gated_residual_combine_norm_kernel(
     PRELOAD_RESIDUAL: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
     GROUPS_FIRST: tl.constexpr,
+    GROUP_TILE: tl.constexpr,
 ):
     # Row offsets (row * WIDTH elements) pass 2**31 on long prefills.
     row = tl.program_id(1 if GROUPS_FIRST else 0).to(tl.int64)
-    group = tl.program_id(0 if GROUPS_FIRST else 1)
+    groups: tl.constexpr = GROUP_TILE if GROUPS_FIRST else 1
+    first_group = tl.program_id(0 if GROUPS_FIRST else 1) * groups
     offsets = tl.arange(0, BLOCK)
     mask = offsets < GROUP_SIZE
-    positions = row * WIDTH + group * GROUP_SIZE + offsets
 
     if ENABLE_PDL and not PRELOAD_RESIDUAL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    residual = tl.load(residual_ptr + positions, mask=mask, other=0.0).to(tl.float32)
-    weight = tl.load(
-        weight_ptr + group * weight_group_stride + offsets, mask=mask, other=0.0
-    ).to(tl.float32)
-    if ENABLE_PDL and PRELOAD_RESIDUAL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-
-    block_output = tl.load(
-        block_ptr + row * GROUP_SIZE + offsets, mask=mask, other=0.0
-    ).to(tl.float32)
-    logit = tl.load(inject_ptr + row * (WIDTH // GROUP_SIZE) + group).to(tl.float32)
-    gated_residual_combine_norm_store(
-        residual,
-        weight,
-        block_output,
-        logit,
-        positions,
-        mask,
-        residual_out_ptr,
-        norm_out_ptr,
-        eps,
-        GROUP_SIZE,
-    )
+    # Adjacent groups reuse the block output but reduce independently.
+    for i in tl.static_range(groups):
+        group = first_group + i
+        positions = row * WIDTH + group * GROUP_SIZE + offsets
+        residual = tl.load(residual_ptr + positions, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        weight = tl.load(
+            weight_ptr + group * weight_group_stride + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        if i == 0:
+            if ENABLE_PDL and PRELOAD_RESIDUAL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
+            block_output = tl.load(
+                block_ptr + row * GROUP_SIZE + offsets, mask=mask, other=0.0
+            ).to(tl.float32)
+        logit = tl.load(inject_ptr + row * (WIDTH // GROUP_SIZE) + group).to(tl.float32)
+        gated_residual_combine_norm_store(
+            residual,
+            weight,
+            block_output,
+            logit,
+            positions,
+            mask,
+            residual_out_ptr,
+            norm_out_ptr,
+            eps,
+            GROUP_SIZE,
+        )
 
 
 @triton.jit
@@ -693,8 +700,15 @@ def gated_residual_combine_norm(
         raise ValueError("group_size is too large for the Triton reduction")
     rows = residual.numel() // width
     platform = current_platform()
+    pair_groups = (
+        platform.is_ppu
+        and groups == 4
+        and group_size == 2048
+        and residual.dtype == torch.bfloat16
+    )
+    group_tile = 2 if pair_groups else 1
     groups_first = (
-        4096 <= rows <= 65535
+        (128 if pair_groups else 4096) <= rows <= 65535
         and groups == 4
         and residual.dtype in (torch.bfloat16, torch.float16)
         and (
@@ -717,7 +731,7 @@ def gated_residual_combine_norm(
         )
     )
     # Reuse each row's block output without exceeding CUDA's grid-y limit.
-    grid = (groups, rows) if groups_first else (rows, groups)
+    grid = (groups // group_tile, rows) if groups_first else (rows, groups)
     enable_pdl = pdl_enabled()
     launch_kwargs = (
         {"launch_pdl": True} if enable_pdl and current_platform().is_nvidia else {}
@@ -737,6 +751,7 @@ def gated_residual_combine_norm(
         PRELOAD_RESIDUAL=preload_residual,
         ENABLE_PDL=enable_pdl,
         GROUPS_FIRST=groups_first,
+        GROUP_TILE=group_tile,
         **launch_kwargs,
     )
     return combined, normalized

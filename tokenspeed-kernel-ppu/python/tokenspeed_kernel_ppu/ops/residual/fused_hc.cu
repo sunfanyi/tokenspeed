@@ -247,10 +247,12 @@ void launch_small_up(TensorView activated, TensorView normalized, TensorView up,
 }
 
 // Warps processing adjacent channels share the same activation panel.
-template <int M, int Channels, int Tiles>
+template <int M, int Channels, int Tiles, bool Full = false>
 __global__ void ppu_hc_large_up_and_mix(
     const BF16* activated, const BF16* up, const BF16* normalized, BF16* mixed,
-    int rows, int hidden, int rank) {
+    int rows, int hidden_dim, int projection_rank) {
+  const int hidden = Full ? 2048 : hidden_dim;
+  const int rank = Full ? 256 : projection_rank;
   constexpr int N = 4 * Channels, warp_rows = M / (16 * Tiles);
   static_assert(M % (16 * Tiles) == 0);
   constexpr bool stage_input = Channels == 32;
@@ -276,6 +278,8 @@ __global__ void ppu_hc_large_up_and_mix(
   };
   float accum[Tiles][4][8] = {};
   load(0, 0);
+  constexpr int kPanelUnroll = Full && Channels == 16 ? 4 : 1;
+#pragma unroll kPanelUnroll
   for (int k = 0; k < rank; k += 64) {
     int s = (k / 64) % 2;
     asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
@@ -309,7 +313,9 @@ __global__ void ppu_hc_large_up_and_mix(
         for (int t = 0; t < Tiles; ++t) mma(accum[t][j], a[t], b[j]);
       }
     }
-    __syncthreads();
+    // The barrier after wait_group in the next iteration protects both
+    // the newly loaded panel and reuse of the current one.
+    if constexpr (!Full) __syncthreads();
   }
   if constexpr (stage_input) {
     asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
@@ -330,7 +336,7 @@ __global__ void ppu_hc_large_up_and_mix(
     for (int pair = 0; pair < 4; ++pair) {
       int row = m + (row_tile + t) * 16 + lane / 4 + (pair % 2) * 8;
       int col = h + col_tile * 16 + (lane % 4) * 2 + (pair / 2) * 8;
-      if (row < rows && col < hidden) {
+      if ((Full && Channels == 16) || (row < rows && col < hidden)) {
         float mixed0 = 0.0f, mixed1 = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -353,14 +359,14 @@ __global__ void ppu_hc_large_up_and_mix(
   }
 }
 
-template <int M, int Channels, int Tiles>
+template <int M, int Channels, int Tiles, bool Full = false>
 void launch_large_up(TensorView activated, TensorView normalized, TensorView up,
                      TensorView mixed, hggcStream_t stream) {
   constexpr int shared = 2 * (M + 4 * Channels) * 64 * sizeof(BF16);
   constexpr int threads = 32 * (M / (16 * Tiles)) * (Channels / 16);
   const int rows = mixed.size(0), hidden = mixed.size(1), rank = activated.size(1);
   dim3 grid(hidden / Channels, (rows + M - 1) / M);
-  ppu_hc_large_up_and_mix<M, Channels, Tiles><<<grid, threads, shared, stream>>>(
+  ppu_hc_large_up_and_mix<M, Channels, Tiles, Full><<<grid, threads, shared, stream>>>(
       static_cast<const BF16*>(activated.data_ptr()), static_cast<const BF16*>(up.data_ptr()),
       static_cast<const BF16*>(normalized.data_ptr()), static_cast<BF16*>(mixed.data_ptr()),
       rows, hidden, rank);
@@ -375,6 +381,7 @@ void fused_hc_up(TensorView activated, TensorView normalized, TensorView up, Ten
   const int rows = mixed.size(0), hidden = mixed.size(1);
   const int full_tiles = rows / kBlockM;
   const int grid_y = full_tiles + (rows % kBlockM != 0);
+  const bool full = hidden == 2048 && activated.size(1) == 256 && rows % kBlockM == 0;
   if (rows <= 32) {
     launch_small_up<32, 1>(activated, normalized, up, mixed, stream);
   } else if (rows <= 64) {
@@ -383,11 +390,16 @@ void fused_hc_up(TensorView activated, TensorView normalized, TensorView up, Ten
     launch_large_up<kBlockM, 16, 1>(activated, normalized, up, mixed, stream);
   } else if (full_tiles >= 12) {
     // Pair row tiles only when the grid can hide the extra register pressure.
-    launch_large_up<kBlockM, 32, 2>(activated, normalized, up, mixed, stream);
+    if (full)
+      launch_large_up<kBlockM, 32, 2, true>(activated, normalized, up, mixed, stream);
+    else
+      launch_large_up<kBlockM, 32, 2>(activated, normalized, up, mixed, stream);
   } else if (full_tiles >= 8 || (hidden == 2560 && full_tiles >= 4) ||
              (hidden == 2048 && grid_y == 2)) {
     // Only the two-block grid counts a partial row tile toward the threshold.
     launch_large_up<kBlockM, 32, 1>(activated, normalized, up, mixed, stream);
+  } else if (full) {
+    launch_large_up<kBlockM, 16, 1, true>(activated, normalized, up, mixed, stream);
   } else {
     launch_large_up<kBlockM, 16, 1>(activated, normalized, up, mixed, stream);
   }

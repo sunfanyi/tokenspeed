@@ -240,7 +240,7 @@ def test_native_hc_up_graph_replay(hidden, rank, wide_rows):
     up = torch.randn((4 * hidden, rank), **opts) / rank**0.5
     native = load_fused_hc()
     # Small grids, two row blocks, wide channel tiles and paired row tiles.
-    row_counts = (2, 32, 33, 64, 65, 128, 129, 256, 257)
+    row_counts = (2, 32, 33, 64, 65, 128, 129, 256, 257, 512)
     row_counts += (wide_rows - 1, wide_rows, wide_rows + 1, 1535, 1536, 1537)
     for rows in row_counts:
         activated = torch.randn((rows, rank), **opts)
@@ -338,3 +338,31 @@ def test_native_hc_up_prefetch_panel_boundaries(rows, rank):
     native.fused_hc_up(activated, normalized, up, output)
     # FP32 MMA and FP64 products can straddle one BF16 rounding boundary.
     torch.testing.assert_close(output, expected, atol=2**-9, rtol=2**-7)
+
+
+@pytest.mark.parametrize("weight_width", [2048, 8192])
+def test_ppu_hc_combine_branch_reuse(weight_width):
+    from tokenspeed_kernel.ops.layernorm.triton import (
+        _gated_residual_combine_norm_kernel,
+        gated_residual_combine_norm,
+    )
+
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn(129, 8192, **opts)
+    block = torch.randn(129, 2048, **opts)
+    inject = torch.randn(129, 4, **opts)
+    weight = torch.randn(weight_width, **opts)
+
+    def run(rows):
+        return gated_residual_combine_norm(
+            block[:rows], residual[:rows], inject[:rows], weight, 2048, 1e-6, True
+        )
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(127)
+
+    assert_warmup_covers((_gated_residual_combine_norm_kernel,), warm, run, (128, 129))
+    # A single group and a pair must round identically before normalization.
+    for ref, actual in zip(run(127), run(128), strict=True):
+        assert torch.equal(ref.view(torch.int16), actual[:127].view(torch.int16))

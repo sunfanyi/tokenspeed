@@ -92,6 +92,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     o_v_ptr=None,
     # K > 0: split channels at K, 2K into o_ptr, o_k_ptr, o_v_ptr (BLOCK_N multiples).
     SPLIT_KEY_DIM: tl.constexpr = 0,
+    UNROLL_ROWS: tl.constexpr = False,
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -373,7 +374,10 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             o_row_stride = SPLIT_KEY_DIM
         else:
             o_row_stride = dim - 2 * SPLIT_KEY_DIM
-    for idx_token in range(segment_len):
+    # Unrolled tail iterations must not read the next request's tokens.
+    for idx_token in (tl.static_range if UNROLL_ROWS else tl.range)(
+        BLOCK_M if UNROLL_ROWS else segment_len
+    ):
         acc = acc_preload
 
         matrix_w = w_col0
@@ -403,7 +407,14 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 elif j == 3:
                     matrix_w = w_col3
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    if UNROLL_ROWS:
+                        matrix_x = tl.load(
+                            x_ptrs_1d,
+                            mask=mask_x_1d & (idx_token < segment_len),
+                            other=0.0,
+                        )
+                    else:
+                        matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
 
             acc += matrix_x * matrix_w  # [BLOCK_N]
 

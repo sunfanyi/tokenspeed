@@ -940,14 +940,17 @@ def test_unsupported_fused_contract_uses_general_fallback(monkeypatch, reason) -
     capture = ShapeCapture.get()
     capture.enabled = True
     actual = _mix(values, override=None, projection_scale=1.0, weights_independent=True)
-    # GFX950 serves contiguous 16-bit decode batches with its own two-launch
-    # mix; every other platform or contract takes the GEMM-plus-epilogue path.
-    gfx950_mix = reason in ("capacity", "unavailable") and is_cdna4()
-    assert capture._records[-1].kernel_name == (
-        "gluon_hyperconnection_mix_gfx950"
-        if gfx950_mix
-        else "triton_hyperconnection_mix"
-    )
+    # CuTe-only failures leave other vendors' native BF16 paths available.
+    expected = "triton_hyperconnection_mix"
+    if reason in ("capacity", "unavailable"):
+        if is_cdna4():
+            expected = "gluon_hyperconnection_mix_gfx950"
+        elif current_platform().is_ppu:
+            from tokenspeed_kernel.ops.residual.ppu import _PPU_HC_CAPABILITY
+
+            if _PPU_HC_CAPABILITY.satisfied_by(current_platform()):
+                expected = "ppu_fused_gated_residual_mix"
+    assert capture._records[-1].kernel_name == expected
     _assert_mix_close(actual, values, 1.0, 0.04)
 
 
