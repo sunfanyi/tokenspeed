@@ -164,6 +164,8 @@ def launch_block(
         )
     if (final_hc is None) == (next_layer is None):
         raise ValueError("Provide either the final mixer or the following layer")
+    if cache.tree is not None or any(st.tree is not None for st in states):
+        raise ValueError("A chain block cannot verify tree nodes")
     if any(st.conv.device != x.device for st in states):
         raise ValueError("ReplaySSM and activations must share a device")
     width = 4 * run.layout.hidden

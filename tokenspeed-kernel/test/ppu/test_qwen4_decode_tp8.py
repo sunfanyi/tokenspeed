@@ -302,6 +302,204 @@ def verify_peer_transfers(run, dev, rank, width):
             torch.testing.assert_close(result, reduced, rtol=0, atol=0)
 
 
+def verify_tree_exchange(run, dev, rank):
+    """Exercise both in-layer TP reductions across changing graph inputs."""
+    from tokenspeed_kernel_ppu._triton import gluon
+    from tokenspeed_kernel_ppu.ops.monokernel.exchange import exchange_2048 as exchange
+    from tokenspeed_kernel_ppu.ops.monokernel.peer import begin
+    from tokenspeed_kernel_ppu.ops.monokernel.sync import SYNC_LIBS, _sync
+
+    @gluon.jit(do_not_specialize=["rank"])
+    def reduce(c, peers, rank, x, out, residual, inject, streams):
+        begin(c)
+        _sync(c)
+        exchange(c, peers, rank, x, out, 16, 0)
+        _sync(c)
+        exchange(c, peers, rank, x, streams, 16, 1, None, None, residual, inject)
+
+    x = torch.zeros((16, 2048), device=dev)
+    out = torch.empty_like(x, dtype=torch.bfloat16)
+    residual = torch.zeros((16, 4, 2048), device=dev, dtype=torch.bfloat16)
+    inject = torch.arange(1, 5, dtype=torch.float32, device=dev).repeat(16, 1)
+    streams = torch.empty_like(residual)
+
+    def launch():
+        reduce[(run.blocks,)](
+            run.counter,
+            run.peers,
+            rank,
+            x,
+            out,
+            residual,
+            inject,
+            streams,
+            num_warps=4,
+            launch_cooperative_grid=True,
+            extern_libs=SYNC_LIBS,
+        )
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(3):
+            launch()
+    for _ in range(4):
+        # Small integers make the reduction exact in every TP addition order.
+        x.random_(-12, 13)
+        expected = x.clone()
+        dist.all_reduce(expected)
+        graph.replay()
+        torch.testing.assert_close(out, expected.bfloat16(), atol=0, rtol=0)
+        torch.testing.assert_close(
+            streams, (expected[:, None] * inject[:, :, None]).bfloat16(), atol=0, rtol=0
+        )
+
+    # With the original pairing, ranks 0 and 4 cancel before adding 1.
+    # Pairing ranks 0 and 1 first would lose the unit contribution.
+    x.fill_((2**25, 1, 0, 0, -(2**25), 0, 0, 0)[rank])
+    graph.replay()
+    torch.testing.assert_close(out, torch.ones_like(out), atol=0, rtol=0)
+
+
+def verify_tree_qsa_peers(run, dev, rank):
+    """Compare the shared selector in a target layer to a local 16-row scan."""
+    from ppu.test_qwen4_moe_tp8 import _experts
+    from ppu.test_qwen4_tree_qsa_tp8 import _paths
+    from tokenspeed_kernel.ops.attention.qsa.tree import tree_metadata
+    from tokenspeed_kernel_ppu._triton import gl, gluon
+    from tokenspeed_kernel_ppu.ops.monokernel.indexer import score
+    from tokenspeed_kernel_ppu.ops.monokernel.indexer import select_2048 as select
+    from tokenspeed_kernel_ppu.ops.monokernel.layer import Qwen4
+    from tokenspeed_kernel_ppu.ops.monokernel.packing import pack_matrix
+    from tokenspeed_kernel_ppu.ops.monokernel.qsa import paged_2048 as paged
+    from tokenspeed_kernel_ppu.ops.monokernel.sync import SYNC_LIBS
+
+    @gluon.jit
+    def local(c, t, cache):
+        length = gl.load(cache.tree[1]) + 16
+        if length >= 2052:
+            score(c, t, cache, length, 16, 2)
+            select(
+                c,
+                cache.scores,
+                cache.pitch,
+                length,
+                t.indices,
+                t.indices + 21504,
+                16,
+                cache.tree[2],
+            )
+        paged(c, cache, t, 0, length, 16)
+
+    def zeros(*shape):
+        return torch.zeros(shape, dtype=torch.bfloat16, device=dev)
+
+    def fp8(n, k):
+        return pack_matrix(
+            torch.eye(n, k, device=dev).to(torch.float8_e4m3fn).view(torch.uint8)
+        )
+
+    hc = Qwen4.pack_hc(
+        {
+            "hc_norm.weight": zeros(8192),
+            "input_mix_weight_down.weight": zeros(256, 8192),
+            "input_mix_weight_up.weight": zeros(8192, 256),
+            "block_inject_weight.weight": zeros(4, 8192),
+        },
+        "",
+        dev,
+        True,
+    )
+    attn = (
+        fp8(1536, 2048),
+        torch.ones(1536, device=dev),
+        fp8(2048, 512),
+        torch.ones(2048, device=dev),
+        pack_matrix(torch.eye(640, 2048, device=dev).bfloat16()),
+        zeros(256),
+        zeros(256),
+        zeros(128),
+        zeros(128),
+    )
+    packed = ((hc, hc), attn, _experts(dev, 19).pack())
+    # Replicate index keys and queries, but vary the physical KV pages.
+    torch.manual_seed(117)
+    base = make_cache(dev)
+    table = base.table.roll(rank)
+    prefix = base.seq_lens.new_full((1,), 50001)
+    mask = (2 << torch.arange(16, device=dev, dtype=torch.int64)) - 1
+    boundary = zeros(16, 128)
+    x = zeros(16, 8192).normal_()
+    y = torch.empty_like(x)
+    t = run.scratch
+    # QSA leaves its queries, gates and projected index heads available
+    # after the two TP exchanges. Reuse those inputs with separate outputs.
+    ref = Qwen4.allocate_scratch(dev, 16)._replace(
+        recurrent=t.recurrent, queries=t.queries, qkv=t.qkv
+    )
+    ref_counter = torch.zeros_like(run.counter)
+
+    def launch():
+        nodes, (logical, *_) = tree_metadata(
+            mask, prefix, 16, 16, base.blocks[None], base.ring[None], 256, 64, 4, 512
+        )
+        pos = logical.unsqueeze(0).expand(3, -1)
+        cache = base._replace(
+            seq_lens=prefix + 16,
+            table=table,
+            pos=pos,
+            staging=tuple(v.new_empty(16, *v.shape[1:]) for v in base.staging),
+            strides=(*base.strides[:2], pos.stride(0), *base.strides[3:]),
+            scores=base.scores.new_empty(16, base.pitch),
+            tree=(nodes.path, prefix, logical, boundary, nodes.self_slots, 16),
+        )
+        cache.scores.fill_(-1)
+        run.qsa(x, y, packed, cache)
+        return cache
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cache = launch()
+    oracle = cache._replace(scores=torch.empty_like(cache.scores))
+    run.counter[1].fill_(2**31 - 2)
+    # Change the input at a fixed length, cross the signed tag boundary,
+    # then cross the dense/sparse cutoff within one branching tree.
+    prefixes = (50001, 50001, 2035, 2050, 2051, 66002, 131071, 62003)
+    for step, start in enumerate(prefixes):
+        paths = _paths(False, bool(step % 2))
+        mask.copy_(mask.new_tensor([sum(1 << i for i in p) for p in paths]))
+        prefix.fill_(start)
+        base.fields[2][base.ring[start // 64]] = start // 4 * 4
+        if start == 62003:
+            base.fields[1].zero_()  # Many ties at the selection cutoff.
+        x.normal_()
+        boundary.fill_(float("nan"))
+        t.indices.fill_(-1)
+        graph.replay()
+        ref.indices.zero_()
+        oracle.scores.fill_(-1)
+        local[(run.draft_blocks,)](
+            ref_counter,
+            ref,
+            oracle,
+            num_warps=4,
+            launch_cooperative_grid=True,
+            extern_libs=SYNC_LIBS,
+        )
+        first = rank % 4 * 4
+        torch.testing.assert_close(
+            cache.scores[:4], oracle.scores[first : first + 4], rtol=0, atol=0
+        )
+        sparse = cache.tree[2] + 1 >= 2052
+        actual = t.indices[21504:29696].view(16, 512)
+        expected = ref.indices[21504:29696].view(16, 512)
+        torch.testing.assert_close(actual[sparse], expected[sparse])
+        torch.testing.assert_close(t.slots, ref.slots)
+        torch.testing.assert_close(t.gated, ref.gated, rtol=0, atol=0)
+        equal_on_all_ranks(y)
+
+
 def verify_ple(run, dev, rank, packed, state):
     from tokenspeed_kernel_ppu.ops.monokernel.packing import pack_matrix
 
@@ -366,7 +564,7 @@ def verify_selector(run, cache):
     aux = run.scratch.indices[:6144].zero_()
     ids = run.scratch.indices[6144:]
     launch = dict(num_warps=4, launch_cooperative_grid=True, extern_libs=SYNC_LIBS)
-    score[(run.blocks,)](run.counter, run.scratch, cache, groups * 4, 4, **launch)
+    score[(run.blocks,)](run.counter, run.scratch, cache, groups * 4, 4, 2, **launch)
     select[(run.blocks,)](
         run.counter, cache.scores, cache.pitch, groups * 4, aux, ids, 4, **launch
     )
@@ -802,15 +1000,28 @@ def test_qwen4_decode_tp8(qwen_tp8_device):
         verify_layers(f, dev, rank)
 
 
-def test_chain_peer_replay(qwen_tp8_device):
+@pytest.mark.parametrize("width", [4, 16], ids=["chain", "tree"])
+def test_tree_peer_replay(qwen_tp8_device, width):
     from tokenspeed_kernel_ppu.ops.monokernel.layer import Qwen4
 
     dev = qwen_tp8_device
     rank = dev.index
-    width = 4
-    run = Qwen4.TP8Decode(dist.group.WORLD, dev)
+    run = Qwen4.TP8Decode(dist.group.WORLD, dev, max_rows=width)
     torch.manual_seed(119 + rank)
     verify_peer_transfers(run, dev, rank, width)
-    verify_draft_window(dev)
-    verify_selector(run, make_cache(dev))
+    if width == 4:
+        verify_draft_window(dev)
+        verify_selector(run, make_cache(dev))
+    else:
+        verify_tree_exchange(run, dev, rank)
+    dist.barrier()
+
+
+def test_tree_qsa_peer_replay(qwen_tp8_device):
+    from tokenspeed_kernel_ppu.ops.monokernel.layer import Qwen4
+
+    dev = qwen_tp8_device
+    rank = dev.index
+    run = Qwen4.TP8Decode(dist.group.WORLD, dev, max_rows=16)
+    verify_tree_qsa_peers(run, dev, rank)
     dist.barrier()

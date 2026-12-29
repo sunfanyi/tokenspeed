@@ -126,33 +126,32 @@ def _fp8_linear(x, w, scale):
 def _target_reference(x, w, s):
     from tokenspeed_kernel.thirdparty.sail import fp8_channel_mm
 
-    rows = x.shape[0]
     ids, probs = _routing(x, w.router)
-    torch.testing.assert_close(s.ids[:rows].long(), ids)
-    torch.testing.assert_close(s.probs[:rows], probs)
+    torch.testing.assert_close(s.ids.long(), ids)
+    torch.testing.assert_close(s.probs, probs)
     gu = _fp8_linear(x, w.shared_up[:160], w.shared_up_scale).bfloat16().float()
     gate, up = gu.chunk(2, -1)
     mid = F.pad((F.silu(gate) * up).bfloat16().float(), (0, 16))
     peak = mid.abs().amax(-1, keepdim=True).clamp_min(1e-12)
     q = (mid * (448.0 / peak)).to(torch.float8_e4m3fn)
     shared_gate = (x.float() * w.shared_gate.float()).sum(-1).sigmoid()
-    torch.testing.assert_close(s.mid[:rows], q.view(torch.uint8))
-    torch.testing.assert_close(s.midscale[:rows, None], peak / 448.0, atol=0, rtol=2e-7)
-    torch.testing.assert_close(s.gate[:rows], shared_gate)
+    torch.testing.assert_close(s.mid, q.view(torch.uint8))
+    torch.testing.assert_close(s.midscale[:, None], peak / 448.0, atol=0, rtol=2e-7)
+    torch.testing.assert_close(s.gate, shared_gate)
     # Match the production FP8 MMA accumulation, including the final
     # 16 padded channels. Scalar FP32 dot products round differently.
     shared = fp8_channel_mm(
         q,
         w.shared_down,
-        s.midscale[:rows, None],
+        s.midscale[:, None],
         w.shared_down_scale[:, None],
         torch.empty_like(x),
     ).float()
     # Decode exactly what gate/up left for the subsequent down step.
     buf = s.parts.view(torch.uint8).flatten()
     n = ids.numel()
-    packed = buf[: n * 64].view(rows, 10, 64)
-    scales = buf[n * 64 : n * 68].view(rows, 10, 4)
+    packed = buf[: n * 64].view(16, 10, 64)
+    scales = buf[n * 64 : n * 68].view(16, 10, 4)
     decoded = _unpack(packed, scales)
     rows = []
     for row, experts in enumerate(ids):
@@ -170,7 +169,7 @@ def _target_reference(x, w, s):
             # is visible when ten equal scores each receive weight 0.1.
             routed = routed + result[slot] * s.probs[row, slot]
         rows.append(routed.bfloat16().float())
-    out = torch.stack(rows) + shared * s.gate[: len(x), None]
+    out = torch.stack(rows) + shared * s.gate[:, None]
     return out.bfloat16().float()
 
 
@@ -206,16 +205,16 @@ def test_target_tp8():
     # Match the unit E8M0 padding used by TP8Experts.from_checkpoint.
     w.down_scales[1::2, :, 2:].fill_(127)
     w.down_scales[:, :, 3:].fill_(127)
-    x = dense(6, 2560) / 8
+    x = dense(16, 2560) / 8
     w.router[:12].copy_(x[0].expand(12, -1))
-    w.router[-1].copy_(x[3])
+    w.router[-1].copy_(x[8])
     x[-1].zero_()
     packed = w.pack()
     out = torch.empty_like(x, dtype=torch.float32)
-    _launch(verify, 132, c, x, packed, s, out, rank, 6)
+    _launch(verify, 132, c, x, packed, s, out, rank, 16)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _launch(verify, 132, c, x, packed, s, out, rank, 6)
+        _launch(verify, 132, c, x, packed, s, out, rank, 16)
     _launch(verify_block, 144, c, x, packed, s, out, rank)
     block = torch.cuda.CUDAGraph()
     with torch.cuda.graph(block):
@@ -228,13 +227,17 @@ def test_target_tp8():
         graph.replay()
         expected = _target_reference(x, w, s)
         torch.testing.assert_close(out, expected, atol=2e-5, rtol=2e-5)
-        reference = out.clone()
+        tree = out.clone()
+        # The first row exercises ties across experts of both shard widths.
+        _launch(verify, 144, c, x, packed, s, out, rank, 6)
+        reference = out[:6].clone()
         out.fill_(float("nan"))
         s.parts.fill_(float("nan"))
         block.replay()
-        assert torch.equal(out.view(torch.uint8), reference.view(torch.uint8))
-        _launch(verify, 144, c, x, packed, s, out, rank, 4)
-        torch.testing.assert_close(out[:4], reference[:4], atol=0, rtol=0)
+        assert torch.equal(out[:6].view(torch.uint8), reference.view(torch.uint8))
+        for i in range(0, 16, 4):
+            _launch(verify, 144, c, x[i:], packed, s, out, rank, 4)
+            torch.testing.assert_close(out[:4], tree[i : i + 4], atol=0, rtol=0)
 
 
 def test_draft_tp8():
@@ -289,7 +292,11 @@ def test_draft_tp8():
         7,
         "cuda",
     )
+    _launch(draft, 144, c, t, weights, s, 4)
     ids, probs = _routing(t.mixed, router)
+    torch.testing.assert_close(s.ids[:4].long(), ids)
+    torch.testing.assert_close(s.probs[:4], probs)
+    actual = t.local.clone()
     x = t.mixed.clone()
 
     def expert(row, w, d):
@@ -303,11 +310,10 @@ def test_draft_tp8():
         routed = expert(row, gu[ids[i], :, 560:], down[ids[i], :, 560:])
         for j in range(10):
             expected = torch.addcmul(expected, probs[i, j], routed[j])
+        torch.testing.assert_close(actual[i], expected, atol=2e-5, rtol=2e-5)
         t.mixed[0].copy_(row)
         _launch(draft, 144, c, t, weights, s, 1)
-        torch.testing.assert_close(s.ids[0].long(), ids[i])
-        torch.testing.assert_close(s.probs[0], probs[i])
-        torch.testing.assert_close(t.local[0], expected, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(actual[i], t.local[0], atol=0, rtol=0)
 
 
 def test_target_checkpoint_groups():

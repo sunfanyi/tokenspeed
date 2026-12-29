@@ -33,6 +33,8 @@ from tokenspeed_kernel_ppu.ops.monokernel.draft import (
     _normalize_table,
     _project_table,
     _tree_head,
+    _tree_int8_head,
+    _tree_int8_input,
     draft_tp8,
     pack_proposal,
     project_proposal,
@@ -57,9 +59,18 @@ from tokenspeed_kernel_ppu.ops.monokernel.layout import (
     VERIFY_SYNC_WORDS,
     QwenLayout,
 )
+from tokenspeed_kernel_ppu.ops.monokernel.packing import pack_matrix
 from tokenspeed_kernel_ppu.ops.monokernel.peer import connect, verify_broadcast_tp8
 from tokenspeed_kernel_ppu.ops.monokernel.qsa import qwen4_qsa_tp8, qwen38_qsa_tp8
 from tokenspeed_kernel_ppu.ops.monokernel.sync import SYNC_LIBS
+from tokenspeed_kernel_ppu.ops.monokernel.top4 import tree_top4_merge, tree_top4_split
+
+
+class Int8DraftHead(NamedTuple):
+    """Lossy proposal weights, never shared with the verifying LM head."""
+
+    codes: torch.Tensor
+    scale: torch.Tensor
 
 
 class DraftEmbedding(NamedTuple):
@@ -147,6 +158,7 @@ class LayerDeltaState(NamedTuple):
     windows: torch.Tensor
     destinations: torch.Tensor
     replay: torch.Tensor
+    tree: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @classmethod
     def allocate(cls, device, *, state_dtype):
@@ -169,12 +181,24 @@ class LayerDeltaState(NamedTuple):
     def kernel_args(self, chain_rows=4):
         """Bind the per-layer views of the paged state and verifier scratch."""
         layout = self.layout
-        conv, state, page, windows, dest, replay = self
+        conv, state, page, windows, dest, replay, tree = self
+        rows = 16 if tree is not None else chain_rows
+        if tree is not None:
+            parent, mask = tree
+            if (
+                parent.dtype != torch.int32
+                or mask.dtype != torch.int64
+                or any(
+                    t.numel() < rows or not t.is_contiguous() or t.device != conv.device
+                    for t in tree
+                )
+            ):
+                raise ValueError("Invalid Qwen TP8 tree metadata")
         if (
             conv.ndim != 3
             or conv.shape[1:] != (layout.conv_channels, 3)
             or windows.shape[1:] != conv.shape[1:]
-            or windows.shape[0] < chain_rows
+            or windows.shape[0] < rows
             or conv.shape[0] == 0
             or state.ndim != 4
             or state.shape[0] == 0
@@ -186,18 +210,18 @@ class LayerDeltaState(NamedTuple):
             or state.dtype not in (torch.bfloat16, torch.float32)
             or page.numel() != 1
             or page.dtype not in (torch.int32, torch.int64)
-            or dest.numel() != chain_rows
+            or dest.numel() != rows
             or not dest.is_contiguous()
             or dest.dtype not in (torch.int32, torch.int64)
-            or replay.shape != (chain_rows, layout.replay_width)
+            or replay.shape != (rows, layout.replay_width)
             or replay.dtype != torch.bfloat16
             or replay.stride(1) != 1
             or replay.stride(0) < layout.replay_width
-            or any(t.device != conv.device for t in self)
+            or any(t.device != conv.device for t in self[:6])
         ):
             raise ValueError("Invalid Qwen TP8 ReplaySSM state layout")
         strides = (*conv.stride(), windows.stride(0), replay.stride(0), state.stride(0))
-        return (*self, strides)
+        return (*self[:6], strides, *(tree or ()))
 
 
 class PagedCache(NamedTuple):
@@ -227,10 +251,35 @@ class PagedCache(NamedTuple):
     strides: tuple[int, int, int, int, int, int]
     scores: torch.Tensor
     pitch: int
+    # Path, accepted prefix, logical positions, private boundary keys,
+    # per-query staging slots and width for a target tree or draft lanes.
+    tree: tuple | None = None
 
     def check(self, device, rows, *, draft):
         page_size, capacity, pos_stride, *field_strides = self.strides
         keys, positions, logical, locations = self.staging
+        if self.tree is not None:
+            path, prefix, logical_rows, boundary, own, width = self.tree
+            if (
+                rows != (4 if draft else 16)
+                or width != 16
+                or keys.numel() < width * 128
+                or positions.numel() < width * 3
+                or logical.numel() < rows
+                or boundary.dtype != torch.bfloat16
+                or path.dtype != torch.int32
+                or own.dtype != torch.int32
+                or logical_rows.dtype != torch.int64
+                or path.shape != (rows, width)
+                or prefix.numel() != 1
+                or logical_rows.numel() != rows
+                or own.numel() != rows
+                or boundary.numel() < width * 128
+                or any(
+                    t.device != device or not t.is_contiguous() for t in self.tree[:-1]
+                )
+            ):
+                raise ValueError("Invalid TP8 QSA tree path or staging buffers")
         tables = (self.seq_lens, self.table, self.ring, self.blocks)
         dense = (*tables, self.k, self.v, self.rope, *self.staging, self.scores)
         if any(t.device != device for t in (*dense, self.pos, *self.fields)):
@@ -323,12 +372,13 @@ class TP8Layer:
         s = workspace_type(device, max_rows=max_rows)
         self.counter = s.counter
         # Tags must live as long as the peer slots, including across graph captures.
-        sizes = (self.layout.hidden // 16, 1, self.layout.ple_epochs, 1)
+        sizes = (self.layout.hidden // 16, 1, self.layout.ple_epochs, 4, 1)
         epochs = torch.zeros(sum(sizes), dtype=torch.int32, device=device)
         (
             self.embedding_epochs,
             self.verify_epoch,
             self._ple_epochs,
+            self._tree_epochs,
             self.sample_epoch,
         ) = epochs.split(sizes)
         self.moe = MoEScratch(
@@ -351,6 +401,14 @@ class TP8Layer:
         props = torch.cuda.get_device_properties(device)
         sms = props.multi_processor_count
         self.draft_blocks = 144 if 4 * sms >= 144 else self.blocks
+        # Every CTA in the cooperative grid must fit, including the CTAs
+        # that only produce gates. FP32 snapshots store 16 nodes x 128 keys.
+        snapshot_bytes = 16 * 8 * 128 * 4
+        self.wide_tree_state = (
+            props.shared_memory_per_block_optin >= snapshot_bytes
+            and props.shared_memory_per_multiprocessor // snapshot_bytes * sms
+            >= self.blocks
+        )
 
     def _check(self, tensor, shape, dtype):
         if (
@@ -432,7 +490,45 @@ class TP8Layer:
             extern_libs=SYNC_LIBS,
         )
 
-    def _verify_rows(self, x):
+    def tree_top4(self, logits):
+        """Collectively score the 1- or 4-row MTP head across all eight ranks."""
+        rows = logits.shape[0]
+        if rows not in (1, 4):
+            raise ValueError("Expected one catch-up row or four MTP lanes")
+        self._check(logits, (rows, 31040), torch.bfloat16)
+        block = 4096 if rows == 4 else 8192
+        splits = (31040 + block - 1) // block
+        scores = logits.new_empty((rows, 4), dtype=torch.float32)
+        ids = logits.new_empty((rows, 4), dtype=torch.int64)
+        tree_top4_split[(rows, splits)](
+            logits,
+            self.peers,
+            self.rank,
+            self._tree_epochs,
+            logits.stride(0),
+            31040,
+            splits,
+            block,
+            self.layout.tree_top4,
+            num_warps=8,
+        )
+        tree_top4_merge[(rows,)](
+            self.peers,
+            self.rank,
+            self._tree_epochs,
+            scores,
+            ids,
+            splits,
+            block,
+            self.layout.tree_top4,
+            num_warps=1,
+            extern_libs=SYNC_LIBS,
+        )
+        return scores, ids
+
+    def _verify_rows(self, x, tree):
+        if tree is not None:
+            return 16
         if x.shape[0] not in (4, self.layout.chain_block_rows):
             raise ValueError("Unexpected chain verification width")
         return x.shape[0]
@@ -452,7 +548,7 @@ class TP8Layer:
     ):
         """Only the 2048-wide four-row first layer overlaps the PLE projection."""
         width = self.layout.hidden
-        rows = self._verify_rows(x)
+        rows = self._verify_rows(x, state.tree)
         if rows > self.scratch.mixed.shape[0] or x.shape not in (
             (rows, width),
             (rows, 4 * width),
@@ -491,7 +587,7 @@ class TP8Layer:
             self._check(tmp, (4, 2048), torch.bfloat16)
         if self.layout is QWEN38:
             launch = qwen38_gdn_tp8
-            blocks = self.draft_blocks
+            blocks = self.draft_blocks if rows != 16 else self.blocks
             options = dict(ROWS=rows, block_hc=first_block)
         else:
             launch = qwen4_gdn_tp8
@@ -512,6 +608,7 @@ class TP8Layer:
             continuation,
             prepared,
             ple,
+            wide_tree=rows == 16 and self.wide_tree_state,
             num_warps=4,
             launch_cooperative_grid=True,
             extern_libs=SYNC_LIBS,
@@ -533,19 +630,19 @@ class TP8Layer:
         prepared=False,
         next_layer=None,
     ):
-        """Verify chain rows against the target layer's paged KV and index cache.
+        """Verify chain or tree rows against the target layer's paged KV and index cache.
 
         On the last layer, pass the output mixer packed with inject=False.
         The LM head reads scratch.mixed before the next launch reuses it.
         The draft still receives all four residual streams in y.
         """
-        rows = self._verify_rows(x)
+        rows = self._verify_rows(x, cache.tree)
         if rows == 6:
             keys, positions, tags, _ = cache.staging
             if keys.numel() < 768 or positions.numel() < 18 or tags.numel() < 6:
                 raise ValueError("Incomplete six-row QSA verification staging")
         if rows > self.scratch.mixed.shape[0]:
-            raise ValueError("Insufficient TP8 workspace")
+            raise ValueError("Insufficient TP8 tree workspace")
         self._check(x, (rows, 4 * self.layout.hidden), torch.bfloat16)
         self._check(y, (rows, 4 * self.layout.hidden), torch.bfloat16)
         cache.check(x.device, rows, draft=False)
@@ -555,7 +652,7 @@ class TP8Layer:
             self._check_mixer(final_hc)
         hints, continuation = self._next_mixer(x, packed, prepared, next_hc, next_layer)
         flash_next = self.layout is QWEN38
-        blocks = self.draft_blocks if flash_next else self.blocks
+        blocks = self.draft_blocks if flash_next or rows == 16 else self.blocks
         launch = qwen38_qsa_tp8 if flash_next else qwen4_qsa_tp8
         options = dict(R=rows) if flash_next else {}
         kernel = launch[(blocks,)](
@@ -647,8 +744,9 @@ class TP8Layer:
         *,
         direct=False,
     ):
-        """Score the accepted verifier row."""
-        self._check(out, (31040,), torch.bfloat16)
+        """Score the accepted verifier row or four live tree lanes."""
+        live = 4 if cache.tree is not None else 1
+        self._check(out, (live * 31040,), torch.bfloat16)
         return self._draft_step(
             ids,
             h,
@@ -692,12 +790,20 @@ class TP8Layer:
         rows = ids.numel()
         width = self.layout.hidden
         flash_next = self.layout is QWEN38
-        if flash_next and (token is not None or out is None):
+        tree = rows == 16 or cache.tree is not None
+        external_head = flash_next or tree
+        if external_head and (token is not None or out is None):
             raise ValueError("Expected sharded draft logits")
-        if direct and (not flash_next or rows not in (1, 6)):
+        if direct and (not flash_next or tree or rows not in (1, 6)):
             raise ValueError("Direct draft exchange requires the six-row chain")
-        if rows not in (1, 4, self.layout.chain_block_rows):
-            raise ValueError("Unexpected draft width")
+        if (
+            rows not in (1, 4, self.layout.chain_block_rows, 16)
+            or (cache.tree is not None and rows != 4)
+            or (external_head and self.scratch.mixed.shape[0] < 16)
+        ):
+            raise ValueError(
+                "Unexpected draft width or insufficient TP8 tree workspace"
+            )
         cache.check(h.device, rows, draft=True)
         if ids.dtype not in (torch.int32, torch.int64) or selected.dtype not in (
             torch.int32,
@@ -706,15 +812,23 @@ class TP8Layer:
             raise ValueError("Draft token IDs and selected row must be int32 or int64")
         self._check(ids, (rows,), ids.dtype)
         self._check(h, (rows, 4 * width), torch.bfloat16)
-        self._check(y, (1, 4 * width), torch.bfloat16)
+        self._check(y, (4 if cache.tree is not None else 1, 4 * width), torch.bfloat16)
         self._check(selected, (1,), selected.dtype)
         self._check(embedding, (31040, width), torch.bfloat16)
         proposal = head if isinstance(head, ActiveProposal) else None
         if proposal is not None:
-            if not flash_next or rows not in (1, 6):
+            if not flash_next or rows not in (1, 6) or tree:
                 raise ValueError("Quantized proposals require a sampled 5/1/6 chain")
             head = proposal.head.bf16
-        self._check(head, (485, width // 16, 4, 8, 4, 2, 2, 2), torch.bfloat16)
+        head_scale = None
+        if isinstance(head, Int8DraftHead):
+            if not tree or flash_next:
+                raise ValueError("Qwen4 INT8 proposals require tree decoding")
+            head, head_scale = head
+            self._check(head, (485, 64, 4, 8, 4, 2, 2, 4), torch.uint8)
+            self._check(head_scale, (31040,), torch.float32)
+        else:
+            self._check(head, (485, width // 16, 4, 8, 4, 2, 2, 2), torch.bfloat16)
         if token is not None:
             if token.dtype not in (torch.int32, torch.int64):
                 raise ValueError("Draft output token must be int32 or int64")
@@ -733,7 +847,7 @@ class TP8Layer:
             self.scratch,
             self.moe,
             embedding,
-            None if flash_next else head,
+            None if external_head else head,
             out,
             token,
             rows,
@@ -746,12 +860,18 @@ class TP8Layer:
             launch_cooperative_grid=True,
             extern_libs=SYNC_LIBS,
         )
-        if flash_next:
+        if external_head:
+            live = 4 if cache.tree is not None else 1
             t = self.scratch
             if proposal is not None:
                 project_proposal(t.mixed, proposal, t, out, unroll=8)
+            elif head_scale is not None:
+                _tree_int8_input[(live,)](t.mixed, t.fp8, t.scale, live, num_warps=4)
+                _tree_int8_head[(243,)](
+                    t.fp8, head, t.scale, head_scale, out, live, num_warps=4
+                )
             else:
-                _tree_head[(243,)](t.mixed, head, out, 1, True, width, num_warps=4)
+                _tree_head[(243,)](t.mixed, head, out, live, True, width, num_warps=4)
         return kernel
 
     def draft_chain(
@@ -777,8 +897,8 @@ class TP8Layer:
         """
         rows = ids.numel()
         flash_next = self.layout is QWEN38
-        if rows not in (4, self.layout.chain_block_rows):
-            raise ValueError("Invalid draft chain width")
+        if rows not in (4, self.layout.chain_block_rows) or cache.tree is not None:
+            raise ValueError("Invalid draft chain width or tree staging")
         if flash_next and (sample is None or on_prefix is None):
             raise ValueError("Flash Next requires sampling and a prefix callback")
         for tensor, size in (
@@ -898,7 +1018,22 @@ class Qwen4Decode(TP8Layer):
     layout = QWEN4
 
     def __init__(self, group, device, *, max_rows=4):
+        if max_rows not in (4, 16):
+            raise ValueError("Expected a four-row chain or a 16-node tree")
         super().__init__(group, device, max_rows, TP8Workspace2048)
+
+    def prepare_int8_tree_head(self, weight: torch.Tensor) -> Int8DraftHead:
+        """Quantize the proposal shard while retaining all tree scores."""
+        self._check(weight, (31040, 2048), torch.bfloat16)
+        codes = torch.empty_like(weight, dtype=torch.int8)
+        scales = weight.new_empty(31040, dtype=torch.float32)
+        for first in range(0, 31040, 1024):
+            rows = slice(first, first + 1024)
+            w = weight[rows].float()
+            scale = w.abs().amax(1).clamp_min_(1.0e-12) / 127.0
+            scales[rows] = scale
+            codes[rows] = (w / scale[:, None]).round_().clamp_(-127, 127)
+        return Int8DraftHead(pack_matrix(codes.view(torch.uint8)), scales)
 
 
 class FlashNextDecode(TP8Layer):

@@ -29,9 +29,10 @@ from tokenspeed_kernel_ppu.ops.monokernel.hc import (
     mix_normalized_2048,
     mix_normalized_2560,
     mixer_2048,
+    mixer_2560,
 )
 from tokenspeed_kernel_ppu.ops.monokernel.layout import QWEN4
-from tokenspeed_kernel_ppu.ops.monokernel.moe import fragment
+from tokenspeed_kernel_ppu.ops.monokernel.moe import fragment, stage_tile_2048
 from tokenspeed_kernel_ppu.ops.monokernel.packing import pack_matrix
 from tokenspeed_kernel_ppu.ops.monokernel.peer import begin, exchange_argmax, receive
 from tokenspeed_kernel_ppu.ops.monokernel.primitives import (
@@ -79,18 +80,47 @@ def _publish_embedding(
 @gluon.jit
 def _receive_embedding_2048(peers, rank, ids, t, tag, ROWS: gl.constexpr):
     pid = gl.program_id(0)
-    job = pid
-    if job < ROWS * 16:
-        tok = gl.load(ids + job // 16)
-        owner = tok // 31040
-        i = job * 64 + lanes(64)
-        if (tok >= 0) & (owner < 8):
-            me = gl.load(peers + rank).to(gl.pointer_type(gl.int64))
-            gl.barrier()
-            msg = receive(me + (16 + owner) * 4096 + i, tag).to(gl.int32)
-        else:
-            msg = gl.full((64,), 0, gl.int32, layout=i.type.layout)
-        gl.store(t.reduced.to(gl.pointer_type(gl.int32)) + i, msg)
+    for wave in gl.static_range(2 if ROWS == 16 else 1):
+        job = pid + wave * gl.num_programs(0)
+        if job < ROWS * 16:
+            tok = gl.load(ids + job // 16)
+            owner = tok // 31040
+            i = job * 64 + lanes(64)
+            if (tok >= 0) & (owner < 8):
+                me = gl.load(peers + rank).to(gl.pointer_type(gl.int64))
+                gl.barrier()
+                msg = receive(
+                    me + (16 + owner) * (16384 if ROWS == 16 else 4096) + i, tag
+                ).to(gl.int32)
+            else:
+                msg = gl.full((64,), 0, gl.int32, layout=i.type.layout)
+            gl.store(t.reduced.to(gl.pointer_type(gl.int32)) + i, msg)
+
+
+@gluon.jit
+def _project_hidden_2048(x, w, dst):
+    # Sixteen streams per tile, four interleaved K splits. Each lane reads
+    # all four BF16 pairs from the normalized activation in one transaction.
+    pid = gl.program_id(0)
+    i = lanes(128)
+    col = pid % 32
+    split = pid // 32
+    row = i % 32 // 4
+    xx = x.to(gl.pointer_type(gl.int32))
+    ww = w.to(gl.pointer_type(gl.int32))
+    if pid < 128:
+        acc = (gl.full((128,), 0.0, gl.float32, layout=i.type.layout),) * 8
+        for start in range(0, 32, 8):
+            for step in gl.static_range(8):
+                j = split + (start + step) * 4
+                a = fragment(xx, j, 0)
+                b = fragment(ww, (col * 128 + j) * 4)
+                acc = mma(a[0], a[2], b, acc, False, a[1], a[3])
+        for v in gl.static_range(4):
+            n = col * 64 + i // 32 * 16 + i % 4 * 2 + v % 2 + v // 2 * 8
+            ptr = dst + (split * 16 + row) * 2048 + n
+            gl.store(ptr, acc[v % 2 + v // 2 * 4])
+            gl.store(ptr + 8 * 2048, acc[v % 2 + v // 2 * 4 + 2])
 
 
 @gluon.jit
@@ -107,8 +137,16 @@ def input_projection_2048(
     next_hc,
     projected: gl.constexpr,
     incoming,
+    TREE: gl.constexpr,
 ):
     pid = gl.program_id(0)
+    if TREE:
+        layout: gl.constexpr = gl.SwizzledSharedLayout(
+            vec=4, per_phase=1, max_phase=1, order=[1, 0]
+        )
+        up_tile = gl.allocate_shared_memory(gl.int32, [2048, 4], layout)
+    else:
+        up_tile = None
     if incoming is None:
         if pid < ROWS * 8:
             i = pid * 1024 + lanes(1024)
@@ -120,11 +158,12 @@ def input_projection_2048(
     # TP ranks share the token IDs. Broadcast each embedding from its
     # vocabulary shard while all ranks normalize the hidden state.
     tag = gl.load(c + 1)
-    job = pid
-    tok = gl.load(ids + job // 16, job < ROWS * 16, -1)
-    owner = tok // 31040
-    if (tok >= 0) & (owner == rank):
-        _publish_embedding(peers, rank, embedding, tok, tag, job, ROWS, 2048)
+    for wave in gl.static_range(2 if ROWS == 16 else 1):
+        job = pid + wave * gl.num_programs(0)
+        tok = gl.load(ids + job // 16, job < ROWS * 16, -1)
+        owner = tok // 31040
+        if (tok >= 0) & (owner == rank):
+            _publish_embedding(peers, rank, embedding, tok, tag, job, ROWS, 2048)
     if incoming is None:
         if pid < ROWS * 8:
             r = pid // 8
@@ -132,12 +171,19 @@ def input_projection_2048(
             i = pid % 8 * 1024 + lanes(1024)
             v = gl.load(h + r * 8192 + i).to(gl.float32)
             weight = gl.load(d[1] + i).to(gl.float32)
-            where = r * 8192 + i
+            if TREE:
+                # Four nodes give sixteen streams, one packed A tile.
+                stream = r % 4 * 4 + i // 2048
+                where = r // 4 * 32768 + _hc_a_offset(stream, i % 2048)
+            else:
+                where = r * 8192 + i
             gl.store(
                 t.hidden + where,
                 v * gl.rsqrt(ss / 8192.0 + 1.0e-6) * (1.0 + weight),
             )
-    _receive_embedding_2048(peers, rank, ids, t, tag, ROWS)
+    # The tree consumes its preprojected embeddings only after hidden FC.
+    if not (TREE and projected):
+        _receive_embedding_2048(peers, rank, ids, t, tag, ROWS)
     if projected and incoming is not None:
         # The prior launch published the tag and the hidden projection.
         # Only the 16 embedding CTAs exchange data before the HC barrier.
@@ -166,14 +212,27 @@ def input_projection_2048(
             )
         if incoming is None:
             hidden = t.partial + ROWS * 4 * 2048
-            project_tiles_2048(
-                t.hidden, d[3], None, hidden, ROWS * 4, 2048, 2048, 4, False
-            )
+            if TREE:
+                for tile in range(ROWS // 4):
+                    _project_hidden_2048(
+                        t.hidden + tile * 32768, d[3], hidden + tile * 131072
+                    )
+            else:
+                project_tiles_2048(
+                    t.hidden, d[3], None, hidden, ROWS * 4, 2048, 2048, 4, False
+                )
         else:
             hidden = incoming
+        if TREE and projected:
+            # The following grid barrier publishes both independent branches.
+            _receive_embedding_2048(peers, rank, ids, t, tag, ROWS)
         if pid < 128:
             prefetch_weight(next_hc[1], pid, 128, 8192 * 272 * 2)
-            prefetch_weight(next_hc[2], pid, 128, 8192 * 256 * 2)
+            if TREE:
+                # Stage the 16 HC-up steps while the down projection runs.
+                stage_tile_2048(up_tile, next_hc[2], pid, 16)
+            else:
+                prefetch_weight(next_hc[2], pid, 128, 8192 * 256 * 2)
         _sync(c)
     # One CTA owns a whole residual stream. Normalize the rounded
     # projection in registers before the first HC down projection.
@@ -183,7 +242,21 @@ def input_projection_2048(
         offset = gl.arange(0, 2048, layout=gl.SliceLayout(0, L))
         e = pid // 4 * 2048 + offset
         i = pid * 2048 + offset
-        hval = gl.sum(gl.load(hidden + splits[:, None] * ROWS * 8192 + i[None, :]), 0)
+        if ROWS == 16:
+            hval = gl.sum(
+                gl.load(
+                    hidden
+                    + pid // 16 * 131072
+                    + splits[:, None] * 32768
+                    + pid % 16 * 2048
+                    + offset[None, :]
+                ),
+                0,
+            )
+        else:
+            hval = gl.sum(
+                gl.load(hidden + splits[:, None] * ROWS * 8192 + i[None, :]), 0
+            )
         if projected:
             emb_value = gl.load(t.reduced + e).to(gl.float32)
         else:
@@ -197,8 +270,13 @@ def input_projection_2048(
         inv = gl.rsqrt(gl.sum(v * v, 0) / 2048.0 + 1.0e-6)
         n = gl.arange(0, 2048, layout=NORM)
         weight = gl.load(next_hc[0] + pid % 4 * 2048 + n).to(gl.float32)
-        normal_idx = pid * 2048 + n
+        if TREE and ROWS == 16:
+            # The staged 16-node mixer consumes packed A fragments.
+            normal_idx = _hc_a_offset(pid // 4, pid % 4 * 2048 + n)
+        else:
+            normal_idx = pid * 2048 + n
         gl.store(t.normal + normal_idx, v * inv * (1.0 + weight))
+    return up_tile
 
 
 @gluon.jit
@@ -305,7 +383,7 @@ def input_projection_2560(
             # A single proposal uses four ordinary contiguous HC streams.
             where = i
         else:
-            # Four rows give sixteen streams, one packed A tile.
+            # Four nodes give sixteen streams, one packed A tile.
             stream = r % 4 * 4 + i // 2560
             where = r // 4 * 40960 + _hc_a_offset(stream, i % 2560)
             if ROWS == 6:
@@ -380,7 +458,10 @@ def input_projection_2560(
         inv = gl.rsqrt(gl.sum(v * v, 0) / 2560.0 + 1.0e-6)
         n = gl.arange(0, 4096, layout=NORM)
         weight = gl.load(next_hc[0] + pid % 4 * 2560 + n, n < 2560, 0.0).to(gl.float32)
-        normal_idx = pid * 2560 + n
+        if ROWS == 16:
+            normal_idx = _hc_a_offset(pid // 4, pid % 4 * 2560 + n)
+        else:
+            normal_idx = pid * 2560 + n
         gl.store(t.normal + normal_idx, v * inv * (1.0 + weight), n < 2560)
 
 
@@ -451,12 +532,70 @@ def predict(c, peers, rank, y, d, t, head, out, token, outgoing):
 
 
 @gluon.jit
+def _tree_int8_input(x, codes, scale, R: gl.constexpr):
+    # Use the second group of eight MMA rows for the rounding residual.
+    # Both terms multiply the same weight fragment, loaded only once.
+    gl.static_assert(R == 1 or R == 4)
+    row = gl.program_id(0)
+    k = gl.arange(0, 2048, layout=gl.BlockedLayout([4], [32], [4], [0]))
+    v = gl.load(x + row * 2048 + k).to(gl.float32)
+    peak = gl.maximum(gl.max(gl.abs(v), 0), 1e-12)
+    gl.store(scale + row, gl.div_rn(peak, 127.0))
+    v *= gl.div_rn(127.0, peak)
+    hi = _signed_byte(v)
+    residual = (v - hi.to(gl.int8, bitcast=True).to(gl.float32)) * 128.0
+    # Store the four 32-bit MMA operands for one lane in a 16-byte vector.
+    offset = ((k // 32 * R + row) * 4 + k % 16 // 4) * 16 + k % 32 // 16 * 8 + k % 4
+    gl.store(codes + offset, hi)
+    gl.store(codes + offset + 4, _signed_byte(residual))
+
+
+@gluon.jit
+def _tree_int8_head(x, w, xs, ws, y, R: gl.constexpr):
+    # Two 64-column tiles per CTA. Duplicate the last valid load on the
+    # unpaired CTA, and mask all its second-tile output and scale accesses.
+    pid = gl.program_id(0)
+    grid = gl.num_programs(0)
+    i = lanes(128)
+    lane = i % 32
+    row = lane // 4 % R
+    a = x.to(gl.pointer_type(gl.int32))
+    b = w.to(gl.pointer_type(gl.int32))
+    L: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [4, 1], [1, 0])
+    worker = gl.arange(0, 128, layout=gl.SliceLayout(1, L))
+    word = gl.arange(0, 4, layout=gl.SliceLayout(0, L))
+    pos = worker[:, None] % (4 * R) * 4 + word[None, :]
+    zero = gl.full((128,), 0, gl.int32, layout=i.type.layout)
+    acc = ((zero,) * 8,) * 2
+    for start in range(0, 64, 8):
+        for k in gl.static_range(8):
+            step = start + k
+            pair = unpack_fragment(gl.load(a + step * (16 * R) + pos))
+            tmp = ()
+            for j in gl.static_range(2):
+                tile = gl.minimum(pid + j * grid, 484)
+                weight = fragment(b, (tile * 64 + step) * 4)
+                tmp += (_int_product(pair, weight, acc[j]),)
+            acc = tmp
+    sx = gl.load(xs + row)
+    for j in gl.static_range(2):
+        col = (pid + j * grid) * 64 + i // 32 * 16 + lane % 4 * 2
+        for v in gl.static_range(4):
+            n = col + v % 2 + v // 2 * 8
+            valid = (lane // 4 < R) & (n < 31040)
+            sw = gl.load(ws + n, valid, 0.0)
+            high = acc[j][v % 2 + v // 2 * 4].to(gl.float32)
+            low = acc[j][v % 2 + v // 2 * 4 + 2].to(gl.float32)
+            gl.store(y + row * 31040 + n, (high + low * 0.0078125) * sx * sw, valid)
+
+
+@gluon.jit
 def _tree_head_tiles(
     x, w, out, first, stride, R: gl.constexpr, TILES: gl.constexpr, HIDDEN: gl.constexpr
 ):
     # Both vocabulary tiles share each activation load. Preserve the K order
     # of each accumulator and round only on store.
-    gl.static_assert(R == 1)
+    gl.static_assert(R == 1 or R == 4)
     gl.static_assert(TILES == 1 or TILES == 2)
     i = lanes(128)
     lane = i % 32
@@ -526,17 +665,20 @@ def draft_tp8(
     HIDDEN: gl.constexpr,
     DIRECT: gl.constexpr = False,
 ):
-    # Catch-up writes all verifier rows and scores only the accepted row.
-    LIVE: gl.constexpr = 1
+    # A four-row tree expansion has four live queries. Chain and tree
+    # catch-up score the selected verifier row only.
+    TREE: gl.constexpr = ROWS == 16 or cache.tree is not None
+    LIVE: gl.constexpr = ROWS if cache.tree is not None else 1
     gl.static_assert(HIDDEN == 2048 or HIDDEN == 2560)
+    gl.static_assert(cache.tree is None or ROWS == 4)
     if HIDDEN == 2560:
         if DIRECT:
-            gl.static_assert(ROWS == 1 or ROWS == 6)
+            gl.static_assert(cache.tree is None and (ROWS == 1 or ROWS == 6))
         gl.static_assert(token is None and incoming is None and outgoing is None)
-        gl.static_assert(ROWS == 1 or ROWS == 4 or ROWS == 6)
+        gl.static_assert(ROWS == 1 or ROWS == 4 or ROWS == 6 or ROWS == 16)
     if incoming is None:
         begin(c)
-    if ROWS == 1:
+    if ROWS == 1 or cache.tree is not None:
         first = 0
     else:
         live = gl.load(selected).to(gl.int32)
@@ -544,7 +686,7 @@ def draft_tp8(
     base = gl.maximum(0, gl.load(cache.seq_lens)) - 1 - first
 
     if HIDDEN == 2048:
-        input_projection_2048(
+        up_tile = input_projection_2048(
             c,
             peers,
             rank,
@@ -557,9 +699,18 @@ def draft_tp8(
             hc[0],
             PROJECTED,
             incoming,
+            TREE,
         )
-        mix_normalized_2048(c, hc[0], t, ROWS, False)
-        attention_2048(c, w, cache, t, base, first, ROWS, True)
+        # Only pair the activations when both sides of this handoff are present.
+        PAIRS: gl.constexpr = TREE and ROWS == 4
+        mix_normalized_2048(
+            c, hc[0], t, ROWS, False, up_tile=up_tile, draft_pairs=PAIRS
+        )
+        attention_2048(c, w, cache, t, base, first, ROWS, True, draft_pairs=PAIRS)
+        # Only a four-lane expansion has 128 TP tiles to stage the final HC
+        # weights. Its second exchange writes y and feeds the normalized mixer.
+        FUSED: gl.constexpr = LIVE == 4
+        gl.static_assert(not TREE or token is None)
         finish_2048(
             c,
             peers,
@@ -575,11 +726,20 @@ def draft_tp8(
             8192,
             True,
             None,
+            continuation=(d[4], None) if FUSED else None,
         )
         # A sampled chain also returns logits, but predicts in this launch so
         # it can overlap the next hidden projection with the vocabulary tiles.
-        _sync(c)
-        predict(c, peers, rank, y, d, t, head, out, token, outgoing)
+        if not FUSED or head is not None:
+            _sync(c)
+        if TREE:
+            # The tree scorer needs the per-shard logsumexp as well as top-k.
+            if not FUSED:
+                mixer_2048(c, y, d[4], t, LIVE, 8192, 0, False)
+            if head is not None:
+                _tree_head(t.mixed, head, out, LIVE, False, HIDDEN)
+        else:
+            predict(c, peers, rank, y, d, t, head, out, token, outgoing)
     else:
         input_projection_2560(
             c, peers, rank, ids, h, embedding, d, t, ROWS, hc[0], PROJECTED
@@ -610,13 +770,18 @@ def draft_tp8(
             LIVE,
             10240,
             True,
-            continuation=(d[4], None),
+            None,
+            continuation=(d[4], None) if ROWS != 16 else None,
             direct_draft=DIRECT,
         )
         # A chain step writes both the residual for the next proposal and
         # t.mixed for the external LM head directly from the final TP exchange.
-        if head is not None:
+        if ROWS == 16:
             _sync(c)
+            mixer_2560(c, y, d[4], t, LIVE, 10240, 0, False)
+        if head is not None:
+            if ROWS != 16:
+                _sync(c)
             _tree_head(t.mixed, head, out, LIVE, False, HIDDEN)
 
 

@@ -258,7 +258,29 @@ def test_tp8_checkpoint_layout():
     assert shard.down_scales[255].eq(7).all()
 
 
-def test_tp8_fp4_rounding(device):
+def _tree_workspace(device):
+    from tokenspeed_kernel_ppu.ops.monokernel.experts import (
+        TP8Workspace2048 as TP8Workspace,
+    )
+    from tokenspeed_kernel_ppu.ops.monokernel.layer import MoEScratch, Qwen4
+
+    workspace = TP8Workspace(device, max_rows=16)
+    moe = MoEScratch(*(getattr(workspace, name) for name in MoEScratch._fields))
+    return workspace.counter, Qwen4.allocate_scratch(device, 16), moe
+
+
+def _tree_launch(kernel, *args):
+    from tokenspeed_kernel_ppu.ops.monokernel.sync import SYNC_LIBS
+
+    kernel[(132,)](
+        *args,
+        num_warps=4,
+        launch_cooperative_grid=True,
+        extern_libs=SYNC_LIBS,
+    )
+
+
+def test_tree_fp4_rounding(device):
     from tokenspeed_kernel_ppu._triton import gl, gluon
     from tokenspeed_kernel_ppu.ops.monokernel.moe import _e2m1_2048 as _e2m1
     from tokenspeed_kernel_ppu.ops.monokernel.moe import (
@@ -287,3 +309,202 @@ def test_tp8_fp4_rounding(device):
     for values in (x, signed.repeat(32).to(device)):
         compare[(1,)](values, ref, actual, num_warps=4)
         torch.testing.assert_close(actual, ref)
+
+
+def test_tree_moe_matches_four_row_tiles(device):
+    from tokenspeed_kernel_ppu._triton import gl, gluon
+    from tokenspeed_kernel_ppu.ops.monokernel.experts import (
+        TP8Workspace2048 as TP8Workspace,
+    )
+    from tokenspeed_kernel_ppu.ops.monokernel.moe import (
+        qwen4_moe_tp8,
+    )
+    from tokenspeed_kernel_ppu.ops.monokernel.moe import stage_tile_2048 as stage_tile
+    from tokenspeed_kernel_ppu.ops.monokernel.moe import (
+        tree_moe_tp8_2048 as tree_moe_tp8,
+    )
+
+    @gluon.jit
+    def verify(c, x, w, s, out):
+        pid = gl.program_id(0)
+        layout: gl.constexpr = gl.SwizzledSharedLayout(
+            vec=4, per_phase=1, max_phase=1, order=[1, 0]
+        )
+        tile = gl.allocate_shared_memory(gl.int32, [2048, 4], layout)
+        if pid < 64:
+            stage_tile(tile, w.router, pid % 4 * 16 + pid // 4, 8)
+        tree_moe_tp8(x, w, s, out, c, None, tile)
+
+    c, t, s = _tree_workspace(device)
+    ref = TP8Workspace(device)
+    weights = _experts(device, 29)
+    gen = torch.Generator(device=device).manual_seed(83)
+    x = torch.randint(-16, 17, (16, 2048), device=device, generator=gen).bfloat16() / 8
+    # Tie at the top-k boundary, highest expert ID, all-zero activations.
+    weights.router[:10].copy_(x[0].expand(10, -1))
+    weights.router[-1].copy_(x[8])
+    x[15].zero_()
+    # Reserve one coordinate per row for deterministic, disjoint sets
+    # of eight experts. Keep the remaining coordinates for mixed routes.
+    weights.router[:, :16].zero_()
+    weights.router[16:144, :16].copy_(
+        torch.eye(16, device=device).repeat_interleave(8, 0)
+    )
+    mixed = x.clone()
+    disjoint = torch.zeros_like(x)
+    disjoint[:, :16].fill_diagonal_(1)
+    packed = weights.pack()
+    _tree_launch(verify, c, x, packed, s, t.local)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _tree_launch(verify, c, x, packed, s, t.local)
+    # Reuse the same scratch and captured addresses as the active owner
+    # count swings between one and eight per expert group.
+    for inputs in (mixed, disjoint[:1].expand_as(x), disjoint, mixed):
+        x.copy_(inputs)
+        graph.replay()
+        # Tree verify puts all routed activations in the split-K scratch;
+        # the four-row reference overwrites its dead input quantization.
+        routed = s.parts.view(torch.uint8).view(-1)
+        codes = routed[:4096].view(16, 8 * 32)
+        scales = routed[4096 : 4096 + 256].view(16, 8 * 2)
+        for row in range(0, 16, 4):
+            selection = slice(row, row + 4)
+            expected = torch.empty_like(t.local[selection])
+            qwen4_moe_tp8(x[selection], packed, ref, expected)
+            torch.testing.assert_close(s.ids[selection], ref.ids)
+            torch.testing.assert_close(s.probs[selection], ref.probs, atol=0, rtol=0)
+            assert torch.equal(codes[selection].view(-1), ref.packed[0])
+            assert torch.equal(scales[selection].view(-1), ref.scales[0])
+            torch.testing.assert_close(t.local[selection], expected, atol=0, rtol=0)
+
+
+def test_tree_draft_moe_matches_single_branches(device):
+    from tokenspeed_kernel_ppu._triton import gl, gluon
+    from tokenspeed_kernel_ppu.ops.monokernel.epilogue import (
+        draft_moe_2048 as draft_moe,
+    )
+    from tokenspeed_kernel_ppu.ops.monokernel.packing import pack_matrix
+
+    @gluon.jit
+    def draft(c, t, w, s, rows: gl.constexpr):
+        gl.static_assert(rows == 1 or rows == 4)
+        draft_moe(c, t, w, s, rows)
+
+    c, t, s = _tree_workspace(device)
+    gen = torch.Generator(device=device).manual_seed(107)
+
+    def matrix(n, k):
+        a = torch.randn((n, k), device=device, dtype=torch.bfloat16, generator=gen)
+        return pack_matrix(a / 32)
+
+    weights = (matrix(448, 2048), matrix(256 * 128, 2048), matrix(257 * 2048, 64))
+    x = torch.randn((4, 2048), device=device, generator=gen).bfloat16()
+    t.mixed[:4].copy_(x)
+    _tree_launch(draft, c, t, weights, s, 4)
+    actual = t.local[:4].clone()
+    ids, probs = s.ids[:4].clone(), s.probs[:4].clone()
+    for row in range(4):
+        t.mixed[0].copy_(x[row])
+        _tree_launch(draft, c, t, weights, s, 1)
+        torch.testing.assert_close(ids[row], s.ids[0])
+        torch.testing.assert_close(probs[row], s.probs[0], atol=0, rtol=0)
+        torch.testing.assert_close(actual[row], t.local[0], atol=0, rtol=0)
+
+
+def test_tree_hc_and_fp8_projection_matches_four_row_tiles(device):
+    from tokenspeed_kernel_ppu._triton import gl, gluon
+    from tokenspeed_kernel_ppu.ops.monokernel.exchange import exchange_2048 as exchange
+    from tokenspeed_kernel_ppu.ops.monokernel.hc import mixer_2048 as mixer
+    from tokenspeed_kernel_ppu.ops.monokernel.layer import Qwen4
+    from tokenspeed_kernel_ppu.ops.monokernel.packing import pack_matrix
+    from tokenspeed_kernel_ppu.ops.monokernel.projection import (
+        preload_o_2048 as preload_o,
+    )
+    from tokenspeed_kernel_ppu.ops.monokernel.projection import (
+        project_o_2048 as project_o,
+    )
+    from tokenspeed_kernel_ppu.ops.monokernel.projection import (
+        project_tiles_2048 as project_tiles,
+    )
+    from tokenspeed_kernel_ppu.ops.monokernel.projection import quant_2048 as quant
+    from tokenspeed_kernel_ppu.ops.monokernel.projection import (
+        reduce_tiles_2048 as reduce_tiles,
+    )
+    from tokenspeed_kernel_ppu.ops.monokernel.sync import _sync
+
+    @gluon.jit(do_not_specialize=["rank"])
+    def project(c, x, hc, w, scale, o, peers, t, rows: gl.constexpr, rank, out_scale):
+        gl.static_assert(rows == 4 or rows == 16)
+        mixer(c, x, hc, t, rows, 8192, 0, False)
+        quant(c, t.mixed, t.fp8, t.scale, rows, 2048)
+        project_tiles(t.fp8, w, None, t.partial, rows, 512, 2048, 4, True)
+        _sync(c)
+        reduce_tiles(t.partial, t.gated, t.scale, scale, rows, 512, 4)
+        _sync(c)
+        quant(c, t.gated, t.fp8, t.scale, rows, 512)
+        projected = project_o(t.fp8, preload_o(o), rows)
+        exchange(c, peers, rank, projected, t.reduced, rows, 0, t.scale, out_scale)
+
+    c, tree, _ = _tree_workspace(device)
+    chain = Qwen4.allocate_scratch(device)
+    gen = torch.Generator(device=device).manual_seed(151)
+
+    def bf16(*shape):
+        return torch.randn(shape, device=device, generator=gen).bfloat16() / 32
+
+    hc = Qwen4.pack_hc(
+        {
+            "hc_norm.weight": bf16(8192),
+            "input_mix_weight_down.weight": bf16(256, 8192),
+            "input_mix_weight_up.weight": bf16(8192, 256),
+            "block_inject_weight.weight": bf16(4, 8192),
+        },
+        "",
+        device,
+        True,
+    )
+    w = pack_matrix(bf16(512, 2048).to(torch.float8_e4m3fn).view(torch.uint8))
+    o = pack_matrix(bf16(2048, 512).to(torch.float8_e4m3fn).view(torch.uint8))
+    scale = torch.linspace(0.5, 1.5, 2048, device=device)
+    x = bf16(16, 8192)
+    # Use local mailboxes with seven zero contributions. Only rank zero
+    # publishes live data, exercising the exact O-projection lane mapping.
+    slots = torch.full((8, 3 * 8 * 16384), 1 << 32, device=device, dtype=torch.int64)
+    peers = torch.tensor([row.data_ptr() for row in slots], device=device)
+    c[1] = 1
+    # In the two-phase tree reduction each peer must also return its shard.
+    # Publish rank zero first, run the seven zero contributors, then read
+    # the completed result on rank zero using the same epoch.
+    zero = torch.zeros_like(scale)
+    for rank in (*range(8), 0):
+        _tree_launch(
+            project,
+            c,
+            x,
+            hc,
+            w,
+            scale,
+            o,
+            peers,
+            tree,
+            16,
+            rank,
+            scale if rank == 0 else zero,
+        )
+    # The full tile packs four BF16 pairs per lane in MMA operand order.
+    # Restore [row, channel] from [K tile, lane row, lane pair, K half,
+    # row half, BF16 half] independently of the kernel's address helper.
+    tree_low = (
+        tree.low.view(16, 8, 4, 2, 2, 2).permute(4, 1, 0, 3, 2, 5).reshape(16, 256)
+    )
+    for row in range(0, 16, 4):
+        selection = slice(row, row + 4)
+        _tree_launch(
+            project, c, x[selection], hc, w, scale, o, peers, chain, 4, 0, scale
+        )
+        torch.testing.assert_close(tree_low[selection], chain.low, atol=0, rtol=0)
+        for name in ("mixed", "inject", "gated", "reduced"):
+            torch.testing.assert_close(
+                getattr(tree, name)[selection], getattr(chain, name), atol=0, rtol=0
+            )
