@@ -49,6 +49,7 @@ from dataclasses import dataclass
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
 from tokenspeed_kernel.ops.sampling import vocab_shard_chain_supports
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.sonic_sampler.core.flags import Indicator
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.base import (
     MAX_K,
@@ -734,6 +735,10 @@ def _draw(
         whole=True,
         u_ptr=steps,
         count_weights=count_weights,
+        fold_shards=steps is not None
+        and not exact
+        and shard is not None
+        and current_platform().is_ppu,
         num_warps=config.second_warps,
     )
     return tokens
@@ -1398,6 +1403,7 @@ def _sonic_propose_kernel(
     POOL: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
+    SHARED_ALTERNATIVES: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     req = row // LANES
@@ -1428,6 +1434,16 @@ def _sonic_propose_kernel(
     noisy = scaled - noise
     floor = tl.min(tl.where(nucleus, noisy, float("inf")), 0)
     alternative = floor - 1.0 + (scaled - tl.max(scaled, 0))
+    if SHARED_ALTERNATIVES:
+        # The target's nucleus can include a token outside this shortlist's
+        # nucleus. Rank those alternatives with the same depth's noise, but
+        # leave the first choice strictly inside the draft nucleus.
+        peak = tl.max(tl.where(nucleus, noisy, float("-inf")), 0)
+        alternative = tl.where(
+            active & ((limit <= 0) | (limit >= POOL)),
+            tl.minimum(peak, noisy) - 0.5,
+            alternative,
+        )
     value = tl.where(greedy, score, tl.where(nucleus, noisy, alternative) * 1.5)
     # Only proposal priorities. The target still samples its own filtered logits.
     m = tl.max(value, 0)
@@ -1449,6 +1465,32 @@ def _sonic_propose_kernel(
 
 def tree_proposal(scores, ids, slots, frontier, pools, step: int, k: int, beam: int):
     """Rank a draft shortlist against Sonic's position-keyed draws and return scores and IDs."""
+    return _tree_proposal(
+        scores, ids, slots, frontier, pools, step, k, beam, shared_alternatives=False
+    )
+
+
+def tp8_tree_proposal(
+    scores, ids, slots, frontier, pools, step: int, k: int, beam: int
+):
+    """Rank backup tokens for the PPU TP8 single-request 5/4/16 tree."""
+    if (
+        not current_platform().is_ppu
+        or slots.numel() != 1
+        or k != 4
+        or scores.shape[1] != 4
+        or not 0 <= step < 5
+        or beam != (3 if step else 1)
+    ):
+        raise ValueError("Expected a single PPU TP8 5/4/16 tree with proposal pool 4")
+    return _tree_proposal(
+        scores, ids, slots, frontier, pools, step, k, beam, shared_alternatives=True
+    )
+
+
+def _tree_proposal(
+    scores, ids, slots, frontier, pools, step, k, beam, *, shared_alternatives: bool
+):
     rows, pool = scores.shape
     lanes = k if step else 1
     if not (
@@ -1476,6 +1518,7 @@ def tree_proposal(scores, ids, slots, frontier, pools, step: int, k: int, beam: 
         pool,
         k,
         max(16, triton.next_power_of_2(pool)),
+        shared_alternatives,
         num_warps=1,
     )
     return result, tokens
