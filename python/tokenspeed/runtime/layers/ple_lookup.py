@@ -351,6 +351,27 @@ class PLELookup(nn.Module):
         self._pending = pending
         return pending
 
+    def finish_local(self, pending: PendingLookup) -> torch.Tensor:
+        """Consume a TP shard on this stream when its caller fuses the reduction."""
+        if (
+            pending.owner is not self
+            or pending.consumed
+            or self._pending is not pending
+        ):
+            raise RuntimeError("Expected this lookup's outstanding PLE handle")
+        if self.gather_dp_ids or self.shared_table is not None:
+            raise ValueError("Fused PLE reduction requires a TP-local lookup")
+        if pending.completion is not None:
+            consumer = torch.cuda.current_stream(pending.embeddings.device)
+            consumer.wait_event(pending.completion)
+            pending.embeddings.record_stream(consumer)
+            for tensor in pending.references:
+                tensor.record_stream(consumer)
+        pending.consumed = True
+        pending.references = ()
+        self._pending = None
+        return pending.embeddings
+
     def finish(self, pending: PendingLookup) -> torch.Tensor:
         if pending.owner is not self:
             raise ValueError("PLE handle belongs to another lookup")

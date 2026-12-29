@@ -320,6 +320,23 @@ def test_invalid_dp_layout_fails_before_collective(monkeypatch):
             )
 
 
+def test_fused_projection_consumes_only_its_own_lookup():
+    mapping = _mapping_class()(rank=0, world_size=1)
+    lookup, other = _lookup(mapping), _lookup(mapping)
+    table = torch.arange(256 * 3, dtype=torch.float32).reshape(256, 3)
+    lookup.load_shard(table, 0, 1, prescanned=False)
+    ids = torch.tensor([[1, 2]], dtype=torch.int64)
+    layout = lookup.make_layout(None, 1)
+    pending = lookup.start(ids, layout)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        other.finish_local(pending)
+    local = lookup.finish_local(pending)
+    with pytest.raises(RuntimeError, match="consumed"):
+        lookup.finish(pending)
+    torch.testing.assert_close(local, table[ids].flatten(-2))
+    torch.testing.assert_close(local, lookup.finish(lookup.start(ids, layout)))
+
+
 def test_lookup_handle_lifecycle():
     mapping = _mapping_class()(rank=0, world_size=1)
     lookup, other = _lookup(mapping), _lookup(mapping)

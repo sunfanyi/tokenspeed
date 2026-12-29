@@ -1011,6 +1011,15 @@ class Qwen4ExpPLELayer(nn.Module):
             tree_history=tree_history,
         )
 
+    def local_verify_embeddings(self) -> torch.Tensor:
+        """Hand the prefetched shard to a producer of projected verify rows."""
+        if self._prefetched is None:
+            raise RuntimeError("Expected a prefetched PLE verify batch")
+        plan, pending, _, _ = self._prefetched
+        if plan is None or not plan.verify:
+            raise ValueError("Fused PLE projection requires a verify batch")
+        return self.ple_embedding.lookup.finish_local(pending)
+
     def start_prefetch(self, input_ids: torch.Tensor, ctx: ForwardContext) -> None:
         if self._prefetched is not None:
             return
@@ -1131,6 +1140,7 @@ class Qwen4ExpPLELayer(nn.Module):
         ctx: ForwardContext,
         *,
         query_shard: QueryShardGather | None = None,
+        projected_kv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Hidden states updated with this layer's PLE contribution.
 
@@ -1155,7 +1165,14 @@ class Qwen4ExpPLELayer(nn.Module):
         if self._prefetched is None:
             self.start_prefetch(input_ids, ctx)
         plan, pending, final_context, context_tail = self._prefetched
-        embeddings = self.ple_embedding.lookup.finish(pending)
+        if projected_kv is None:
+            embeddings = self.ple_embedding.lookup.finish(pending)
+        else:
+            if not pending.consumed or query_shard is not None:
+                raise ValueError(
+                    "Expected a fused projection of the prefetched TP rows"
+                )
+            embeddings = pending.embeddings
         self._prefetched = None
         if plan is None:
             return hidden_states
@@ -1187,7 +1204,10 @@ class Qwen4ExpPLELayer(nn.Module):
             )
             embeddings = embeddings.index_select(0, project_rows)
         if embeddings.shape[0]:
-            kv, _ = self.kv_proj(embeddings)
+            if projected_kv is None:
+                kv, _ = self.kv_proj(embeddings)
+            else:
+                kv = projected_kv
             if kv.shape[0] > hidden_states.shape[0]:
                 kv = kv[: hidden_states.shape[0]]
             key, value = kv.split([self.hc_hidden_size, self.hidden_size], dim=-1)
