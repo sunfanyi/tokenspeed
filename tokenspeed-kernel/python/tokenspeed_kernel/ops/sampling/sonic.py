@@ -48,6 +48,7 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel.ops.sampling import vocab_shard_chain_supports
 from tokenspeed_kernel.thirdparty.sonic_sampler.core.flags import Indicator
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.base import (
     MAX_K,
@@ -1005,6 +1006,9 @@ def verify(
         )
         if local:
             merged["m_ptr"] = candidate_drafts
+            merged["sorted_shards"] = vocab_shard_chain_supports(
+                logits, batch_size, timesteps, merged["ranks"]
+            )
         cumulative_unpack_kernel[(rows,)](
             scratchpad,
             state.indicators,

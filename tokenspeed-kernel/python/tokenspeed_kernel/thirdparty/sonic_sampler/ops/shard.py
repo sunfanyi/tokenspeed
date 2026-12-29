@@ -47,10 +47,14 @@ from tokenspeed_kernel.thirdparty.sonic_sampler.ops.base import (
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.base import (
     resolve_indices as resolve_multistep_indices,
 )
+from tokenspeed_kernel.thirdparty.sonic_sampler.ops.encoding import decode_block
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.prologue import (
     exact_candidates,
     whole_normalizer,
     whole_row,
+)
+from tokenspeed_kernel.thirdparty.sonic_sampler.ops.topk.bitonic import (
+    bitonic_reduction,
 )
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.topk.unpack import unpack_top_k
 
@@ -58,6 +62,7 @@ __all__ = [
     "merged_candidates",
     "merged_candidates_with_drafts",
     "merged_first",
+    "merged_sorted_bf16",
     "merged_whole",
     "shard_candidates_kernel",
 ]
@@ -414,6 +419,37 @@ def merged_selection(
     values, slots = unpack_key(best)
 
     return values, slots, ids
+
+
+@jit
+def merged_sorted_bf16(
+    cand_ptr,
+    row_id,
+    ranks: tl.constexpr,
+    stride_mr,
+    stride_mb: tl.constexpr,
+    enable_pdl: tl.constexpr,
+    max_k: tl.constexpr,
+):
+    """Return the winning BF16 scores and their addresses in the gathered shortlists."""
+    span = tl.arange(0, ranks * max_k)
+    rank = span // max_k
+    # Each rank wrote its list in descending order. Reverse alternating
+    # lists for the bitonic fold while retaining the original rank-major
+    # slot in the key. This keeps equal scores ordered by lowest token ID.
+    slot = span ^ (((rank & 1) ^ 1) * (max_k - 1))
+    pairs = cand_ptr + rank * stride_mr + row_id * stride_mb + slot % max_k
+    if enable_pdl:
+        gdc_wait()
+    # Gathered scores are exact FP32 widenings of the selected BF16 values.
+    bits = tl.load(pairs).to(tl.uint32, bitcast=True)
+    ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits | 0x80000000)
+    packed = (ordered & 0xFFFF0000) | (0xFFFF - slot).to(tl.uint32)
+    best = bitonic_reduction(packed, ranks, max_k, ranks * max_k)
+    values = decode_block((best >> 16).to(tl.uint16))
+    winner = (0xFFFF - (best & 0xFFFF)).to(tl.int32)
+    dest = cand_ptr + (winner // max_k) * stride_mr + row_id * stride_mb
+    return values, dest + winner % max_k
 
 
 @jit
