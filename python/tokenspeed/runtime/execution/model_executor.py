@@ -463,6 +463,10 @@ def drafter_accept_lengths(
     Returns:
         A new ``[bs]`` tensor.
     """
+    if decode_requests == slice(0, accept_lengths.shape[0]):
+        # A pure decode needs just one out-of-place kernel. Keep the
+        # reported lengths intact even when the last token was a stop.
+        return accept_lengths.clamp_min(1)
     lengths = accept_lengths.clone()
     lengths[decode_requests].clamp_(min=1)
     return lengths

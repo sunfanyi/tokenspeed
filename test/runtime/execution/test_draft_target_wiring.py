@@ -1509,6 +1509,11 @@ def test_the_drafter_continues_each_decode_request_from_at_least_one_token():
     assert lengths.tolist() == [0, 3, 1, 2]
     assert accept_lengths.tolist() == [0, 3, 0, 2]
 
+    decoded = drafter_accept_lengths(accept_lengths, slice(0, 4))
+    assert decoded.tolist() == [1, 3, 1, 2]
+    assert accept_lengths.tolist() == [0, 3, 0, 2]
+    assert decoded.data_ptr() != accept_lengths.data_ptr()
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
