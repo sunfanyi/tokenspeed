@@ -130,20 +130,20 @@ def _paged(
     tree = None
     lanes = draft and indexer.tree_draft is not None and indexer.tree_draft.active
     if lanes or (not draft and rows == 16):
-        from tokenspeed.runtime.layers.attention.qsa.metadata import qsa_forward_layout
+        from tokenspeed.runtime.layers.attention.qsa.tree import tree_forward_layout
 
-        layout = qsa_forward_layout(
+        if not indexer.tree_active(ctx.forward_mode):
+            raise ValueError("TP8 tree attention requires a live tree layout")
+        layout = tree_forward_layout(
             ctx,
+            indexer,
             rows,
             compressed_token_page_size=256,
             recent_page_size=64,
             compress_ratio=4,
-            reset_draft_tags=None,
             block_topk=512,
         )
         nodes = layout.tree
-        if nodes is None:
-            raise ValueError("TP8 tree attention requires a live tree layout")
         if lanes:
             raw, rope, boundary = indexer.tree_lane_buffers(layer.layer_id)
             slots = backend.padded_write_locations(layer.attn, mode, rows)

@@ -22,12 +22,13 @@
 
 import pytest
 import torch
-from ops.test_attention_gdn import _make_decode_inputs, _tree_ancestors
-from tokenspeed_kernel.ops.attention.gdn import gdn_decode_mtp
-from tokenspeed_kernel.ops.attention.gdn.triton import (
-    _gdn_tree_verify_chunked_kernel,
-    _launch_gdn_tree_verify_chunked,
+from ops.test_attention_gdn import (
+    _chunked_tree_kernel,
+    _make_decode_inputs,
+    _tree_ancestors,
 )
+from tokenspeed_kernel.ops.attention.gdn import gdn_decode_mtp
+from tokenspeed_kernel.ops.attention.gdn.triton import _launch_gdn_tree_verify_chunked
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
@@ -92,7 +93,6 @@ def test_shared_draw_ppu_tree_value_tile(width, heads, linear):
             ),
             retained=None,
             compile_only=False,
-            draft_tree=True,
         )
 
     sms = current_platform().sm_count
@@ -116,7 +116,7 @@ def test_shared_draw_ppu_tree_value_tile(width, heads, linear):
     _launch_gdn_tree_verify_chunked(**{**inputs(1), "compile_only": True})
     for batch in (1 + sms // heads, 1 + 7 * sms // heads):
         large = inputs(batch)
-        with assert_no_triton_compile(_gdn_tree_verify_chunked_kernel):
+        with assert_no_triton_compile(_chunked_tree_kernel()):
             output = _launch_gdn_tree_verify_chunked(**large)
         torch.testing.assert_close(output, expected.expand_as(output), rtol=0, atol=0)
         torch.testing.assert_close(
@@ -185,7 +185,7 @@ def test_bf16_tree_verify_preserves_rows_across_key_tiles(device, nodes, vheads)
 
     with kernel_warmup(enabled=True):
         expected, records = run(slice(None))
-    with assert_no_triton_compile(_gdn_tree_verify_chunked_kernel):
+    with assert_no_triton_compile(_chunked_tree_kernel()):
         actual, payload = run(slice(1))
         pieces = [run(slice(i, i + 4)) for i in range(0, batch, 4)]
     assert torch.equal(payload, records[:nodes])

@@ -228,7 +228,7 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
     backend.indexer_backend = SimpleNamespace(
         spec_num_tokens=1,
         is_draft=False,
-        tree_draft=None,
+        tree_active=lambda mode: False,
         page_counts_for_topk=lambda ctx, num_rows, queries_per_request: None,
     )
     backend.attention_backend = SimpleNamespace(sparse_topk=SparseTopKShare())

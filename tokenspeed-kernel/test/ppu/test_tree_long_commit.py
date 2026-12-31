@@ -21,6 +21,7 @@
 """Commit the live path after replaying a fixed-width tree on one PPU."""
 
 from itertools import pairwise
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -30,15 +31,21 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     torch_gdn_recurrence,
 )
 from tokenspeed_kernel.ops.attention.gdn import gdn_decode_mtp, gdn_replay_commit
-from tokenspeed_kernel.ops.attention.qsa.tree import commit_tree_keys, tree_metadata
-from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_compress_and_store
 from tokenspeed_kernel.ops.kvcache.triton import (
+    compact_window_rows,
     copy_state_rows,
     state_verify_commit_rows,
 )
 from tokenspeed_kernel.ops.sampling.triton.draft_tree import load_tree_ancestry
 from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
 from tokenspeed_kernel.platform import current_platform
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel.ops.attention.qsa.tree import (
+        commit_tree_keys,
+        compress_tree_keys,
+        tree_metadata,
+    )
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
@@ -114,6 +121,8 @@ def test_tree_gdn_commit(start, paths):
     log_a, bias = params[0]
     pool, read = rand(3, 4, 128, 128), _ints([1])
     payload = q.new_empty((16, 776))
+    payload_addresses = _ints([payload.data_ptr()], torch.int64)
+    payload_rows = torch.arange(16, dtype=torch.int32, device=q.device)
     # Scratch row zero is reserved for the initial state.
     windows, conv = rand(17, 1024, 3), rand(3, 1024, 3)
     src, dst = torch.empty_like(read), torch.empty_like(read)
@@ -167,6 +176,12 @@ def test_tree_gdn_commit(start, paths):
             src_row_strides=strides,
             dst_row_strides=strides,
         )
+        compact_window_rows(
+            payload_addresses,
+            payload_rows,
+            path,
+            row_bytes=payload.shape[-1] * payload.element_size(),
+        )
         gdn_replay_commit(
             payload[None],
             params,
@@ -175,7 +190,6 @@ def test_tree_gdn_commit(start, paths):
             read_indices=read[None],
             write_indices=dst[None],
             accepted_length=length,
-            accepted_path=path,
             draft_token_num=16,
             geometry=(2, 4, 128, 128),
             num_householder=1,
@@ -215,16 +229,17 @@ class _QsaWorkspace:
     def __init__(self, keys):
         self.raw_cache = keys.new_zeros(6, 4, 1, 128)
         self.position_cache = torch.zeros((6, 3), dtype=torch.int64, device=keys.device)
-        self.compressed_cache = keys.new_full((3, 64, 1, 128), -8)
+        self.tree = SimpleNamespace()
+        self.tree.compressed_cache = keys.new_full((3, 64, 1, 128), -8)
         self.raw_addresses = _address(self.raw_cache)
         self.position_addresses = _address(self.position_cache)
-        self.compressed_addresses = _address(self.compressed_cache)
+        self.tree.compressed_addresses = _address(self.tree.compressed_cache)
         self.token_k = keys.new_empty(1, 1, 16, 1, 128)
-        self.boundary_keys = keys.new_empty(1, 1, 16, 128)
+        self.tree.boundary_keys = keys.new_empty(1, 1, 16, 128)
         self.position_values = self.position_cache.new_empty(1, 16, 3)
         self.logical_positions = self.position_cache.new_empty(1, 16)
         self.recent_locs = torch.empty_like(self.logical_positions)
-        self.qsa_locs = torch.empty_like(self.logical_positions)
+        self.tree.qsa_locs = torch.empty_like(self.logical_positions)
 
 
 @_CASES
@@ -245,8 +260,8 @@ def test_tree_qsa_commit(start, paths):
             mask, prefix, 16, 16, qtable, rtable, 256, 64, 4, 512
         )
         pos = positions[:, None].expand(-1, 3)
-        w.qsa_locs[0].copy_(qloc)
-        qwen4_exp_qsa_compress_and_store(
+        w.tree.qsa_locs[0].copy_(qloc)
+        compress_tree_keys(
             keys,
             logical,
             req,
@@ -258,22 +273,22 @@ def test_tree_qsa_commit(start, paths):
             1e-6,
             rope,
             qloc,
-            w.compressed_cache,
             64,
             4,
-            256,
             stage_verify_buffers=(
                 w.token_k[0],
                 w.position_values,
                 w.logical_positions,
                 w.recent_locs,
             ),
-            stage_draft=False,
-            tree_inputs=(tree, keys, pos, w.boundary_keys[0, 0]),
+            tree=tree,
+            tree_raw=keys,
+            tree_rope=pos,
+            boundary_keys=w.tree.boundary_keys[0, 0],
         )
 
     raw, headers = w.raw_cache.clone(), w.position_cache.clone()
-    compressed = w.compressed_cache.clone()
+    compressed = w.tree.compressed_cache.clone()
     before = compressed.clone()
     # Start on a quartet boundary. A partial quartet left at the end of
     # one replay must be completed from committed raw keys on the next.
@@ -281,7 +296,7 @@ def test_tree_qsa_commit(start, paths):
     for nodes, path, length in _replays(start, paths, stage):
         assert torch.equal(w.raw_cache, raw)
         assert torch.equal(w.position_cache, headers)
-        assert torch.equal(w.compressed_cache, before)
+        assert torch.equal(w.tree.compressed_cache, before)
         commit_tree_keys(w, path, length, 64)
         for depth, node in enumerate(nodes):
             pos = start + len(history)
@@ -301,7 +316,7 @@ def test_tree_qsa_commit(start, paths):
         assert torch.equal(w.raw_cache, raw)
         assert torch.equal(w.position_cache, headers)
         torch.testing.assert_close(
-            w.compressed_cache.float(), compressed.float(), rtol=0.008, atol=1e-5
+            w.tree.compressed_cache.float(), compressed.float(), rtol=0.008, atol=1e-5
         )
-        before.copy_(w.compressed_cache)
+        before.copy_(w.tree.compressed_cache)
         keys.normal_(generator=rng)

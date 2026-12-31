@@ -58,9 +58,6 @@ from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
-    qsa_compressed_field,
-    qsa_raw_key_field,
-    qsa_rope_position_field,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     cache_field_layer_id,
@@ -151,24 +148,11 @@ class QSAIndexerBackend(AttentionBackend):
         self._capture_graph_variant: str | None = None
 
     def preallocate_tree_lanes(self, max_bs: int, width: int) -> int:
-        """Persistent per-layer state for a drafting round; every lane has its own key."""
-        pool = self.cache_pool
-        for field in pool.arena.plan.fields:
-            if not field.field_id.endswith(".qsa.raw_key"):
-                continue
-            layer = cache_field_layer_id(field.field_id)
-            if layer not in pool.field_layer_range or layer in self._tree_lane_buffers:
-                continue
-            raw = pool.arena.field(qsa_raw_key_field(layer))
-            rope = pool.arena.field(qsa_rope_position_field(layer))
-            comp = pool.arena.field(qsa_compressed_field(layer))
-            slots = max_bs * width
-            self._tree_lane_buffers[layer] = (
-                torch.empty(
-                    (slots, *raw.shape[2:]), device=raw.device, dtype=self._config.dtype
-                ),
-                rope.new_empty((slots, 3)),
-                comp.new_empty((slots, comp.shape[-1])),
+        from tokenspeed.runtime.layers.attention.qsa.tree import allocate_tree_lanes
+
+        if not self._tree_lane_buffers:
+            self._tree_lane_buffers = allocate_tree_lanes(
+                self.cache_pool, max_bs * width, self._config.dtype
             )
         return sum(
             t.nbytes for buffers in self._tree_lane_buffers.values() for t in buffers
@@ -190,6 +174,11 @@ class QSAIndexerBackend(AttentionBackend):
 
     def bind_tree_draft(self, inputs):
         self.tree_draft = inputs
+
+    def tree_active(self, mode: ForwardMode) -> bool:
+        return (self.tree_draft is not None and self.tree_draft.active) or (
+            self.tree_verify is not None and mode.is_decode()
+        )
 
     def tree_boundary_keys(self, layer_id: int, bs: int) -> torch.Tensor:
         return self._verify_state.boundary_keys(layer_id, bs)

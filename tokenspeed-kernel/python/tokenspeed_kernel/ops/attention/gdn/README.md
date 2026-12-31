@@ -307,29 +307,6 @@ Compare full outputs and recurrent states against an independent recurrence;
 matching one implementation is not a substitute for that check. Kernel-level
 tolerances do not establish equivalent generated sequences or model quality.
 
-## PPU tree verification
-
-For BF16 input and state, keep up to 4096 state elements in a panel.
-At head width 128 the V tiles of 32, 64 and 128 rows read K in panels
-of 128, 64 and 32 elements. Multi-panel tiles use two pipeline stages.
-The normalization loop still reduces 32 keys at a time, so a batch split
-does not change the reduction order. V stays in BF16 until the final solve.
-
-For BF16 input with FP32 state, use 16-row V tiles when the expanded
-grid fits one program per compute unit. At K=V=128, a full 128-row
-tile defers loading V and copying it to the replay payload until the
-triangular inverse is ready. This reduces register pressure during the
-four K32 products. Use one state panel at a time for a single wave.
-For larger grids use two stages if the compiled kernel's occupancy
-permits it without adding another wave. Warmup prepares both schedules
-before graph capture. The choice uses the number of request/head pairs
-and requires no device data readback.
-
-Smaller FP32 tiles keep four warps and the original reduction order.
-Shards that fit one wave at BV16 use three stages for these tiles.
-On larger K=V=128 shards, 64-row tiles use two stages and strided or
-multi-wave 32-row tiles use four. Other tiles keep three.
-
 ## Chain verification
 
 A ReplaySSM chain verify reads the committed state and writes none. The runtime

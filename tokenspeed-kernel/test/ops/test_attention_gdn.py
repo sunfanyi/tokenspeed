@@ -2484,6 +2484,19 @@ def test_gdn_tree_verify_bf16_state_matches_fp32_state(device: str, T: int, requ
         assert torch.equal(payloads[0], payloads[1])
 
 
+def _chunked_tree_kernel():
+    if current_platform().is_ppu:
+        from tokenspeed_kernel_ppu.ops.attention.gdn.tree_verify import (
+            _gdn_tree_verify_chunked_kernel,
+        )
+    else:
+        from tokenspeed_kernel.ops.attention.gdn.triton import (
+            _gdn_tree_verify_chunked_kernel,
+        )
+
+    return _gdn_tree_verify_chunked_kernel
+
+
 # A bf16 state takes the gfx950 RAW_DOT path with its own V tile ladder.
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_gdn_tree_verify_compiles_once_across_batch_sizes(
@@ -2495,7 +2508,6 @@ def test_gdn_tree_verify_compiles_once_across_batch_sizes(
     require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
     from tokenspeed_kernel.ops.attention.gdn.triton import (
         _fused_gdn_decode_update_kernel,
-        _gdn_tree_verify_chunked_kernel,
     )
 
     num_v_heads = 8
@@ -2546,7 +2558,7 @@ def test_gdn_tree_verify_compiles_once_across_batch_sizes(
         with kernel_warmup(enabled=True):
             run(full_batch, T, rows, payload)
         with assert_no_triton_compile(
-            _gdn_tree_verify_chunked_kernel, _fused_gdn_decode_update_kernel
+            _chunked_tree_kernel(), _fused_gdn_decode_update_kernel
         ):
             for batch in (1, 2, 3, 4, 5, 8, 17, 33, full_batch + 1):
                 run(batch, T, rows, payload)
@@ -2919,7 +2931,6 @@ def test_gdn_decode_page_strided_state(device: str, state_dtype, mode, require):
     """Shared-plane state pages use their input/output strides and preserve gaps."""
     from tokenspeed_kernel.ops.attention.gdn.triton import (
         _fused_gdn_decode_update_kernel,
-        _gdn_tree_verify_chunked_kernel,
     )
 
     op = "gdn_decode_step" if mode == "step" else "gdn_decode_mtp"
@@ -3012,7 +3023,7 @@ def test_gdn_decode_page_strided_state(device: str, state_dtype, mode, require):
 
     check(16)
     with assert_no_triton_compile(
-        _fused_gdn_decode_update_kernel, _gdn_tree_verify_chunked_kernel
+        _fused_gdn_decode_update_kernel, _chunked_tree_kernel()
     ):
         check(65)
 

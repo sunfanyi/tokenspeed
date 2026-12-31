@@ -38,7 +38,6 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
 
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
-    qsa_compressed_field,
     qsa_rope_position_field,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -48,6 +47,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+    from tokenspeed.runtime.layers.attention.qsa.tree import TreeVerifyBuffers
 
 
 @dataclass(frozen=True)
@@ -62,15 +62,12 @@ class _QSAVerifyWorkspace:
     position_addresses: torch.Tensor
     raw_cache: torch.Tensor
     position_cache: torch.Tensor
-    boundary_keys: torch.Tensor | None
-    qsa_locs: torch.Tensor | None
-    compressed_addresses: torch.Tensor | None
-    compressed_cache: torch.Tensor | None
+    tree: TreeVerifyBuffers | None
 
     @property
     def nbytes(self) -> int:
         # The cache views already belong to the LCM arena's budget.
-        return sum(
+        return (self.tree.nbytes if self.tree is not None else 0) + sum(
             tensor.nbytes
             for tensor in (
                 self.token_k,
@@ -79,11 +76,7 @@ class _QSAVerifyWorkspace:
                 self.recent_locs,
                 self.raw_addresses,
                 self.position_addresses,
-                self.boundary_keys,
-                self.qsa_locs,
-                self.compressed_addresses,
             )
-            if tensor is not None
         )
 
 
@@ -94,7 +87,7 @@ class QSAVerifyState:
         if config.is_draft or config.speculative_num_draft_tokens <= 1:
             raise ValueError("QSA verify state requires a speculative target")
         self.cache_pool = cache_pool
-        self.tree = config.speculative_eagle_topk > 1
+        self._uses_tree = config.speculative_eagle_topk > 1
         self.dtype = config.dtype
         self.device = config.device
         self.spec_num_tokens = int(config.speculative_num_draft_tokens)
@@ -136,14 +129,6 @@ class QSAVerifyState:
             pool.arena.field(qsa_rope_position_field(layer_id))
             for layer_id in self._slots
         ]
-        compressed_fields = (
-            [
-                pool.arena.field(qsa_compressed_field(layer_id))
-                for layer_id in self._slots
-            ]
-            if self.tree
-            else []
-        )
         raw, positions = raw_fields[0], position_fields[0]
         for tensors in (raw_fields, position_fields):
             first = tensors[0]
@@ -155,7 +140,13 @@ class QSAVerifyState:
                 raise RuntimeError("QSA verify cache fields must have uniform geometry")
 
         shape = (max_bs, draft_token_num)
+        tree = None
+        if self._uses_tree:
+            from tokenspeed.runtime.layers.attention.qsa.tree import TreeVerifyBuffers
+
+            tree = TreeVerifyBuffers(pool, self._slots, shape, raw, positions)
         self._verify_workspace = _QSAVerifyWorkspace(
+            tree=tree,
             token_k=torch.empty(
                 (len(fields), *shape, *raw.shape[2:]),
                 dtype=self.dtype,
@@ -174,22 +165,6 @@ class QSAVerifyState:
                 dtype=torch.uint64,
                 device=self.device,
             ),
-            boundary_keys=(
-                compressed_fields[0].new_empty((len(fields), *shape, raw.shape[-1]))
-                if self.tree
-                else None
-            ),
-            qsa_locs=(positions.new_empty(shape) if self.tree else None),
-            compressed_addresses=(
-                torch.tensor(
-                    [c.data_ptr() for c in compressed_fields],
-                    dtype=torch.uint64,
-                    device=self.device,
-                )
-                if self.tree
-                else None
-            ),
-            compressed_cache=compressed_fields[0] if self.tree else None,
             raw_cache=raw,
             position_cache=positions,
         )
@@ -221,10 +196,10 @@ class QSAVerifyState:
 
     def boundary_keys(self, layer_id: int, bs: int) -> torch.Tensor:
         slot = self._slots[self.cache_pool._field_layer_id(layer_id)]
-        return self._verify_workspace.boundary_keys[slot, :bs].flatten(0, 1)
+        return self._verify_workspace.tree.boundary_keys[slot, :bs].flatten(0, 1)
 
     def tree_qsa_locs(self, bs: int) -> torch.Tensor:
-        return self._verify_workspace.qsa_locs[:bs].flatten()
+        return self._verify_workspace.tree.qsa_locs[:bs].flatten()
 
     def commit_after_mtp_verify(
         self, accepted_lengths: torch.Tensor, *, num_extends: int, accepted_path=None

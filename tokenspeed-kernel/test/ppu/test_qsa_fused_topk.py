@@ -29,11 +29,6 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_block_topk_select,
     qwen4_exp_qsa_block_topk,
 )
-from tokenspeed_kernel.ops.attention.qsa.tree import (
-    score_tree_boundaries,
-    select_tree_blocks,
-    tree_metadata,
-)
 from tokenspeed_kernel.ops.attention.qsa.triton import (
     _qwen4_exp_qsa_stream_block_topk_kernel,
 )
@@ -42,6 +37,11 @@ from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile, assert_warmup_covers, move_pages_past_int32
 
 if current_platform().is_ppu:
+    from tokenspeed_kernel.ops.attention.qsa.tree import (
+        score_tree_boundaries,
+        select_tree_blocks,
+        tree_metadata,
+    )
     from tokenspeed_kernel_ppu.ops.attention.qsa.scores import score_blocks_kernel
     from tokenspeed_kernel_ppu.ops.attention.qsa.topk import fused_prefill_into
 
