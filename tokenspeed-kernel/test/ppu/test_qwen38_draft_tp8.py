@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("rows", [6, 4, 1])
+@pytest.mark.parametrize("rows", [16, 6, 4, 1])
 def test_draft_projections(rows):
     from tokenspeed_kernel_ppu.ops.monokernel.draft import (
         _merge_table,
@@ -105,15 +105,22 @@ def test_draft_projections(rows):
         norm = expected.view(rows, 4, 2560).float()
         norm *= torch.rsqrt(norm.square().mean(dim=-1, keepdim=True) + 1e-6)
         actual = t.normal
+        if rows == 16:
+            # Packed A fragments group 16 rows and 16 adjacent channels.
+            actual = (
+                t.normal.view(640, 8, 4, 2, 2, 2)
+                .permute(4, 1, 0, 3, 2, 5)
+                .reshape(rows, 10240)
+            )
         torch.testing.assert_close(actual, norm.bfloat16().flatten(1), atol=0, rtol=0)
 
 
-def test_draft_sharded_logits():
+@pytest.mark.parametrize("rows", [1, 4])
+def test_draft_sharded_logits(rows):
     from tokenspeed_kernel_ppu.ops.monokernel.draft import _tree_head
     from tokenspeed_kernel_ppu.ops.monokernel.packing import pack_matrix
 
     device = torch.device("cuda", torch.cuda.current_device())
-    rows = 1
     cols = torch.arange(31040, device=device)
     layout = (cols * 17 + 63) % 2560
     weight = torch.zeros(31040, 2560, device=device, dtype=torch.bfloat16)

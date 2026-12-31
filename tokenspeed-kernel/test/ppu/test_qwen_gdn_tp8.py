@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 
-"""Check both Qwen TP8 GDN layouts against sequential state updates."""
+"""Check both Qwen TP8 GDN layouts against independent parent updates."""
 
 import pytest
 import torch
@@ -45,11 +45,14 @@ if _ON_PPU:
         hidden: gl.constexpr,
         rows: gl.constexpr,
         block_norm: gl.constexpr,
+        wide_tree: gl.constexpr,
     ):
         if hidden == 2048:
-            delta_2048(c, w, state, scratch, down, block_norm=block_norm)
+            delta_2048(
+                c, w, state, scratch, down, block_norm=block_norm, wide_tree=wide_tree
+            )
         else:
-            delta_2560(c, w, state, scratch, ROWS=rows)
+            delta_2560(c, w, state, scratch, down, ROWS=rows, wide_tree=wide_tree)
 
     @gluon.jit
     def _check_sum_squares(values, reference, result, HEADS: gl.constexpr):
@@ -78,11 +81,11 @@ def test_gdn_normalization_order(heads):
     assert torch.equal(actual, reference)
 
 
-def _reference(x, weights, history, initial):
+def _reference(x, weights, history, initial, parents):
     heads = initial.shape[0]
     windows, states, outputs, records = [], [], [], []
-    for t in range(len(x)):
-        past = windows[-1] if t else history
+    for t, p in enumerate(parents):
+        past = windows[p] if p >= 0 else history
         inputs = torch.cat((past, x[t, : history.shape[0], None]), dim=1)
         windows.append(inputs[:, 1:])
         product = (inputs.float() * weights[5]).bfloat16().float()
@@ -100,7 +103,7 @@ def _reference(x, weights, history, initial):
         decay = torch.exp(
             -weights[7].exp() * torch.nn.functional.softplus(a.float() + weights[8])
         )
-        s = (states[-1] if t else initial.float()) * decay[:, None, None]
+        s = (states[p] if p >= 0 else initial.float()) * decay[:, None, None]
         error = v.view(heads, 128) - (s * k[:, None]).sum(-1)
         delta = error * b.float().sigmoid()[:, None]
         states.append(s + delta[:, :, None] * k[:, None])
@@ -110,15 +113,19 @@ def _reference(x, weights, history, initial):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
-    ("hidden", "rows", "block_norm"),
+    ("hidden", "rows", "block_norm", "wide"),
     [
-        (2048, 4, False),
-        (2048, 4, True),
-        (2560, 4, False),
-        (2560, 6, False),
+        (2048, 4, False, False),
+        (2048, 4, True, False),
+        (2048, 16, False, False),
+        (2048, 16, False, True),
+        (2560, 4, False, False),
+        (2560, 6, False, False),
+        (2560, 16, False, False),
+        (2560, 16, False, True),
     ],
 )
-def test_gdn_chain_replay_and_history(dtype, hidden, rows, block_norm):
+def test_gdn_replay_and_history(dtype, hidden, rows, block_norm, wide):
     from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import tp8
     from tokenspeed_kernel_ppu.ops.monokernel.sync import SYNC_LIBS
 
@@ -156,6 +163,8 @@ def test_gdn_chain_replay_and_history(dtype, hidden, rows, block_norm):
     down = torch.empty(
         (4 * hidden, layout.hc_rank + 16), dtype=torch.bfloat16, device=dev
     )
+    parents = torch.arange(-1, rows - 1, device=dev, dtype=torch.int32)
+    masks = (2 << torch.arange(rows, device=dev, dtype=torch.int64)) - 1
     # A padded row stride catches stores that assume compact replay rows.
     stride = (layout.replay_width + 15) // 16 * 16
     replay = torch.zeros((rows, stride), dtype=torch.bfloat16, device=dev)
@@ -166,6 +175,7 @@ def test_gdn_chain_replay_and_history(dtype, hidden, rows, block_norm):
         torch.zeros((34, channels, 3), dtype=torch.bfloat16, device=dev)[::2],
         torch.arange(rows, 0, -1, device=dev, dtype=torch.int32),
         replay[:, : layout.replay_width],
+        (parents, masks) if rows == 16 else None,
     )
     history, initial = state.conv[1].clone(), state.state[1].clone()
 
@@ -179,6 +189,7 @@ def test_gdn_chain_replay_and_history(dtype, hidden, rows, block_norm):
             hidden=hidden,
             rows=rows,
             block_norm=block_norm,
+            wide_tree=wide,
             num_warps=4,
             launch_cooperative_grid=True,
             extern_libs=SYNC_LIBS,
@@ -188,17 +199,29 @@ def test_gdn_chain_replay_and_history(dtype, hidden, rows, block_norm):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
-    state.replay.fill_(float("nan"))
-    t.recurrent.fill_(float("nan"))
-    graph.replay()
-    windows, records, outputs = _reference(x, w, history, initial)
-    torch.testing.assert_close(
-        state.windows[state.destinations], windows, atol=0, rtol=0
+    trees = (
+        list(range(-1, 15)),
+        [-1] + [0] * 15,
+        [-1, 0, 0, 0, 0, 1, 3, 4, 5, 5, 6, 9, 9, 10, 11, 13],
+        [-1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 12, 14],
     )
-    torch.testing.assert_close(state.replay, records, atol=0, rtol=0.008)
-    torch.testing.assert_close(t.recurrent, outputs, atol=5e-4, rtol=0.008)
-    torch.testing.assert_close(state.conv[1], history, atol=0, rtol=0)
-    torch.testing.assert_close(state.state[1], initial, atol=0, rtol=0)
+    for tree in trees if rows == 16 else (list(range(-1, rows - 1)),):
+        ancestors = []
+        for i, p in enumerate(tree):
+            ancestors.append((1 << i) | (ancestors[p] if p >= 0 else 0))
+        parents.copy_(torch.tensor(tree, device=dev, dtype=parents.dtype))
+        masks.copy_(torch.tensor(ancestors, device=dev, dtype=masks.dtype))
+        state.replay.fill_(float("nan"))
+        t.recurrent.fill_(float("nan"))
+        graph.replay()
+        windows, records, outputs = _reference(x, w, history, initial, tree)
+        torch.testing.assert_close(
+            state.windows[state.destinations], windows, atol=0, rtol=0
+        )
+        torch.testing.assert_close(state.replay, records, atol=0, rtol=0.008)
+        torch.testing.assert_close(t.recurrent, outputs, atol=5e-4, rtol=0.008)
+        torch.testing.assert_close(state.conv[1], history, atol=0, rtol=0)
+        torch.testing.assert_close(state.state[1], initial, atol=0, rtol=0)
 
     # A padded verification has no committed state or output windows.
     before = state.windows.clone()
@@ -208,7 +231,7 @@ def test_gdn_chain_replay_and_history(dtype, hidden, rows, block_norm):
     t.recurrent.fill_(float("nan"))
     graph.replay()
     _, records, outputs = _reference(
-        x, w, torch.zeros_like(history), torch.zeros_like(initial)
+        x, w, torch.zeros_like(history), torch.zeros_like(initial), tree
     )
     torch.testing.assert_close(state.windows, before, atol=0, rtol=0)
     torch.testing.assert_close(state.replay, records, atol=0, rtol=0.008)

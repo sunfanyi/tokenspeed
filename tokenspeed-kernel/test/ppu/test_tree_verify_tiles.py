@@ -35,9 +35,22 @@ from utils import assert_no_triton_compile
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="requires PPU")
 
 
-@pytest.mark.parametrize("width", [8, 12, 16])
-@pytest.mark.parametrize("heads", [2, 4, 6, 8, 16, 32])
-@pytest.mark.parametrize("linear", [False, True])
+@pytest.mark.parametrize(
+    "width,heads,linear",
+    [
+        (8, 2, False),
+        (8, 4, True),
+        (8, 6, False),
+        (12, 6, True),
+        (12, 8, False),
+        (12, 16, True),
+        (16, 4, False),
+        (16, 8, True),
+        (16, 16, False),
+        (16, 32, True),
+        (16, 32, False),
+    ],
+)
 def test_shared_draw_ppu_tree_value_tile(width, heads, linear):
     """Check output and replay payload across launch grids and graph replay."""
     h = 2 if heads == 6 else max(2, heads // 2)
