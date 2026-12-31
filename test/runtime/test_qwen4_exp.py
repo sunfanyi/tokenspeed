@@ -1670,7 +1670,9 @@ def test_attention_dp_mtp_shares_target_head_layout(monkeypatch, rank, attn_tp):
     )
     # The GPU transformer and CUDA cache management are outside this test;
     # the head, logits processors and factory layout check are real classes.
-    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
+    monkeypatch.setattr(
+        qwen4_exp_nextn.Qwen4ExpForCausalLMNextN, "model_cls", _EmbeddingOnlyDraft
+    )
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     target = _HeadOnlyTarget(config, mapping)
@@ -1718,7 +1720,9 @@ def test_attention_dp_mtp_shares_vocab_sharded_head(
         tie_word_embeddings=False,
         draft_moe_quantization="none",
     )
-    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
+    monkeypatch.setattr(
+        qwen4_exp_nextn.Qwen4ExpForCausalLMNextN, "model_cls", _EmbeddingOnlyDraft
+    )
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     target = _HeadOnlyTarget(config, mapping)
@@ -4283,7 +4287,9 @@ def test_qwen4_exp_nextn_shares_unquantized_target_head(
     from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
 
     monkeypatch.setattr(
-        qwen4_exp_nextn, "Qwen4ExpDraftModel", _SharedHeadDraftTransformer
+        qwen4_exp_nextn.Qwen4ExpForCausalLMNextN,
+        "model_cls",
+        _SharedHeadDraftTransformer,
     )
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)

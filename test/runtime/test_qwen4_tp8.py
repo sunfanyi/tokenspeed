@@ -28,7 +28,7 @@ import pytest
 import torch
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.configs.qwen4_exp_config import validate_tp8_decode
+from tokenspeed.runtime.configs.qwen4_ppu_monokernel import validate_tp8_decode
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import (
@@ -324,6 +324,67 @@ def test_rejects_incompatible_target_config(checkpoint, field, value):
         validate_tp8_decode(config, _args(checkpoint, "greedy"))
 
 
+def _resolve_model(architecture, *, enabled):
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
+    from tokenspeed.runtime.model_loader.utils import get_model_architecture
+
+    config = ModelConfig.__new__(ModelConfig)
+    config.hf_config = config.hf_text_config = Qwen4ExpTextConfig(
+        architectures=[architecture], decode_monokernel=enabled
+    )
+    config.quantization = None
+    config.model_profile_architecture = architecture
+    model_cls, name = get_model_architecture(config)
+    assert name == architecture
+    return model_cls
+
+
+@pytest.fixture
+def ppu_model(monkeypatch):
+    from tokenspeed.runtime.models import qwen4_exp_monokernel
+
+    ppu = replace(current_platform(), vendor="thead")
+    monkeypatch.setattr(qwen4_exp_monokernel, "current_platform", lambda: ppu)
+    return _resolve_model
+
+
+def test_target_uses_plan_only_for_single_request_verify(ppu_model):
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.models.qwen4_tp8 import TP8Target
+
+    model_cls = ppu_model("Qwen4MoeForConditionalGeneration", enabled=True).model_cls
+    model = model_cls.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    model.layers = torch.nn.ModuleList()
+    model.layers_to_capture = set()
+    model.monokernel_state = None
+    model.embed_tokens = lambda ids: ids
+    model.hyper_connection_mixer = SimpleNamespace(mix=lambda x, normalized: (x, [x]))
+    ids = torch.arange(16)
+    verified = torch.ones_like(ids)
+    plan = TP8Target.__new__(TP8Target)
+    plan.flash_next = False
+    plan.forward = lambda *args: (verified, [])
+    model.tp8_target = plan
+    ctx = SimpleNamespace(forward_mode=ForwardMode.DECODE, bs=1)
+    assert model(ids, ids, ctx)[0] is verified
+    embeds = torch.zeros(16, 8)
+    assert model(ids, ids, ctx, input_embeds=embeds)[0] is embeds
+    ctx.bs = 2
+    assert model(ids, ids, ctx)[0] is ids
+    ctx.bs, ctx.forward_mode = 1, ForwardMode.EXTEND
+    assert model(ids, ids, ctx)[0] is ids
+
+
+def test_ordinary_mtp_keeps_the_eagle_drafter(ppu_model):
+    from tokenspeed.runtime.execution.drafter import get_drafter_impl
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+
+    cls = ppu_model("Qwen4ExpForCausalLMNextN", enabled=False)
+    assert get_drafter_impl("MTP", cls.__new__(cls)) is Eagle
+
+
 @pytest.mark.parametrize("monokernel", [False, True])
 def test_chain_commits_the_accepted_conv_window(monokernel):
     """The next verify must see the previous partial acceptance across a page move."""
@@ -472,11 +533,12 @@ def test_flash_next_chain_passes_proposal_scores(monkeypatch, sharded, rows):
 
 @pytest.mark.parametrize("rows,sampling_stream", [(4, "per-request"), (6, "batch")])
 def test_flash_next_chain_records_proposals_in_write_slot(
-    monkeypatch, rows, sampling_stream
+    monkeypatch, rows, sampling_stream, ppu_model
 ):
     from test.runtime.drafter_prefill_graph_test_utils import ToyBackend, ToyRunner
 
-    from tokenspeed.runtime.execution.drafter.eagle import Eagle, EagleDraftInput
+    from tokenspeed.runtime.execution.drafter import get_drafter_impl
+    from tokenspeed.runtime.execution.drafter.eagle import EagleDraftInput
     from tokenspeed.runtime.execution.drafter.speculative_sampling import (
         DraftProposalSampler,
     )
@@ -553,14 +615,13 @@ def test_flash_next_chain_records_proposals_in_write_slot(
         draft_chain=chain,
         bind_q38_proposal=lambda head, slots, top_k: head,
     )
-    from tokenspeed.runtime.models.qwen4_exp_nextn import Qwen4ExpForCausalLMNextN
-
-    model = Qwen4ExpForCausalLMNextN.__new__(Qwen4ExpForCausalLMNextN)
+    cls = ppu_model("Qwen4ExpForCausalLMNextN", enabled=True)
+    model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.tp8_draft = plan
     model.logits_processor = processor
     model.lm_head = None
-    engine = Eagle(
+    engine = get_drafter_impl("MTP", model)(
         spec_num_tokens=rows,
         spec_num_steps=rows - 1,
         draft_model_runner=ToyRunner(model, "cpu", world_size=8),

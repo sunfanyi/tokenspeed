@@ -1075,7 +1075,9 @@ class ModelConfig:
             and not is_draft_worker
             and current_platform().is_ppu
         ):
-            from tokenspeed.runtime.configs.qwen4_exp_config import validate_tp8_decode
+            from tokenspeed.runtime.configs.qwen4_ppu_monokernel import (
+                validate_tp8_decode,
+            )
 
             if self.dtype != torch.bfloat16:
                 raise ValueError("PPU TP8 decode requires BF16 model activations")

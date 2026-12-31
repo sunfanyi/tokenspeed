@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import os
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -402,18 +401,10 @@ def test_the_switch_refuses_a_model_without_monokernels() -> None:
     assert refusal is not None and "Qwen3ForCausalLM" in refusal
 
 
-@pytest.fixture(params=(False, True), ids=("layer-plan", "ppu-backbone-plan"))
-def ppu_plan(request, monkeypatch):
-    platform = SimpleNamespace(is_ppu=request.param)
-    monkeypatch.setattr(
-        "tokenspeed.runtime.models.qwen4_exp.current_platform", lambda: platform
-    )
-    return platform.is_ppu
-
-
 @pytest.mark.parametrize("switch", [False, True])
-def test_the_switch_builds_the_monokernel_layer_classes(switch, ppu_plan) -> None:
-    """On PPU the backbone owns the plan and the layers own the regular caches."""
+def test_the_switch_builds_the_monokernel_layer_classes(switch) -> None:
+    """With --decode-monokernel, the target builds each layer from its
+    monokernel class; without it, from the regular class."""
     model = Qwen4ExpModel.__new__(Qwen4ExpModel)
     torch.nn.Module.__init__(model)
     model.config = Qwen4ExpTextConfig(decode_monokernel=switch)
@@ -421,7 +412,7 @@ def test_the_switch_builds_the_monokernel_layer_classes(switch, ppu_plan) -> Non
         layer_type: model.decoder_layer_cls(layer_type)
         for layer_type in ("attention", "linear_attention")
     }
-    if switch and not ppu_plan:
+    if switch:
         assert built == {
             "attention": Qwen4ExpMonokernelAttentionDecoderLayer,
             "linear_attention": Qwen4ExpMonokernelLinearDecoderLayer,
@@ -436,7 +427,6 @@ def test_the_switch_builds_the_monokernel_layer_classes(switch, ppu_plan) -> Non
 @pytest.mark.parametrize("shares_index", [False, True])
 def test_a_draft_that_shares_the_index_builds_the_regular_layer(
     shares_index,
-    ppu_plan,
 ) -> None:
     """Draft steps that reuse the first step's top-k keep the regular draft
     layer even with the switch: the monokernel selects its own top-k."""
@@ -447,7 +437,7 @@ def test_a_draft_that_shares_the_index_builds_the_regular_layer(
     )
     expected = (
         Qwen4ExpDraftAttentionDecoderLayer
-        if shares_index or ppu_plan
+        if shares_index
         else Qwen4ExpMonokernelDraftAttentionDecoderLayer
     )
     assert model.decoder_layer_cls("attention") is expected

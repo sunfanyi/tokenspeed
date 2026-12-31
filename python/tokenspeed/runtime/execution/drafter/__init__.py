@@ -356,4 +356,16 @@ def get_drafter_impl(
         from tokenspeed.runtime.execution.drafter.mtp import Mtp
 
         return Mtp
+    if spec_algo == "MTP" and _matches_model_scope(
+        model,
+        ImportRef(
+            "tokenspeed.runtime.models.qwen4_ppu_monokernel",
+            "Qwen4MonokernelForCausalLMNextN",
+        ),
+    ):
+        from tokenspeed.runtime.execution.drafter.qwen4_ppu_monokernel import (
+            Qwen4MonokernelDrafter,
+        )
+
+        return Qwen4MonokernelDrafter
     return DRAFTER_MAPPING[spec_algo]

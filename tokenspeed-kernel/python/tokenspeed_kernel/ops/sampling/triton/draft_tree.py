@@ -38,7 +38,7 @@ from tokenspeed_kernel.platform import current_platform
 __all__ = ["draft_tree_expand", "draft_tree_finalize", "load_tree_ancestry"]
 
 
-class TP8TreePlan(NamedTuple):
+class TreeDraftPlan(NamedTuple):
     """Single-request 5/4/16 decode inputs. All fields depend only on verified rows."""
 
     frontier: torch.Tensor
@@ -74,7 +74,7 @@ def _tp8_tree_plan(
     tl.store(starts + row, prefix + row * 4, row < 4)
 
 
-def tp8_tree_plan(valid, slots, accepted, output) -> TP8TreePlan:
+def tp8_tree_plan(valid, slots, accepted, output) -> TreeDraftPlan:
     """Prepare one TP8 tree from its packed verifier output."""
     if (
         slots.numel() != 1
@@ -83,7 +83,7 @@ def tp8_tree_plan(valid, slots, accepted, output) -> TP8TreePlan:
         or not output.is_contiguous()
     ):
         raise ValueError("Expected one packed TP8 16-node tree")
-    plan = TP8TreePlan(
+    plan = TreeDraftPlan(
         valid.new_empty((1,), dtype=torch.int32),
         valid.new_empty((1,), dtype=torch.int64),
         valid.new_empty((1, 16), dtype=torch.int32),

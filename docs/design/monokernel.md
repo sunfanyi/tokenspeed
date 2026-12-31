@@ -25,6 +25,16 @@ dtypes, so discovery does not require an unused monokernel backend.
 
 ## Qwen on PPU
 
+The loader keeps the checkpoint architecture and selects the PPU target and
+NextN classes in `models/qwen4_ppu_monokernel.py` for `--decode-monokernel`.
+The backbone owns the TP8 plan because one launch can span several layers.
+Prefill, batched decode and supplied embeddings use the regular target forward.
+
+`configs/qwen4_ppu_monokernel.py` validates the layout before peer allocation.
+The target binds its verification broadcast to the selected sampler. The MTP
+drafter in `execution/drafter/qwen4_ppu_monokernel.py` uses fused chains and
+sharded tree proposals, reusing Eagle's loop for ordinary steps.
+
 On one host, `--decode-monokernel` runs MTP with attention TP8/DP1. The
 target and draft have separate peer buffers and reuse the page pools from
 prefill. Both layouts require MXFP4 target experts, per-channel FP8 target
@@ -174,8 +184,8 @@ monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
 Spark target, the MTP drafts of Qwen3.8 and GLM Loop targets) and follows the
 same rule: when a piece of it cannot be packed, startup fails and names each
-piece and why. Every other draft keeps the regular path. The model's layer loop is the
-same with and without the switch.
+piece and why. Every other draft keeps the regular path. Layer-local launches
+share the regular layer loop. Qwen TP8 selects the whole backbone before it.
 
 **Deadlock freedom comes from the plan.** Each stage reads only regions that
 an earlier stage writes, and the plan checks this when it is constructed.

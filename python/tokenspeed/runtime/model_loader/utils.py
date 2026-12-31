@@ -71,4 +71,9 @@ def get_model_architecture(model_config: ModelConfig) -> tuple[type[nn.Module], 
             f"plugin profile was taken from {profiled!r}; list the plugin "
             "architecture first in config.architectures"
         )
+    # A whole-model monokernel can specialize the entry without changing
+    # the checkpoint architecture, profile or weight loader.
+    resolve = getattr(model_cls, "decode_monokernel_cls", None)
+    if resolve is not None and model_config.hf_text_config.decode_monokernel:
+        model_cls = resolve()
     return model_cls, architecture

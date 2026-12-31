@@ -146,7 +146,14 @@ def _eligible(**changes) -> dict:
 
 
 def test_an_eagle_mtp_decode_configuration_is_eligible():
-    assert draft_overlap_ineligibility(**_eligible()) is None
+    from tokenspeed.runtime.execution.drafter.qwen4_ppu_monokernel import (
+        Qwen4MonokernelDrafter,
+    )
+
+    config = _eligible()
+    assert draft_overlap_ineligibility(**config) is None
+    config["drafter"].__class__ = Qwen4MonokernelDrafter
+    assert draft_overlap_ineligibility(**config) is None
 
 
 @pytest.mark.parametrize(

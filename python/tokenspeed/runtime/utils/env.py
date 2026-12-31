@@ -362,7 +362,6 @@ class Envs:
     TOKENSPEED_CUDA_COREDUMP_DIR = EnvStr("/tmp/tokenspeed_cuda_coredumps")
     TOKENSPEED_CUPTI_GRAPH_WARMUP = EnvBool(False)
     TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS = EnvBool(False)
-    TOKENSPEED_TREE_PROPOSAL_POOL = EnvInt(0)
     # Scan scheduler page-table values against the supplied page-ID bounds.
     TOKENSPEED_VALIDATE_PAGE_IDS = EnvBool(False)
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off).
@@ -473,6 +472,7 @@ class Envs:
     # Qwen TP8 monokernels validate these raw strings before packing weights.
     TOKENSPEED_PPU_CHAIN_BLOCK_FUSION = EnvStr("0")
     TOKENSPEED_PPU_DRAFT_HEAD = EnvStr("bf16")
+    TOKENSPEED_TREE_PROPOSAL_POOL = EnvInt(0)
 
     # Qwen cache
     TOKENSPEED_QWEN_FLAT_KV = EnvBool(True)

@@ -220,7 +220,7 @@ def test_chain_block_dispatch(monkeypatch, tmp_path, width, n, rows, setting, bl
 
 
 def test_invalid_chain_block_setting(monkeypatch):
-    from tokenspeed.runtime.models.qwen4_tp8 import use_chain_block_fusion
+    from tokenspeed.runtime.configs.qwen4_ppu_monokernel import use_chain_block_fusion
 
     monkeypatch.setenv("TOKENSPEED_PPU_CHAIN_BLOCK_FUSION", "2")
     with pytest.raises(ValueError, match="TOKENSPEED_PPU_CHAIN_BLOCK_FUSION"):

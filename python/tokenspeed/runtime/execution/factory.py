@@ -337,11 +337,9 @@ def create_model_executor(
             tp_group=model_runner.mapping.attn.tp_group,
         )
 
-    if server_args.decode_monokernel:
-        backbone = getattr(model_runner.model, "model", None)
-        plan = getattr(backbone, "tp8_target", None)
-        if plan is not None:
-            sampling_backend.verify_broadcast = plan.broadcast_verify
+    bind_sampler = getattr(model_runner.model, "bind_sampling_backend", None)
+    if bind_sampler is not None:
+        bind_sampler(sampling_backend)
 
     return ModelExecutor(
         config=config,

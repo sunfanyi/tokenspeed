@@ -87,6 +87,7 @@ from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import (
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
+    Qwen4MonokernelMixin,
     enable_decode_monokernels,
 )
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
@@ -547,8 +548,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _decode_monokernel(self) -> bool:
         """Whether the layers are the monokernel classes
         (``--decode-monokernel``)."""
-        # The PPU plan uses the regular layers' PLE and cache views.
-        return self.config.decode_monokernel and not current_platform().is_ppu
+        return self.config.decode_monokernel
 
     def __init__(
         self,
@@ -579,7 +579,6 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         # The state that the monokernel layers share, set after loading by
         # enable_decode_monokernels. None with the regular layers.
         self.monokernel_state: MonokernelState | None = None
-        self.tp8_target = None
         self.qsa_indexers = tuple(
             layer.indexer
             for layer in self.layers
@@ -620,13 +619,6 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         input_deepstack_embeds: torch.Tensor | None = None,
     ):
         del pp_proxy_tensors
-        if (
-            self.tp8_target is not None
-            and self.tp8_target.can_verify(input_ids, ctx)
-            and input_deepstack_embeds is None
-            and input_embeds is None
-        ):
-            return self.tp8_target.forward(self, input_ids, positions, ctx)
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
@@ -996,19 +988,7 @@ class _Qwen4ExpAuxCaptureMixin:
         return super()._capture_indices(draft, layer_ids)
 
 
-def _enable_target_decode(module):
-    model = module.model
-    if model.config.decode_monokernel and current_platform().is_ppu:
-        from tokenspeed.runtime.models.qwen4_tp8 import TP8Target
-
-        model.tp8_target = TP8Target(
-            model, module._checkpoint_dir, online_fp8=module.online_fp8
-        )
-    else:
-        enable_decode_monokernels(model)
-
-
-class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
+class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, Qwen4MonokernelMixin, BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
 
     supports_packed_verify = False
@@ -1041,7 +1021,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
     def post_quant_warmup(self) -> None:
         self.model.prepare_prefill_weights()
         _warmup_qwen4_kernels(self.model)
-        _enable_target_decode(self)
+        enable_decode_monokernels(self.model)
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
@@ -1056,7 +1036,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
 
 
 class Qwen4ExpForConditionalGeneration(
-    _Qwen4ExpAuxCaptureMixin, Qwen3_5ForConditionalGeneration
+    _Qwen4ExpAuxCaptureMixin, Qwen4MonokernelMixin, Qwen3_5ForConditionalGeneration
 ):
     """Multimodal Qwen4-Exp entry class using the Qwen3.5 vision tower."""
 
@@ -1098,7 +1078,7 @@ class Qwen4ExpForConditionalGeneration(
     def post_quant_warmup(self) -> None:
         self.model.prepare_prefill_weights()
         _warmup_qwen4_kernels(self.model)
-        _enable_target_decode(self)
+        enable_decode_monokernels(self.model)
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):

@@ -372,12 +372,6 @@ def qwen4_moe_runtime_config(
     return config_class.from_dict(values)
 
 
-def validate_tp8_decode(config: Qwen4ExpTextConfig, args) -> None:
-    from tokenspeed.runtime.models.qwen4_tp8 import validate_decode
-
-    validate_decode(config, args)
-
-
 __all__ = [
     "Qwen4ExpConfig",
     "Qwen4ExpTextConfig",
@@ -385,5 +379,4 @@ __all__ = [
     "Qwen4MoeConfig",
     "Qwen4MoeTextConfig",
     "Qwen4MoeVisionConfig",
-    "validate_tp8_decode",
 ]
