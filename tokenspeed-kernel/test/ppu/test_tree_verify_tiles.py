@@ -23,10 +23,12 @@
 import pytest
 import torch
 from ops.test_attention_gdn import _make_decode_inputs, _tree_ancestors
+from tokenspeed_kernel.ops.attention.gdn import gdn_decode_mtp
 from tokenspeed_kernel.ops.attention.gdn.triton import (
     _gdn_tree_verify_chunked_kernel,
     _launch_gdn_tree_verify_chunked,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
@@ -119,3 +121,62 @@ def test_shared_draw_ppu_tree_value_tile(width, heads, linear):
             single["replay_payload"], expected_payload, rtol=0, atol=0
         )
     torch.testing.assert_close(saved, state, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("nodes", [8, 10, 16])
+@pytest.mark.parametrize("vheads", [4, 6])
+def test_bf16_tree_verify_preserves_rows_across_key_tiles(device, nodes, vheads):
+    """Splitting a warm large batch must preserve BF16 results and replay records."""
+    heads, dim = 2, 128
+    batch = 4 * (current_platform().sm_count // (4 * vheads) + 1)
+    rng = torch.Generator(device=device).manual_seed(31)
+
+    def rand(*shape):
+        return (torch.randn(*shape, device=device, generator=rng) * 0.125).bfloat16()
+
+    q, k = [rand(batch, nodes, heads, dim) for _ in range(2)]
+    v = rand(batch, nodes, vheads, dim)
+    a, b = [rand(batch, nodes, vheads) for _ in range(2)]
+    log_a, bias = [rand(vheads).float() for _ in range(2)]
+    # Leave a gap between pages and mask one request in the last split.
+    pool = rand(batch + 1, vheads + 1, dim, dim)[:, :vheads]
+    saved = pool.clone()
+    pages = torch.arange(batch, 0, -1, dtype=torch.int32, device=device)
+    pages[-1] = -1
+    masks = [1]
+    for i in range(1, nodes):
+        masks.append(masks[(i - 1) // 2] | (1 << i))
+    ancestors = torch.tensor([masks] * batch, dtype=torch.int64, device=device)
+
+    def run(rows):
+        bs = pages[rows].numel()
+        replay = q.new_empty(bs * nodes, (heads + vheads) * dim + 2 * vheads)
+        out = gdn_decode_mtp(
+            q[rows],
+            k[rows],
+            v[rows],
+            a=a[rows],
+            b=b[rows],
+            A_log=log_a,
+            dt_bias=bias,
+            initial_state=pool,
+            num_householder=1,
+            decay_lower_bound=None,
+            initial_state_indices=pages[rows],
+            tree_ancestors=ancestors[rows],
+            pending_replay=None,
+            replay_payload=replay,
+            solution="triton",
+        )
+        return out, replay
+
+    with kernel_warmup(enabled=True):
+        expected, records = run(slice(None))
+    with assert_no_triton_compile(_gdn_tree_verify_chunked_kernel):
+        actual, payload = run(slice(1))
+        pieces = [run(slice(i, i + 4)) for i in range(0, batch, 4)]
+    assert torch.equal(payload, records[:nodes])
+    assert torch.equal(actual, expected[:1])
+    assert torch.equal(torch.cat([out for out, _ in pieces]), expected)
+    assert torch.equal(torch.cat([data for _, data in pieces]), records)
+    assert torch.equal(pool, saved)
