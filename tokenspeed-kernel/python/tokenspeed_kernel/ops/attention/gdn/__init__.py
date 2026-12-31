@@ -30,6 +30,10 @@ from tokenspeed_kernel.ops.attention._signature import (
     attention_format_signature,
     mxfp8_attention_format_signature,
 )
+from tokenspeed_kernel.ops.attention.gdn._triton.gating import (
+    fused_gdn_gating,
+    fused_gdn_gating_kernel,
+)
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
@@ -80,6 +84,21 @@ class GdnCheckpointLayout(str, Enum):
     NONE = "none"
     FLA = "fla"
     FLASHINFER = "flashinfer"
+
+
+@dataclass(frozen=True)
+class GdnRawGates:
+    """Per-token decay and beta logits with the per-head decay parameters."""
+
+    a: torch.Tensor
+    b: torch.Tensor
+    A_log: torch.Tensor
+    dt_bias: torch.Tensor
+
+    def activate(self) -> tuple[torch.Tensor, torch.Tensor]:
+        beta = self.b.sigmoid()
+        g = fused_gdn_gating(self.A_log, self.a, self.dt_bias)
+        return g.unsqueeze(0), beta.unsqueeze(0)
 
 
 @dataclass(frozen=True)
@@ -285,8 +304,9 @@ def _chunk_prefill_traits(
     state_checkpoints: bool,
     num_householder: int,
     decay_lower_bound: float | None,
-) -> dict[str, int | bool]:
+) -> dict[str, int | bool | tuple[int, int]]:
     return {
+        "head_config": (num_v_heads, num_q_heads),
         "head_dim": head_dim,
         "value_head_dim": value_head_dim,
         "num_v_gte_num_q": num_v_heads >= num_q_heads,
@@ -469,6 +489,7 @@ def gdn_chunk_prefill_supports_state_pages(
         num_householder,
         decay_lower_bound,
     )
+    traits["host_raw_gates"] = True
     try:
         dense = select_kernel(
             "attention", "gdn_chunk_prefill", signature, traits=traits
@@ -489,14 +510,16 @@ def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
+    g: torch.Tensor | None = None,
+    beta: torch.Tensor | None = None,
     *,
     scale: float | None,
     initial_state: torch.Tensor | GdnPrefillStatePages,
     cu_seqlens: torch.Tensor,
     num_householder: int,
     decay_lower_bound: float | None,
+    raw_gates: GdnRawGates | None = None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
     qk_l2norm: bool = False,
     output_final_state: bool = True,
     output_h: bool = False,
@@ -528,6 +551,8 @@ def gdn_chunk_prefill(
             reusing a tensor rewritten in place.
         num_householder: Number of Householder delta updates per real token.
         decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
+        raw_gates: Raw model gates in place of the activated pair ``g`` and ``beta``.
+        cu_seqlens_cpu: Optional CPU mirror of the same bounds for host-planned scans.
         qk_l2norm: Whether the selected kernel should L2-normalize Q/K.
         output_final_state: Whether to return the final recurrent state.
         output_h: Whether to return intermediate recurrent checkpoints in the
@@ -543,6 +568,17 @@ def gdn_chunk_prefill(
         for indexed state), and optional backend-native recurrent checkpoints.
     """
     _validate_gdp_params(num_householder, decay_lower_bound)
+    if raw_gates is None:
+        if g is None or beta is None:
+            raise ValueError("GDN prefill requires both g and beta or raw_gates")
+    else:
+        if g is not None or beta is not None:
+            raise ValueError("raw_gates and activated GDN gates are mutually exclusive")
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "raw_gates require num_householder=1 and decay_lower_bound=None"
+            )
+        beta = raw_gates.b.unsqueeze(0)
     num_q_heads, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
         q, k, v, beta, num_householder
     )
@@ -561,6 +597,12 @@ def gdn_chunk_prefill(
         state_checkpoints is not None,
         num_householder,
         decay_lower_bound,
+    )
+    traits["host_raw_gates"] = (
+        cu_seqlens_cpu is not None
+        and q.numel() > 0
+        and raw_gates is not None
+        and raw_gates.a.dtype == raw_gates.b.dtype == q.dtype
     )
     features = None
     if isinstance(initial_state, GdnPrefillStatePages):
@@ -581,6 +623,15 @@ def gdn_chunk_prefill(
         override=override,
     )
 
+    if (
+        raw_gates is not None
+        and "raw_gates" in KernelRegistry.get().get_by_name(kernel.name).features
+    ):
+        gate_args = {"raw_gates": raw_gates, "cu_seqlens_cpu": cu_seqlens_cpu}
+    else:
+        if raw_gates is not None:
+            g, beta = raw_gates.activate()
+        gate_args = {"g": g, "beta": beta}
     shape_params = {
         "batch_size": cu_seqlens.shape[0] - 1,
         "total_tokens": q.shape[1] if q.dim() == 4 else q.shape[0],
@@ -609,8 +660,7 @@ def gdn_chunk_prefill(
             q=q,
             k=k,
             v=v,
-            g=g,
-            beta=beta,
+            **gate_args,
             scale=scale,
             initial_state=initial_state,
             cu_seqlens=cu_seqlens,
@@ -731,6 +781,16 @@ def gdn_decode_step(
         ),
         "strided_state": not initial_state.is_contiguous(),
     }
+    packed_qkv = None
+    if current_platform().is_ppu:
+        packed_qkv = sail.decode_view(
+            (q, k, v, a, b, A_log, dt_bias),
+            (initial_state, initial_state_indices, output_state_indices),
+            solution=solution,
+            override=override,
+        )
+        if packed_qkv is not None:
+            traits["packed_pla_abi"] = True
     if solution != "flashinfer":
         # Only the legacy FlashInfer solution retains its old padding contract.
         # Other named solutions must still accept the actual state dtype.
@@ -745,6 +805,9 @@ def gdn_decode_step(
         solution=solution,
         override=override,
     )
+    packed_args = (
+        {"packed_qkv": packed_qkv} if kernel.name == "sail_pla_gdn_decode_step" else {}
+    )
     with kernel_scope(
         "attention",
         "gdn_decode_step",
@@ -756,6 +819,7 @@ def gdn_decode_step(
         head_v_dim=value_head_dim,
     ):
         return kernel(
+            **packed_args,
             q=q,
             k=k,
             v=v,
@@ -1929,6 +1993,8 @@ def _gdn_decode_feature_kernel(
     probe = torch.empty(0, dtype=dtype, device="meta")
     signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = dict(traits)
+    if op == "gdn_decode_step" and current_platform().is_ppu:
+        traits.setdefault("packed_pla_abi", sail.supports_pla_decode(solution))
     output_only = op == "gdn_decode_mtp" and traits["output_only"]
     traits.setdefault(
         "padding_safe",
@@ -2619,7 +2685,7 @@ def gdn_replay_commit_supported(
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
-from tokenspeed_kernel.ops.attention.gdn import ppu  # noqa: E402
+from tokenspeed_kernel.ops.attention.gdn import ppu, sail  # noqa: E402
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 
@@ -2632,6 +2698,9 @@ __all__ = [
     "GDN_TREE_VERIFY_CHUNKED_MAX_NODES",
     "GdnCheckpointLayout",
     "GdnChunkPrefillResult",
+    "GdnRawGates",
+    "fused_gdn_gating",
+    "fused_gdn_gating_kernel",
     "GdnPrefillStatePages",
     "GDN_STATE_CHECKPOINT_GRANULARITY",
     "GdnChainVerifyForm",

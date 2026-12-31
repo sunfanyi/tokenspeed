@@ -316,7 +316,7 @@ def prepare_gdn_chunk_prefill(
 ) -> PreparedBenchmark:
     """Prepare one chunked GDN prefill of ``sequences`` equal-length prompts.
 
-    Inputs mirror the runtime's prefill scan: FP32 log gates, BF16 betas and
+    Inputs mirror the runtime's prefill scan: BF16 gate logits, per-head FP32 parameters and
     in-kernel Q/K L2 normalization. ``state_dtype`` explicitly selects float32
     or bfloat16 for the initial state, as the runtime reads it from its SSM
     pool. This case does not request intermediate state checkpoints.
@@ -327,16 +327,24 @@ def prepare_gdn_chunk_prefill(
     tokens_per_sequence = _positive(request.parameters, "tokens_per_sequence")
     state_dtype = _state_dtype(request)
     total = sequences * tokens_per_sequence
-    traits = {
-        "head_dim": profile.head_dim,
-        "value_head_dim": profile.value_head_dim,
-        "num_v_gte_num_q": profile.num_v_heads >= profile.num_q_heads,
-        "output_h": False,
-        "qk_l2norm": True,
-        "state_checkpoints": False,
-        "num_householder": 1,
-        "decay_lower_bound": False,
-    }
+    from tokenspeed_kernel.ops.attention.gdn import (
+        GdnRawGates,
+        _chunk_prefill_traits,
+        gdn_chunk_prefill,
+    )
+
+    traits = _chunk_prefill_traits(
+        profile.head_dim,
+        profile.value_head_dim,
+        profile.num_q_heads,
+        profile.num_v_heads,
+        output_h=False,
+        qk_l2norm=True,
+        state_checkpoints=False,
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    traits["host_raw_gates"] = True
     spec = _select_registration(request, platform, traits)
     generator = torch.Generator(device="cuda").manual_seed(request.seed)
 
@@ -346,33 +354,30 @@ def prepare_gdn_chunk_prefill(
     q = randn(1, total, profile.num_q_heads, profile.head_dim)
     k = randn(1, total, profile.num_q_heads, profile.head_dim)
     v = randn(1, total, profile.num_v_heads, profile.value_head_dim)
-    # Log-space forget gates are non-positive.
-    g = -torch.rand(
-        (1, total, profile.num_v_heads),
-        device="cuda",
-        dtype=torch.float32,
-        generator=generator,
+    gates = GdnRawGates(
+        randn(total, profile.num_v_heads),
+        randn(total, profile.num_v_heads),
+        randn(profile.num_v_heads, dtype=torch.float32),
+        randn(profile.num_v_heads, dtype=torch.float32),
     )
-    beta = randn(1, total, profile.num_v_heads).sigmoid()
     state = _state_pool(sequences, profile, state_dtype)
-    cu_seqlens = torch.arange(
-        0, total + 1, tokens_per_sequence, device="cuda", dtype=torch.int32
+    cu_seqlens_cpu = torch.arange(
+        0, total + 1, tokens_per_sequence, dtype=torch.int32, device="cpu"
     )
-
-    from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
+    cu_seqlens = cu_seqlens_cpu.to("cuda")
 
     def invoke() -> object:
         return gdn_chunk_prefill(
             q,
             k,
             v,
-            g,
-            beta,
+            raw_gates=gates,
             scale=profile.head_dim**-0.5,
             initial_state=state,
             cu_seqlens=cu_seqlens,
             num_householder=1,
             decay_lower_bound=None,
+            cu_seqlens_cpu=cu_seqlens_cpu,
             qk_l2norm=True,
             output_final_state=True,
             output_h=False,

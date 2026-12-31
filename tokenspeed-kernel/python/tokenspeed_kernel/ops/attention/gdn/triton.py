@@ -295,6 +295,7 @@ def _fused_gdn_decode_update_kernel(
     HAS_TREE: tl.constexpr,
     T_BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    completed_slots=None,
 ):
     """Dense-batch (no varlen) sigmoid-gating delta-rule / DeltaProduct decode/MTP update.
 
@@ -345,6 +346,9 @@ def _fused_gdn_decode_update_kernel(
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n = (i_nh // HV).to(tl.int64)
     i_hv = i_nh % HV
+    if completed_slots is not None:
+        if tl.load(completed_slots + i_n) >= 0:
+            return
     i_h = i_hv // (HV // H)
 
     o_k = i_k * BK + tl.arange(0, BK)
@@ -591,6 +595,8 @@ def _launch_fused_gdn_decode_update(
     per_token_output_state_indices: torch.Tensor | None,
     tree_ancestors: torch.Tensor | None,
     compile_only: bool,
+    out: torch.Tensor | None = None,
+    completed_slots: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Shared launcher for the ``gdn_decode_step`` (T=1) / ``gdn_decode_mtp``
     (T>1) Triton fallback kernels. q: [B, T, H, K]; k: [B, T, H, (n,) K];
@@ -623,7 +629,7 @@ def _launch_fused_gdn_decode_update(
                 f"shape {tuple(state.shape)} and strides {state.stride()}"
             )
 
-    o = q.new_empty(B, T, HV, V)
+    o = q.new_empty(B, T, HV, V) if out is None else out
 
     # Serial tree verify needs narrow V tiles for parallelism; chains keep BV=32.
     BK, BV = triton.next_power_of_2(K), min(
@@ -650,6 +656,7 @@ def _launch_fused_gdn_decode_update(
         v=v,
         b=b,
         o=o,
+        completed_slots=completed_slots,
         h0_source=initial_state,
         ht_dest=initial_state if output_state is None else output_state,
         h0_row_stride=initial_state.stride(0),

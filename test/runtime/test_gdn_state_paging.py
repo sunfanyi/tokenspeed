@@ -1104,11 +1104,7 @@ class TestGDNStatePagingGPUTest:
         agree to the oracle test's tolerance and the state to a mean bound,
         not bitwise.
         """
-        from tokenspeed_kernel.ops.attention.gdn.triton import (
-            triton_gdn_chunk_prefill,
-        )
-
-        import tokenspeed.runtime.layers.attention.backends.state.mamba as mamba
+        from tokenspeed_kernel.selection import kernel_override
 
         torch = self.torch
         h, d, total = self.H, self.D, 11
@@ -1172,7 +1168,9 @@ class TestGDNStatePagingGPUTest:
         for boundary in (7, 4, 10):
             with (
                 subtests.test(boundary=boundary),
-                patch.object(mamba, "gdn_chunk_prefill", triton_gdn_chunk_prefill),
+                kernel_override(
+                    "attention", "gdn_chunk_prefill", "triton_gdn_chunk_prefill"
+                ),
             ):
                 slabs = []
                 backends = []
