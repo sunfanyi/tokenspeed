@@ -1064,11 +1064,8 @@ def test_fp8_qsa_index_rejects_incompatible_modes(
 def test_shared_plane_qsa_compression_and_recent_write(graph, fp8, monkeypatch):
     from tokenspeed_kernel.platform import current_platform
 
-    if (
-        fp8
-        and not current_platform().is_ppu
-        and (torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 9)
-    ):
+    platform = current_platform()
+    if fp8 and not (platform.is_hopper_plus or platform.is_ppu):
         pytest.skip("E4M3 scoring requires SM90+ or PPU")
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(int(fp8)))
     from tokenspeed_kernel.ops.attention.qsa.triton import (
@@ -1174,8 +1171,9 @@ def test_shared_plane_qsa_compression_and_recent_write(graph, fp8, monkeypatch):
         capture.replay()
     # The same kernel writing a dense output isolates layout addressing from
     # PyTorch/Triton RMSNorm differences at BF16 rounding boundaries.
-    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
-    expected = torch.empty((2, 64, 1, 128), device="cuda", dtype=dtype)
+    # PPU rounds directly to FP8, without the intermediate BF16 cast.
+    reference_dtype = torch.float8_e4m3fn if fp8 and platform.is_ppu else keys.dtype
+    expected = torch.empty((2, 64, 1, 128), device="cuda", dtype=reference_dtype)
     qwen4_exp_qsa_compress_and_store(
         keys,
         logical,
@@ -1199,12 +1197,13 @@ def test_shared_plane_qsa_compression_and_recent_write(graph, fp8, monkeypatch):
         compressed_id = qsa_compressed_field(layer)
         block = raw_tables[QWEN4_EXP_QSA_CACHE_GROUP].item()
         offset = arena.plan.field_page_byte_offset(compressed_id, block)
+        dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
         assert arena.field(compressed_id).dtype == dtype
         size = 128 if fp8 else 256
         assert arena.plan.field(compressed_id).payload_bytes == 64 * size
         actual = arena.buffer[offset : offset + size].view(dtype).view(1, 128)
         torch.testing.assert_close(
-            actual.float(), expected[1, 0].float(), atol=0, rtol=0
+            actual.float(), expected[1, 0].to(dtype).float(), atol=0, rtol=0
         )
         recent_block = raw_tables[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].item()
         torch.testing.assert_close(
