@@ -2849,10 +2849,10 @@ The CPU permutation tables are `span_to_gather_cpu` and `gather_to_span_cpu`;
 their target-device copies are `span_to_gather` and `gather_to_span`.
 
 Qwen4 QSA uses the same zigzag plan for aggregated prefill with
-replicated KV. Each rank projects its own rows. The model gathers QKV and
-index QK in request order for the existing cache writes, then selects local
-queries for top-k and sparse attention. Even a rank with no queries writes
-the full history.
+replicated KV. Each rank keeps its attention queries local and gathers raw
+K/V in request order. The prologue writes the full span, even on a rank
+with no queries. It uses the local rows' original positions for query RoPE.
+The indexer gathers index QK and selects local queries before top-k.
 
 PLE processes the complete span so that convolution taps and checkpoints
 follow request order. GDN scans the span by head and reduce-scatters the

@@ -481,16 +481,8 @@ class Qwen4ExpAttentionDecoderLayer(
                         raw_q, token_k, positions, ctx
                     )
             q, k, v, gate = self._project_qkv(hidden_states)
-            if plan is not None:
-                q, k, v = gather_query_rows(
-                    torch.cat((q.flatten(1), k, v), dim=-1), plan, key_rows.group
-                ).split((self.q_size, self.kv_size, self.kv_size), dim=-1)
-            if overlap or plan is not None:
-                # Prologue remains the sole owner of head transforms and KV
-                # writes. Core attention below consumes its prepared query.
-                q = self.attn.prologue(q, k, v, positions, ctx).q
-                if plan is not None:
-                    q = q.index_select(0, plan.local_row_ids)
+            if overlap or key_rows is not None:
+                q = self.attn.prologue(q, k, v, positions, ctx, key_rows=key_rows).q
                 k = v = None
             if not overlap:
                 selected_slots = (

@@ -2128,28 +2128,11 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
     assert kwargs["k_scale"] == unit and kwargs["v_scale"] == unit
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("query_width", [None, 1, 4])
-@pytest.mark.parametrize("fp8_query", [False, True], ids=["bf16", "fp8"])
-def test_qsa_passes_logical_selection_to_kernel(
-    query_width: int | None, fp8_query: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _qsa_cuda_backend(cache_dtype: torch.dtype, spec_tokens: int):
     from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
-
-    from tokenspeed_kernel.numerics.torch.attention.qsa import (
-        torch_qsa_fp8_single_tile,
-        torch_qsa_selected_attention,
-    )
-    from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
-    from tokenspeed_kernel.platform import ArchVersion, current_platform
-    from tokenspeed_kernel.selection import kernel_override
 
     from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 
-    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
-        pytest.skip("PrimTS QSA requires SM100 or SM103")
-    cache_dtype = torch.float8_e4m3fn if fp8_query else torch.bfloat16
-    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY", "1" if fp8_query else "0")
     plan = make_mha_memory_plan(
         size=512,
         prefix_granularity=64,
@@ -2176,7 +2159,7 @@ def test_qsa_passes_logical_selection_to_kernel(
         attn_tp_size=1,
     )
     config = replace(
-        _qsa_config(kernel_page_size=64, max_bs=2, spec=query_width or 4),
+        _qsa_config(kernel_page_size=64, max_bs=2, spec=spec_tokens),
         device="cuda",
         kv_cache_dtype=cache_dtype,
         context_len=512,
@@ -2188,6 +2171,108 @@ def test_qsa_passes_logical_selection_to_kernel(
     root = Qwen4ExpBackend(config, router, None, None)
     root.set_cache_pool(pool)
     root.init_cuda_graph_state(2)
+    return root, router, pool, plan
+
+
+@_requires_cuda
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("rows,rank", [(17, 0), (6, 6)], ids=["zigzag", "empty"])
+def test_qsa_sharded_prologue_matches_full_span(monkeypatch, cache_dtype, rows, rank):
+    from tokenspeed_kernel.ops.attention.prologue import HeadNorm
+
+    from tokenspeed.runtime.layers.paged_attention import QueryShardGather
+    from tokenspeed.runtime.layers.rotary_embedding import MRotaryEmbedding
+
+    root, router, pool, _ = _qsa_cuda_backend(cache_dtype, 1)
+    table = torch.tensor([[1]], device="cuda", dtype=torch.int32)
+    _qsa_extend_round(router, {FULL_ATTENTION: table}, [rows], query_lengths=[rows])
+    ctx = ForwardContext(
+        attn_backend=root,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=1,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.EXTEND,
+    )
+    plan = QueryShardPlan.from_forward(
+        total_tokens=rows, input_lengths=[rows], size=8, rank=rank, device="cuda"
+    )
+    shard = QueryShardGather(plan, tuple(range(plan.size)))
+    ids = plan.local_row_ids
+    torch.manual_seed(91)
+    with torch.device("cuda"):
+        positions = torch.arange(3 * rows).view(3, rows)
+        q_gate = torch.randn(rows, 8, 2, 256, dtype=torch.bfloat16)
+        kv = torch.randn(rows, 512, dtype=torch.bfloat16)
+        qw, kw = torch.randn(2, 256, dtype=torch.bfloat16).unbind()
+        layer = PagedAttention(
+            8,
+            256,
+            1 / 16,
+            1,
+            0,
+            rotary_emb=MRotaryEmbedding(
+                256, 64, 128, 10000, True, torch.float32, [11, 11, 10], False
+            ),
+            qk_norm=HeadNorm(
+                qw, kw, 1.0, 1e-6, round_before_rope=False, batch_invariant=False
+            ),
+        )
+    layer.bind_cache_group(FULL_ATTENTION)
+    cache = [plane.view(torch.uint8) for plane in pool.get_kv_buffer(0)]
+    for plane in cache:
+        plane.zero_()
+    q = layer.prologue(
+        q_gate.clone()[:, :, 0], *kv.clone().chunk(2, dim=-1), positions, ctx
+    ).q
+    expected_q = q.view(torch.uint8).index_select(0, ids)
+    expected_kv = [plane.clone() for plane in cache]
+    for plane in cache:
+        plane.zero_()
+
+    def gather(local, plan, group):
+        assert torch.equal(local, kv.index_select(0, ids))
+        return kv
+
+    monkeypatch.setattr(
+        "tokenspeed.runtime.layers.paged_attention.gather_query_rows", gather
+    )
+    actual = layer.prologue(
+        q_gate.index_select(0, ids)[:, :, 0],
+        *kv.index_select(0, ids).chunk(2, dim=-1),
+        positions,
+        replace(ctx, query_shard=plan),
+        key_rows=shard,
+    )
+    assert torch.equal(actual.q.view(torch.uint8), expected_q)
+    for plane, expected in zip(cache, expected_kv, strict=True):
+        assert torch.equal(plane, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("query_width", [None, 1, 4])
+@pytest.mark.parametrize("fp8_query", [False, True], ids=["bf16", "fp8"])
+def test_qsa_passes_logical_selection_to_kernel(
+    query_width: int | None, fp8_query: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test.runtime.cache_pool_test_utils import make_pool
+
+    from tokenspeed_kernel.numerics.torch.attention.qsa import (
+        torch_qsa_fp8_single_tile,
+        torch_qsa_selected_attention,
+    )
+    from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+    from tokenspeed_kernel.selection import kernel_override
+
+    from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
+
+    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
+        pytest.skip("PrimTS QSA requires SM100 or SM103")
+    cache_dtype = torch.float8_e4m3fn if fp8_query else torch.bfloat16
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY", "1" if fp8_query else "0")
+    root, router, pool, plan = _qsa_cuda_backend(cache_dtype, query_width or 4)
     backend = router.leaves[FULL_ATTENTION]
     lengths = (3, 2) if query_width is None else (query_width, query_width)
     rows = sum(lengths)
@@ -4602,7 +4687,7 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         ctx.attn_backend.sparse_topk.qsa_selection = QSASelection(slots, slots, 4)
         return slots
 
-    def prologue(q, k, v, positions, ctx):
+    def prologue(q, k, v, positions, ctx, *, key_rows=None):
         cache.copy_((k + v).reshape_as(cache))
         return GQAPrologueOutput(q=q * 2, k=None, v=None)
 

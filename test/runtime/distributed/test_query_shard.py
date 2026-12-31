@@ -681,7 +681,7 @@ def test_gather_query_rows_restores_chronological_payloads(monkeypatch, lengths,
         torch.testing.assert_close(actual, span, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("lengths", [[], [1], [4, 1, 5]])
+@pytest.mark.parametrize("lengths", [[], [1], [8], [3, 1], [4, 1, 5]])
 def test_reduce_query_rows_returns_owned_projections(monkeypatch, lengths):
     group = tuple(range(4))
     total = sum(lengths)
@@ -689,11 +689,15 @@ def test_reduce_query_rows_returns_owned_projections(monkeypatch, lengths):
     owners = _zigzag_rows(lengths, len(group))
     participants = []
 
-    def reduce_scatter(rows, peers, counts):
+    def reduce_scatter(rows, peers, counts=None):
         # Each peer contributes the same projection, even on an empty owner.
         participants.append(plan.rank)
+        if counts is None:
+            return rows.chunk(len(peers))[plan.rank] * len(peers)
+        assert min(counts) != max(counts)
         return rows.split(counts)[plan.rank] * len(peers)
 
+    monkeypatch.setattr(comm_manager, "reduce_scatter", reduce_scatter)
     monkeypatch.setattr(comm_manager, "token_reduce_scatter", reduce_scatter)
     for plan in _plans(total, lengths, len(group)):
         actual = comm_manager.reduce_query_rows(partial, plan, group)

@@ -27,6 +27,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce,
     all_to_all_transpose,
     quantized_allreduce_selected,
+    reduce_scatter,
     token_all_gather,
     token_all_gather_rows,
     token_reduce_scatter,
@@ -68,6 +69,9 @@ def reduce_query_rows(
     if not plan.total_rows:
         return partial
     ordered = plan.to_gather_order(partial)
+    # Equal shards already have the dense layout required by reduce-scatter.
+    if min(plan.row_counts) == max(plan.row_counts):
+        return reduce_scatter(ordered, group)
     return token_reduce_scatter(ordered, group, list(plan.row_counts))
 
 
