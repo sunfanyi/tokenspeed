@@ -48,8 +48,6 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
-from tokenspeed_kernel.ops.sampling import vocab_shard_chain_supports
-from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.sonic_sampler.core.flags import Indicator
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.base import (
     MAX_K,
@@ -735,10 +733,6 @@ def _draw(
         whole=True,
         u_ptr=steps,
         count_weights=count_weights,
-        fold_shards=steps is not None
-        and not exact
-        and shard is not None
-        and current_platform().is_ppu,
         num_warps=config.second_warps,
     )
     return tokens
@@ -1028,9 +1022,6 @@ def verify(
         )
         if local:
             merged["m_ptr"] = candidate_drafts
-            merged["sorted_shards"] = vocab_shard_chain_supports(
-                logits, batch_size, timesteps, merged["ranks"]
-            )
         cumulative_unpack_kernel[(rows,)](
             scratchpad,
             state.indicators,

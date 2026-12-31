@@ -34,41 +34,6 @@ pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="PPU chain
 
 
 @pytest.mark.parametrize("width", [4, 6])
-def test_step_counter_from_lengths(width):
-    # Compare every field, including Gumbel argmax IDs and softmax partials.
-    torch.manual_seed(904)
-    lengths = torch.tensor([0, 61821, 50001], device="cuda", dtype=torch.int32)
-    slots = torch.tensor([1], device="cuda", dtype=torch.int64)
-    seed = torch.tensor([0, 42, 91], device="cuda", dtype=torch.int64)
-    temp = torch.tensor([1.0, 1.0, 0.71], device="cuda")
-    logits = torch.randn((1, 31040), device="cuda", dtype=torch.bfloat16)
-    logits[0, 391] = -torch.inf
-    outs = torch.empty(2, 1, 128, device="cuda")
-    for step in range(width - 1):
-        slots.fill_(1 + step % 2)
-        lengths.add_(31)
-        bias = DRAFT_SAMPLE_OFFSET_SALT + step
-        for rank in range(8):
-            args = (logits, 31040 * rank, slots, temp, seed)
-            vocab_shard_draft_stats(
-                *args,
-                lengths.long() * width + bias,
-                outs[0],
-                logit_scale=None,
-                softcap=None,
-            )
-            vocab_shard_draft_stats(
-                *args,
-                lengths,
-                outs[1],
-                logit_scale=None,
-                softcap=None,
-                batch_offset=(width, bias),
-            )
-            torch.testing.assert_close(outs[0], outs[1], rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("width", [4, 6])
 def test_chain_shard_rejection(width):
     # Simulate all ranks on one accelerator. Include cross-shard ties and
     # a distribution with guaranteed accepted prefixes and rejected tails.
@@ -184,6 +149,7 @@ def test_chain_shard_rejection(width):
             if step <= cut:
                 scores[0, ids[step] + int(step == cut)] = 48.0
             chunks = scores.split(cols, dim=-1)
+            draft_offsets = lengths.long() * width + DRAFT_SAMPLE_OFFSET_SALT + step
             for r in range(8):
                 vocab_shard_draft_stats(
                     chunks[r],
@@ -191,11 +157,10 @@ def test_chain_shard_rejection(width):
                     slots,
                     state.temperature,
                     state.seeds,
-                    lengths,
+                    draft_offsets,
                     stats[r],
                     logit_scale=None,
                     softcap=None,
-                    batch_offset=(width, DRAFT_SAMPLE_OFFSET_SALT + step),
                 )
             for r in range(8):
                 vocab_shard_draft_record(

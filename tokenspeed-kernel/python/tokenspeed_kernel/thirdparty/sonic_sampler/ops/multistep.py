@@ -41,7 +41,6 @@ from tokenspeed_kernel.thirdparty.sonic_sampler.ops.shard import (
     merged_candidates,
     merged_candidates_with_drafts,
     merged_first,
-    merged_sorted_bf16,
     merged_whole,
 )
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.singular import greedy_maximum
@@ -165,7 +164,6 @@ def cumulative_unpack_kernel(
     # Draft Probabilities the Pairs Carry as a Third Block (with ``cand_ptr``).
     m_ptr=None,  # Candidate Draft Probabilities -> [ B • (γ + 1), M ].
     whole: tl.constexpr = False,  # Whole-Vocabulary Rows Flag (``whole_block``).
-    sorted_shards: tl.constexpr = False,
 ) -> None:
 
     # Extract the batch id from program id and load the indicator.
@@ -285,13 +283,7 @@ def cumulative_unpack_kernel(
 
             # Load, reduce, and unpack top-k stochastic subset.
 
-            if sorted_shards:
-                values, winners = merged_sorted_bf16(
-                    cand_ptr, row_id, ranks, stride_mr, stride_mb, enable_pdl, max_k
-                )
-                indices = tl.load(winners + max_k).to(tl.int32)
-                proposals = tl.load(winners + 2 * max_k)
-            elif m_ptr is not None:
+            if m_ptr is not None:
 
                 values, indices, proposals = merged_candidates_with_drafts(
                     cand_ptr,

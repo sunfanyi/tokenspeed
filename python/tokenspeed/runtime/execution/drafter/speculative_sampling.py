@@ -61,7 +61,6 @@ from tokenspeed_kernel.ops.sampling import (
     VocabShardDraftInputs,
     draft_sample_and_record,
     draft_sample_workspace,
-    vocab_shard_chain_supports,
     vocab_shard_draft_record,
     vocab_shard_draft_stats,
     vocab_shard_draft_stats_width,
@@ -412,28 +411,17 @@ class DraftProposalSampler:
         bs = logits.shape[0]
         slots = self._req_pool_indices_buf[:bs]
         stats = self._shard_stats[:bs]
-        offsets = self._offsets_pool
-        batch_offset = None
-        if self._round_offsets is None and vocab_shard_chain_supports(
-            logits, bs, self._spec_num_tokens, self._shard_ranks
-        ):
-            # Derive the active slot's counter in the shard reduction. Explicit
-            # round offsets still need the per-request write indices.
-            offsets = self._valid_cache_lengths
-            batch_offset = (self._spec_num_tokens, DRAFT_SAMPLE_OFFSET_SALT + step)
-        else:
-            self._refresh_offsets(step, bs)
+        self._refresh_offsets(step, bs)
         vocab_shard_draft_stats(
             logits,
             shard.vocab_start,
             slots,
             self._pools.temperature,
             self._pools.seed,
-            offsets,
+            self._offsets_pool,
             stats,
             logit_scale=shard.logit_scale,
             softcap=shard.softcap,
-            batch_offset=batch_offset,
         )
         landing = self._shard_landing[: shard.tp_size * stats.numel()]
         gathered = gather_topk_pairs(

@@ -22,6 +22,7 @@
 
 import pytest
 import torch
+import torch.distributed as dist
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not torch.cuda.get_device_name().startswith("ZW"),
@@ -187,12 +188,36 @@ def test_single_draft_pv_tail():
     torch.testing.assert_close(t.gated[0], expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("k", [20, 40])
-def test_chain_draft_packet(k):
-    """Exercise both packet formats for the last draft of a 5/1/6 chain."""
+def _proposal_inputs(device, k, spec_n):
+    from tokenspeed_kernel.ops.sampling import VocabShardDraftInputs
+
+    def full(shape, value=0, dtype=torch.float32):
+        return torch.full(shape, value, device=device, dtype=dtype)
+
+    return VocabShardDraftInputs(
+        slots=full((1,), 1, torch.int64),
+        writes=full((1,), 2, torch.int64),
+        temperature=full((3,), 0.8),
+        top_k=full((3,), k, torch.int32),
+        top_p=full((3,), 0.95),
+        seed=full((3,), 49, torch.int64),
+        frontier=full((3,), 50001, torch.int32),
+        offsets=full((3,), 0, torch.int64),
+        stats=full((1, 128), float("nan")),
+        landing=full((8, 128)),
+        draft_probs=full((3, spec_n - 1, 31040), -1),
+        out=full((1,), 0, torch.int32),
+        sentinel=3.0,
+        spec_num_tokens=spec_n,
+        ranks=8,
+    )
+
+
+@pytest.mark.parametrize(("k", "spec_n"), [(20, 6), (40, 4), (40, 6)])
+def test_chain_draft_packet(k, spec_n):
+    """Check the last draft's top-k packet or full-support sampling counter."""
     from tokenspeed_kernel.ops.model.qwen4_exp.monokernel.ppu_proposal import (
-        _local_or_stats,
-        _pick_or_offset,
+        prepare_candidates,
     )
     from tokenspeed_kernel.ops.sampling import vocab_shard_draft_stats
     from tokenspeed_kernel.ops.sampling.triton import DRAFT_SAMPLE_OFFSET_SALT
@@ -202,20 +227,9 @@ def test_chain_draft_packet(k):
     ids = cols - 1 - 970 * torch.arange(32, device="cuda")
     values = torch.arange(32, 0, -1, device="cuda") / 16
     logits[0, ids] = values.bfloat16()
-    slots = ids.new_tensor([1])
-    top_k = slots.new_tensor([1, k], dtype=torch.int32)
-    lengths = top_k.new_tensor([0, 50001])
-    temp = values.new_tensor([1.0, 0.75])
-    seed = slots.new_tensor([0, 42])
-    offsets = torch.zeros_like(seed)
-    picks = values.new_empty((1, 1024))
-    packet = values.new_full((1, 128), float("nan"))
-    args = logits, picks, slots, top_k
-    _pick_or_offset[(1, 16)](
-        *args, lengths, offsets, first, 4, 6, DRAFT_SAMPLE_OFFSET_SALT, num_warps=4
-    )
-    _local_or_stats[(1, 16)](*args, temp, seed, offsets, packet, first, num_warps=8)
-
+    step = spec_n - 2
+    inputs = _proposal_inputs(logits.device, k, spec_n)
+    packet = prepare_candidates(logits, first, inputs, step)
     expected = torch.zeros_like(packet)
     if k <= 32:
         # K and top-p truncation happen only after the TP gather.
@@ -224,14 +238,14 @@ def test_chain_draft_packet(k):
         torch.testing.assert_close(packet, expected, atol=0, rtol=0)
     else:
         # Larger K uses full-support statistics with a precomputed offset.
-        counters = lengths.long() * 6 + DRAFT_SAMPLE_OFFSET_SALT + 4
-        torch.testing.assert_close(offsets[1], counters[1], atol=0, rtol=0)
+        counters = inputs.frontier.long() * spec_n + DRAFT_SAMPLE_OFFSET_SALT + step
+        torch.testing.assert_close(inputs.offsets[1], counters[1], atol=0, rtol=0)
         vocab_shard_draft_stats(
             logits,
             first,
-            slots,
-            temp,
-            seed,
+            inputs.slots,
+            inputs.temperature,
+            inputs.seed,
             counters,
             expected,
             logit_scale=None,
@@ -243,3 +257,50 @@ def test_chain_draft_packet(k):
         torch.testing.assert_close(got[:, 1], ref[:, 1], atol=0, rtol=1e-6)
         torch.testing.assert_close(got[:, 0], ref[:, 0], atol=0, rtol=0)
         torch.testing.assert_close(got[:, 2:], ref[:, 2:], atol=0, rtol=0)
+
+
+def test_flash_next_proposal_exchange(qwen_tp8_device):
+    """Compare IPC replay with an actual all-gather, including the recorded q."""
+    from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import ppu_proposal, tp8
+
+    device = qwen_tp8_device
+    rank = device.index
+    run = tp8.for_hidden_size(2560).TP8Decode(dist.group.WORLD, device)
+    first = rank * 31040
+
+    inputs = _proposal_inputs(device, k=20, spec_n=6)
+    x = torch.full((1, 31040), -10, dtype=torch.bfloat16, device=device)
+    # Cross-shard ties and a state-write slot different from the slot being read.
+    x[0, :5] = 2
+
+    def exchange():
+        return ppu_proposal.exchange_candidates(
+            x, first, inputs, 2, run.peers, rank, run.sample_epoch
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        exchange()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            exchange()
+        for k in (20, 1, 33, 32, 0):
+            inputs.top_k[1] = k
+            inputs.frontier[1].add_(1)
+            packet = ppu_proposal.prepare_candidates(x, first, inputs, 2)
+            dist.all_gather_into_tensor(inputs.landing, packet)
+            expected = ppu_proposal.finish_candidates(
+                x, first, inputs, 2, inputs.landing.view(8, 1, 128)
+            ).clone()
+            expected_q = inputs.draft_probs[2, 2].clone()
+            inputs.draft_probs[2, 2].fill_(-1)
+            inputs.out.fill_(-1)
+            graph.replay()
+            torch.testing.assert_close(inputs.out, expected, atol=0, rtol=0)
+            torch.testing.assert_close(
+                inputs.draft_probs[2, 2], expected_q, atol=0, rtol=0
+            )
+            assert torch.all(inputs.draft_probs[1, 2] == -1)
+    torch.cuda.synchronize()
+    dist.barrier()

@@ -64,14 +64,7 @@ def _head_logits(x, logit_scale, softcap, SCALE: tl.constexpr, SOFTCAP: tl.const
 
 
 @triton.jit(
-    do_not_specialize=[
-        "n_cols",
-        "vocab_start",
-        "logit_scale",
-        "softcap",
-        "stride_l",
-        "offset_bias",
-    ]
+    do_not_specialize=["n_cols", "vocab_start", "logit_scale", "softcap", "stride_l"]
 )
 def _vocab_shard_draft_stats_kernel(
     logits_ptr,
@@ -86,8 +79,6 @@ def _vocab_shard_draft_stats_kernel(
     vocab_start,
     logit_scale,
     softcap,
-    offset_bias,
-    OFFSET_SCALE: tl.constexpr,
     FIELDS: tl.constexpr,
     BLOCK: tl.constexpr,
     SCALE: tl.constexpr,
@@ -104,10 +95,6 @@ def _vocab_shard_draft_stats_kernel(
     temperature = tl.maximum(tl.load(temperature_ptr + slot).to(tl.float32), 1.0e-20)
     seed = tl.load(seed_ptr + slot).to(tl.int64)
     offset = tl.load(offsets_ptr + slot).to(tl.int64)
-    if OFFSET_SCALE:
-        # Batch-stream drafts can derive the Philox counter from the
-        # slot's length here instead of materializing every slot per step.
-        offset = offset * OFFSET_SCALE + offset_bias
     tokens = vocab_start + local
 
     # A NaN or +inf of logits / T leaves the row without a finite softmax.
@@ -265,7 +252,6 @@ def triton_vocab_shard_draft_stats(
     *,
     logit_scale: float | None,
     softcap: float | None,
-    batch_offset: tuple[int, int] | None = None,
 ) -> None:
     """Reduce each block of one rank's shard logits to the partials ``vocab_shard_draft_record`` combines.
 
@@ -276,10 +262,7 @@ def triton_vocab_shard_draft_stats(
         slots: ``[>= M]`` int32 or int64 pool slot of each row.
         temperature_pool: ``[P]`` temperature by slot (floored at 1e-20).
         seed_pool: ``[P]`` int64 Philox seed by slot.
-        offsets_pool: ``[P]`` int64 Philox offsets, or int32/int64 valid
-            lengths by slot when batch_offset is supplied.
-        batch_offset: Optional (chain width, salted step) for the batch
-            stream, computing each offset as length * width + salted step.
+        offsets_pool: ``[P]`` int64 Philox offset by slot.
         out: ``[>= M, >= vocab_shard_draft_stats_width(N)]`` fp32, unit column
             stride: per block of ``VOCAB_SHARD_DRAFT_BLOCK`` columns,
             ``VOCAB_SHARD_DRAFT_FIELDS`` partials.
@@ -302,16 +285,8 @@ def triton_vocab_shard_draft_stats(
             f"got {tuple(out.shape)}"
         )
     _check_rows("slots", slots, rows, (torch.int32, torch.int64))
-    if seed_pool.dtype != torch.int64:
-        raise ValueError("seed_pool must be int64")
-    if batch_offset is None:
-        if offsets_pool.dtype != torch.int64:
-            raise ValueError("offsets_pool must be int64")
-        offset_scale, offset_bias = 0, 0
-    else:
-        offset_scale, offset_bias = batch_offset
-        if offset_scale <= 0 or offsets_pool.dtype not in (torch.int32, torch.int64):
-            raise ValueError("Expected a positive chain width and integer lengths")
+    if seed_pool.dtype != torch.int64 or offsets_pool.dtype != torch.int64:
+        raise ValueError("seed_pool and offsets_pool must be int64")
     if rows == 0:
         return
     _vocab_shard_draft_stats_kernel[(rows, blocks)](
@@ -327,8 +302,6 @@ def triton_vocab_shard_draft_stats(
         int(vocab_start),
         1.0 if logit_scale is None else float(logit_scale),
         1.0 if softcap is None else float(softcap),
-        offset_bias,
-        OFFSET_SCALE=offset_scale,
         FIELDS=VOCAB_SHARD_DRAFT_FIELDS,
         BLOCK=VOCAB_SHARD_DRAFT_BLOCK,
         SCALE=logit_scale is not None,

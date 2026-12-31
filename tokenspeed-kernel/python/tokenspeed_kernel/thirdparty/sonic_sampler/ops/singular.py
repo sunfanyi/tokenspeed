@@ -40,7 +40,6 @@ from tokenspeed_kernel.thirdparty.sonic_sampler.ops.prologue import (
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.shard import (
     merged_candidates,
     merged_first,
-    merged_sorted_bf16,
     merged_whole,
 )
 from tokenspeed_kernel.thirdparty.sonic_sampler.ops.topk.unpack import unpack_top_k
@@ -248,7 +247,6 @@ def cumulative_selection_kernel(
     whole: tl.constexpr = False,  # Whole-Vocabulary Rows Flag (``whole_block``).
     u_ptr=None,  # Draw Steps -> [ B ] int32, each row's noise step (else 0).
     count_weights=None,  # [B] int32: 0 for a discarded sample, 1 for an emitted token.
-    fold_shards: tl.constexpr = False,  # PPU BF16 tree, per-rank sorted lists.
 ) -> None:
 
     # Extract the batch id from program id and load the indicator.
@@ -356,22 +354,9 @@ def cumulative_selection_kernel(
 
         if cand_ptr is not None:
 
-            if fold_shards and 1 < ranks and ranks * max_k <= 65536:
-                values, winners = merged_sorted_bf16(
-                    cand_ptr, row_id, ranks, stride_mr, stride_mb, enable_pdl, max_k
-                )
-                indices = tl.load(winners + max_k).to(tl.int32)
-            else:
-                values, indices = merged_candidates(
-                    cand_ptr,
-                    row_id,
-                    ranks,
-                    stride_mr,
-                    stride_mb,
-                    exact,
-                    enable_pdl,
-                    max_k,
-                )
+            values, indices = merged_candidates(
+                cand_ptr, row_id, ranks, stride_mr, stride_mb, exact, enable_pdl, max_k
+            )
 
         else:
 

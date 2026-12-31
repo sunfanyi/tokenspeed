@@ -570,13 +570,9 @@ multistep bitpack/unpack, TP candidate sharding, and verification resolve
 
 ## PPU sharded chain proposals
 
-For one request with a four- or six-token window and eight BF16 vocabulary
-shards of 31,040 columns, Sonic merges the ranks' sorted candidate lists.
-It uses the winning entries to gather both token IDs and draft probabilities.
-Batch-stream proposals derive each Philox offset from the slot's valid length,
-the window width, and the salted draft step. Per-request streams keep their
-explicit offsets. The sampler owns the write slots and records each draft
-token once, including when the fused proposal already wrote its distribution.
+Flash Next TP8 can exchange draft candidates directly between ranks.
+The sampler owns the write slots and records each draft token once,
+including when the fused proposal already wrote its distribution.
 
 ## PPU tree proposals
 
