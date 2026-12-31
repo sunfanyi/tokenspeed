@@ -299,6 +299,10 @@ the prepared state matching `logits.dtype`, with the portable packed-key
 all-reduce prepared as the fallback for any other dtype. They never construct,
 rendezvous or allocate communication state.
 
+The fused argmax reserves a fixed number of exchange slots. When a batch
+exceeds that capacity, the head gathers the full vocabulary. The packed-key
+all-reduce uses one key per row and has no such limit.
+
 Before KV sizing, a gate-independent pass prepares only the vocabulary-to-request
 exchange for shared attention-DP heads, sized by the per-rank decode token capacity.
 The later sampling-wired pass reuses it and resolves argmax state, avoiding
