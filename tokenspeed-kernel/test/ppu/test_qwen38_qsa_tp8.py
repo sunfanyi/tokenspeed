@@ -29,7 +29,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("mode", ["chain", "chain_catchup", "single"])
+@pytest.mark.parametrize(
+    "mode", ["verify", "lane", "catchup", "chain", "chain_catchup", "single"]
+)
 def test_qwen38_qsa(mode):
     from tokenspeed_kernel_ppu._triton import gl, gluon
     from tokenspeed_kernel_ppu.ops.monokernel.layer import FlashNext, PagedCache
@@ -40,13 +42,14 @@ def test_qwen38_qsa(mode):
     @gluon.jit
     def run(c, w, cache, t, selected, ROWS: gl.constexpr, DRAFT: gl.constexpr):
         first = gl.load(selected)
-        live: gl.constexpr = 1 if DRAFT else ROWS
+        live: gl.constexpr = 1 if DRAFT and cache.tree is None else ROWS
         base = gl.load(cache.seq_lens) - first - live
         attention(c, w, cache, t, base, first, ROWS, DRAFT)
 
-    draft = mode != "chain"
-    rows = 1 if mode == "single" else 4
-    live = 1 if draft else rows
+    tree = mode in ("verify", "lane")
+    draft = mode not in ("verify", "chain")
+    rows = 16 if mode in ("verify", "catchup") else (1 if mode == "single" else 4)
+    live = 1 if draft and not tree else rows
     device = torch.device("cuda", torch.cuda.current_device())
     rng = torch.Generator(device=device).manual_seed(378)
     capacity = 4608
@@ -94,6 +97,15 @@ def test_qwen38_qsa(mode):
     rope = torch.zeros(capacity, 64, device=device)
     rope[:, :32] = 1.0
     own = torch.arange(rows, dtype=torch.int32, device=device)
+    if tree:
+        paths = [[i] for i in range(rows)]
+        if mode == "verify":
+            for i in range(1, rows):
+                paths[i] = paths[(i - 1) // 2] + [i]
+        path = torch.tensor(
+            [p + [0] * (16 - len(p)) for p in paths], dtype=torch.int32, device=device
+        )
+        depths = torch.tensor([len(p) - 1 for p in paths], device=device)
     grid = (
         144
         if draft
@@ -103,16 +115,19 @@ def test_qwen38_qsa(mode):
     cases = [(63, 0), (2050, 0), (4095, 0)]
     if mode == "single":
         cases = [(63, 0), (2051, 0), (4095, 0)]
+    if mode == "catchup":
+        cases = [(4091, 7)]
     if mode == "chain_catchup":
         cases = [(63, 0), (2050, 1), (4095, 2), (4093, 3)]
     for start, first in cases:
         prefix = c.new_tensor([start])
-        logical = start + own.long()
+        loc = start + own.long()
+        logical = start + depths if tree else loc
         pos = logical[None].expand(3, -1)
-        slots = table[logical // 64].long() * 64 + logical % 64
+        slots = table[loc // 64].long() * 64 + loc % 64
         old = v[slots].clone()
         cache = PagedCache(
-            prefix + first + live,
+            prefix + (16 if tree else first + live),
             table,
             ring,
             blocks,
@@ -130,6 +145,7 @@ def test_qwen38_qsa(mode):
             (64, capacity, pos.stride(0), *(a.stride(0) for a in fields)),
             torch.empty(max(4, rows), capacity // 4, device=device),
             capacity // 4,
+            (path, prefix, logical, rand(16, 128), own, 16) if tree else None,
         )
         cache.check(device, rows, draft=draft)
         staged, _, tags, _ = cache.staging
@@ -170,7 +186,7 @@ def test_qwen38_qsa(mode):
             )
         elif mode == "chain_catchup":
             assert (tags < 0).all()
-            locs = logical[:written]
+            locs = loc[:written]
             torch.testing.assert_close(
                 fields[0][ring[locs // 64], locs % 4], x[:written, 512:640]
             )
@@ -180,10 +196,14 @@ def test_qwen38_qsa(mode):
         q = t.queries.flatten()[: live * 768].view(live, 3, 256).float()
         gated = t.gated.flatten()[: live * 768].view(live, 768).float()
         for row in range(live):
-            count = start + first + row + 1
-            visible = torch.arange(count, device=device)
-            if start + written >= 2052:
-                offset = 6144 + row * 512
+            if tree:
+                branch = start + torch.tensor(paths[row], device=device)
+                visible = torch.cat([torch.arange(start, device=device), branch])
+            else:
+                visible = torch.arange(start + first + row + 1, device=device)
+            count = visible.numel()
+            if (count if tree else start + written) >= 2052:
+                offset = (21504 if live == 16 else 6144) + row * 512
                 ids = t.indices[offset : offset + 512].long()
                 scores = cache.scores[row, : count // 4]
                 assert ids.unique().numel() == 512

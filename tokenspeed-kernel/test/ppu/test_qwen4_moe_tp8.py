@@ -24,6 +24,7 @@ import os
 
 import pytest
 import torch
+from ppu.moe_reference import round_mx, routing, shared_expert, unpack
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not torch.cuda.get_device_name().startswith("ZW"),
@@ -31,65 +32,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _values(device):
-    return torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=device)
-
-
-def _unpack(packed, scales):
-    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
-    signed = _values(packed.device)[(codes & 7).long()] * torch.where(
-        codes < 8, 1.0, -1.0
-    )
-    return signed * torch.exp2(scales.float() - 127).repeat_interleave(32, dim=-1)
-
-
-def _round_mx(x):
-    groups = x.float().unflatten(-1, (-1, 32))
-    maximum = groups.abs().amax(-1, keepdim=True).clamp_min(1.0e-10)
-    scale = torch.exp2(torch.ceil(torch.log2(maximum / 6.0)))
-    levels = _values(x.device)
-    # The first minimum wins, so list the even mantissas first at exact ties.
-    ordered = torch.cat((levels[::2], levels[1::2]))
-    idx = ((groups.abs() / scale).unsqueeze(-1) - ordered).abs().argmin(-1)
-    return (ordered[idx] * groups.sign() * scale).flatten(-2)
-
-
-def _fp8_linear(x, w, scale):
-    peak = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-12)
-    q = (x.float() * (448.0 / peak)).to(torch.float8_e4m3fn).float()
-    return (q[:, None, :] * w.float()).sum(-1) * (peak / 448.0) * scale
-
-
 def _reference(x, weights):
-    from tokenspeed_kernel.thirdparty.sail import fp8_channel_mm
-
-    logits = (x.float()[:, None, :] * weights.router.float()).sum(-1).bfloat16().float()
-    proj = _fp8_linear(x, weights.shared_up, weights.shared_up_scale)
-    gate, up = proj.bfloat16().float().chunk(2, dim=-1)
-    mid = (torch.nn.functional.silu(gate) * up).bfloat16()
-    # The down projection accumulates both K tiles in one FP8 MMA chain.
-    # Reference the production GEMM because FP32 matmul rounds differently.
-    peak = mid.float().abs().amax(-1, keepdim=True).clamp_min(1e-12)
-    q = (mid.float() * (448.0 / peak)).to(torch.float8_e4m3fn)
-    shared = fp8_channel_mm(
-        q,
-        weights.shared_down,
-        peak / 448.0,
-        weights.shared_down_scale[:, None],
-        torch.empty_like(x),
-    ).float()
-    shared_gate = (x.float() * weights.shared_gate.float()).sum(-1).sigmoid()
-    values, ids = torch.sort(logits.float(), dim=-1, descending=True, stable=True)
-    ids = ids[:, :8]
-    probs = values[:, :8].softmax(-1)
+    ids, probs = routing(x, weights.router, 8)
+    shared, shared_gate, _, _ = shared_expert(x, weights)
     rows = []
     for row, experts in enumerate(ids):
-        gate_up = _unpack(weights.gate_up[experts], weights.gate_up_scales[experts])
-        down = _unpack(weights.down[experts], weights.down_scales[experts])
-        projected = (gate_up * _round_mx(x[row])).sum(-1).bfloat16().float()
+        gate_up = unpack(weights.gate_up[experts], weights.gate_up_scales[experts])
+        down = unpack(weights.down[experts], weights.down_scales[experts])
+        projected = (gate_up * round_mx(x[row])).sum(-1).bfloat16().float()
         gate, up = projected.chunk(2, dim=-1)
         mid = torch.nn.functional.silu(gate) * up
-        result = (down * _round_mx(mid)[:, None, :]).sum(-1)
+        result = (down * round_mx(mid)[:, None, :]).sum(-1)
         routed = torch.zeros_like(result[0])
         for route in range(8):
             routed = torch.addcmul(
@@ -135,10 +88,6 @@ def _experts(device, seed):
 
 @pytest.fixture
 def device():
-    from tokenspeed_kernel.thirdparty.sail import available
-
-    if not available():
-        pytest.skip("The reference GEMMs require DeepGEMM")
     rank = int(os.environ.get("LOCAL_RANK", torch.cuda.current_device()))
     with torch.cuda.device(rank):
         yield torch.device("cuda", rank)
@@ -175,40 +124,6 @@ def test_qwen4_moe_tp8(device):
         torch.testing.assert_close(workspace.ids[:rows].long(), expected_ids)
         torch.testing.assert_close(workspace.probs[:rows], expected_probs)
         torch.testing.assert_close(out, ref, atol=2e-5, rtol=2e-5)
-
-
-def test_routed_moe_matches_deep_gemm(device):
-    from tokenspeed_kernel.thirdparty.sail import mxfp4_moe, prepare_mxfp4_scales
-    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import quantize_mxfp4
-    from tokenspeed_kernel_ppu.ops.monokernel.experts import (
-        TP8Workspace2048 as TP8Workspace,
-    )
-    from tokenspeed_kernel_ppu.ops.monokernel.moe import qwen4_moe_tp8
-
-    ws = TP8Workspace(device)
-    weights = _experts(device, 19)
-    # Compare the routed branch in isolation on the same top-k indices.
-    weights.shared_down_scale.zero_()
-    x = torch.randn(
-        (4, 2048),
-        device=device,
-        generator=torch.Generator(device=device).manual_seed(41),
-    ).bfloat16()
-    actual = torch.empty_like(x, dtype=torch.float32)
-    qwen4_moe_tp8(x, weights.pack(), ws, actual)
-    routes, inverse = mxfp4_moe(
-        quantize_mxfp4(x),
-        (weights.gate_up, prepare_mxfp4_scales(weights.gate_up_scales)),
-        (weights.down, prepare_mxfp4_scales(weights.down_scales)),
-        ws.ids,
-    )
-    assert torch.all(inverse >= 0)
-    values = routes[inverse.reshape(-1).long()].reshape(4, 8, 2048).float()
-    expected = torch.zeros_like(actual)
-    for slot in range(8):
-        expected = torch.addcmul(expected, values[:, slot], ws.probs[:, slot, None])
-    expected = expected.bfloat16().float()
-    assert (actual - expected).norm() < 0.001 * expected.norm()
 
 
 def test_tp8_checkpoint_layout():

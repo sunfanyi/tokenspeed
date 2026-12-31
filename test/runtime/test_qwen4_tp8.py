@@ -37,30 +37,30 @@ from tokenspeed.runtime.utils.server_args import (
 )
 
 
-@pytest.mark.parametrize("prefix", ["model.", "model.language_model."])
-def test_native_weight_layout(tmp_path, prefix):
+def _save_weights(path, tensors, quant):
     from safetensors.torch import save_file
 
-    from tokenspeed.runtime.models.qwen4_tp8 import _Weights
-
     shard = "model.safetensors"
-    names = ("embed_tokens.weight", "layers.0.proj", "hyper_connection_mixer.up")
-    tensors = {prefix + name: torch.tensor([i]) for i, name in enumerate(names)}
-    save_file(tensors, str(tmp_path / shard))
-    (tmp_path / "config.json").write_text(
-        json.dumps({"quantization_config": {"quant_method": "mxfp4"}})
-    )
-    (tmp_path / "model.safetensors.index.json").write_text(
+    save_file(tensors, str(path / shard))
+    (path / "config.json").write_text(json.dumps({"quantization_config": quant}))
+    (path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(tensors, shard)})
     )
+
+
+@pytest.mark.parametrize("prefix", ["model.", "model.language_model."])
+def test_native_weight_layout(tmp_path, prefix):
+    from tokenspeed.runtime.models.qwen4_tp8 import _Weights
+
+    names = ("embed_tokens.weight", "layers.0.proj", "hyper_connection_mixer.up")
+    tensors = {prefix + name: torch.tensor([i]) for i, name in enumerate(names)}
+    _save_weights(tmp_path, tensors, {"quant_method": "mxfp4"})
     weights = _Weights(str(tmp_path), online_fp8=frozenset())
     for i, name in enumerate(names):
         assert weights.read(weights.text_prefix + name)[""].item() == i
 
 
 def test_tp8_reads_the_same_dense_fp8_rows_as_the_target(tmp_path):
-    from safetensors.torch import save_file
-
     from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4MoeTextConfig
     from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
     from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import (
@@ -76,12 +76,7 @@ def test_tp8_reads_the_same_dense_fp8_rows_as_the_target(tmp_path):
     # 57 / (84 / 448) is a half-way case between 288 and 320 in E4M3.
     weight = torch.tensor([[57, 84], [0, 0]], dtype=torch.bfloat16)
     tensors = {f"{proj}.weight": weight, f"{draft}.weight": weight.clone()}
-    shard = "model.safetensors"
-    save_file(tensors, str(tmp_path / shard))
-    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": quant}))
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": dict.fromkeys(tensors, shard)})
-    )
+    _save_weights(tmp_path, tensors, quant)
 
     original = Mxfp4Config.from_config(quant)
     _, online = _target_quant_config(
@@ -185,10 +180,10 @@ def test_tree_contract(checkpoint, monkeypatch, sampling_backend, draft_head):
     args = _args(checkpoint, sampling_backend, *_TREE_ARGS)
     config = get_config(checkpoint, trust_remote_code=False).text_config
     validate_tp8_decode(config, args)
-    with monkeypatch.context() as invalid:
-        invalid.setattr(args, "speculative_num_draft_tokens", 15)
-        with pytest.raises(ValueError, match="5/4/16"):
-            validate_tp8_decode(config, args)
+    args.speculative_num_draft_tokens = 15
+    with pytest.raises(ValueError, match="5/4/16"):
+        validate_tp8_decode(config, args)
+    args.speculative_num_draft_tokens = 16
     args.mapping.lm_head.tp_size = 1
     with pytest.raises(ValueError, match="LM head TP8"):
         validate_tp8_decode(config, args)
@@ -242,10 +237,6 @@ def test_flash_next_serves_prefill_with_ep_and_packs_tp8_for_decode(
     args.sampling_stream = "per-request"
     with pytest.raises(ValueError, match="sampling-stream batch"):
         validate_tp8_decode(config, args)
-    args.sampling_stream = "batch"
-    args.mapping.lm_head.tp_size = 1
-    with pytest.raises(ValueError, match="LM head TP8"):
-        validate_tp8_decode(config, args)
 
 
 def test_qwen4_chain_requires_bf16_draft_head(checkpoint, monkeypatch):
@@ -260,10 +251,8 @@ def test_qwen4_chain_requires_bf16_draft_head(checkpoint, monkeypatch):
         validate_tp8_decode(config, args)
 
 
-@pytest.mark.parametrize("sampling_backend", ["greedy", "triton", "sonic"])
-def test_original_config_selects_target_and_draft(checkpoint, sampling_backend):
-    args = _args(checkpoint, sampling_backend)
-    assert args.sampling_backend == sampling_backend
+def test_original_config_selects_target_and_draft(checkpoint):
+    args = _args(checkpoint)
     target = get_config(checkpoint, trust_remote_code=False)
     draft = get_config(
         checkpoint,
@@ -282,7 +271,9 @@ def test_original_config_selects_target_and_draft(checkpoint, sampling_backend):
     )
     assert draft.text_config.num_hidden_layers == 1
     assert draft.text_config.ple_layer_ids == []
-    validate_tp8_decode(target.text_config, args)
+    for backend in ("greedy", "triton", "sonic"):
+        args.sampling_backend = backend
+        validate_tp8_decode(target.text_config, args)
 
 
 @pytest.mark.parametrize(
@@ -470,6 +461,29 @@ def test_chain_commits_the_accepted_conv_window(monokernel):
         assert torch.equal(conv[page], history.T)
 
 
+def _flash_next_processor(start, sharded):
+    def gather(logits, *args, **kwargs):
+        assert kwargs["require_full_vocab"]
+        return logits.repeat(1, 8)
+
+    def shard(logits, head):
+        return SimpleNamespace(
+            logits=logits,
+            tp_size=8,
+            tp_group=tuple(range(8)),
+            vocab_start=start,
+            columns=31040,
+        )
+
+    return SimpleNamespace(
+        sampled_logits_vocab_sharded=sharded,
+        sampled_vocab_shard=shard,
+        logit_scale=None,
+        final_logit_softcapping=None,
+        _finish_logits=gather,
+    )
+
+
 @pytest.mark.parametrize("sharded,rows", [(True, 4), (False, 1)])
 def test_flash_next_chain_passes_proposal_scores(monkeypatch, sharded, rows):
     from tokenspeed.runtime.models import qwen4_tp8 as tp
@@ -490,10 +504,6 @@ def test_flash_next_chain_passes_proposal_scores(monkeypatch, sharded, rows):
         logits[11] = 2
         y.copy_(h[2:3] if rows == 4 else h)
 
-    def gather(logits, *args, **kwargs):
-        assert kwargs["require_full_vocab"]
-        return logits.repeat(1, 8)
-
     plan.run = SimpleNamespace(
         rank=0, draft=draft, scratch=SimpleNamespace(hidden=torch.empty(16, 10240))
     )
@@ -507,17 +517,7 @@ def test_flash_next_chain_passes_proposal_scores(monkeypatch, sharded, rows):
         gather_ids=torch.tensor([2]),
         capture_hidden_mode=SimpleNamespace(need_capture=lambda: True),
     )
-    processor = SimpleNamespace(
-        sampled_logits_vocab_sharded=sharded,
-        sampled_vocab_shard=lambda logits, head: SimpleNamespace(
-            logits=logits,
-            tp_size=8,
-            tp_group=tuple(range(8)),
-            vocab_start=0,
-            columns=31040,
-        ),
-        _finish_logits=gather,
-    )
+    processor = _flash_next_processor(0, sharded)
     h = torch.arange(rows * 10240, dtype=torch.float32).view(rows, 10240)
     ids = torch.arange(7, 7 + rows)
     result = plan.forward(ctx, ids, ids, h, processor, None)
@@ -578,18 +578,7 @@ def test_flash_next_chain_records_proposals_in_write_slot(
     plan.layer = plan.weights = plan.head = plan.embedding = object()
     plan.chain_head = object()
     monkeypatch.setattr(tp, "_paged", lambda *args, **kwargs: None)
-    processor = SimpleNamespace(
-        sampled_logits_vocab_sharded=True,
-        logit_scale=None,
-        final_logit_softcapping=None,
-        sampled_vocab_shard=lambda logits, head: SimpleNamespace(
-            logits=logits,
-            tp_size=8,
-            tp_group=tuple(range(8)),
-            vocab_start=start,
-            columns=31040,
-        ),
-    )
+    processor = _flash_next_processor(start, True)
 
     def propose(shard, inputs, step):
         assert inputs.top_k[inputs.slots].item() == 32

@@ -1062,6 +1062,31 @@ def test_target_fp8_qsa_index(monkeypatch, draft_num_kv_heads):
         assert plan.field(qsa_compressed_field(9)).dtype == "bfloat16"
 
 
+def test_target_fp8_qsa_index_tree_workspace(monkeypatch):
+    from dataclasses import replace
+
+    from tokenspeed.runtime.layers.attention.qsa.tree import allocate_tree_lanes
+    from tokenspeed.runtime.layers.attention.qsa.verify_state import QSAVerifyState
+
+    monkeypatch.delenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", raising=False)
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX", "1")
+    recipe, _, (target, draft) = _qwen4_exp_pool(
+        flat=True, device="cpu", kv_dtype=torch.float8_e4m3fn, draft_num_kv_heads=1
+    )
+    recipe.attn_config = replace(
+        recipe.attn_config, speculative_eagle_topk=2, speculative_num_steps=2
+    )
+    config = recipe.attn_config
+    verify = QSAVerifyState(config, target)
+    assert recipe._qsa_staging_bytes() == verify.preallocate_verify_workspace(
+        config.max_bs, config.speculative_num_draft_tokens
+    )
+    lanes = allocate_tree_lanes(draft, config.max_bs * 2, config.dtype)
+    assert recipe._qsa_tree_lane_bytes() == sum(
+        t.nbytes for buffers in lanes.values() for t in buffers
+    )
+
+
 @pytest.mark.parametrize(
     ("flat", "monokernel", "numerics"),
     [(False, False, None), (True, True, None), (True, False, "rl-bitwise")],

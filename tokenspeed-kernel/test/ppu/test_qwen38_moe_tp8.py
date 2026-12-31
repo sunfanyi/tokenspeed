@@ -25,6 +25,7 @@ from collections import namedtuple
 import pytest
 import torch
 import torch.nn.functional as F
+from ppu.moe_reference import round_mx, routing, shared_expert, unpack
 
 _ON_PPU = torch.cuda.is_available() and torch.cuda.get_device_name().startswith("ZW")
 pytestmark = pytest.mark.skipif(not _ON_PPU, reason="Needs a PPU with MXFP4 MMA")
@@ -61,22 +62,10 @@ def _workspace():
     from tokenspeed_kernel_ppu.ops.monokernel.experts import (
         TP8Workspace2560 as TP8Workspace,
     )
+    from tokenspeed_kernel_ppu.ops.monokernel.layer import MoEScratch
 
     ws = TP8Workspace("cuda", 16)
-    fields = [
-        "ids",
-        "probs",
-        "packed",
-        "scales",
-        "parts",
-        "proj",
-        "x8",
-        "xscale",
-        "mid",
-        "midscale",
-        "gate",
-    ]
-    scratch = namedtuple("MoEScratch", fields)(*(getattr(ws, f) for f in fields))
+    scratch = MoEScratch(*(getattr(ws, name) for name in MoEScratch._fields))
     return ws.counter, scratch
 
 
@@ -88,79 +77,28 @@ def _launch(kernel, grid, *args):
     )
 
 
-def _routing(x, router):
-    logits = (x.float()[:, None, :] * router.float()).sum(-1).bfloat16().float()
-    values, ids = torch.sort(logits, dim=-1, descending=True, stable=True)
-    return ids[:, :10], values[:, :10].softmax(-1)
-
-
-def _values(device):
-    return torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=device)
-
-
-def _unpack(packed, scales):
-    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
-    signed = _values(packed.device)[(codes & 7).long()] * torch.where(
-        codes < 8, 1.0, -1.0
-    )
-    return signed * torch.exp2(scales.float() - 127).repeat_interleave(32, dim=-1)
-
-
-def _round_mx(x):
-    groups = x.float().unflatten(-1, (-1, 32))
-    maximum = groups.abs().amax(-1, keepdim=True).clamp_min(1.0e-10)
-    scale = torch.exp2(torch.ceil(torch.log2(maximum / 6.0)))
-    levels = _values(x.device)
-    # The first minimum wins, so list the even mantissas first at exact ties.
-    ordered = torch.cat((levels[::2], levels[1::2]))
-    idx = ((groups.abs() / scale).unsqueeze(-1) - ordered).abs().argmin(-1)
-    return (ordered[idx] * groups.sign() * scale).flatten(-2)
-
-
-def _fp8_linear(x, w, scale):
-    peak = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-12)
-    q = (x.float() * (448.0 / peak)).to(torch.float8_e4m3fn).float()
-    return (q[:, None, :] * w.float()).sum(-1) * (peak / 448.0) * scale
-
-
 def _target_reference(x, w, s):
-    from tokenspeed_kernel.thirdparty.sail import fp8_channel_mm
-
-    ids, probs = _routing(x, w.router)
+    ids, probs = routing(x, w.router, 10)
     torch.testing.assert_close(s.ids.long(), ids)
     torch.testing.assert_close(s.probs, probs)
-    gu = _fp8_linear(x, w.shared_up[:160], w.shared_up_scale).bfloat16().float()
-    gate, up = gu.chunk(2, -1)
-    mid = F.pad((F.silu(gate) * up).bfloat16().float(), (0, 16))
-    peak = mid.abs().amax(-1, keepdim=True).clamp_min(1e-12)
-    q = (mid * (448.0 / peak)).to(torch.float8_e4m3fn)
-    shared_gate = (x.float() * w.shared_gate.float()).sum(-1).sigmoid()
+    shared, shared_gate, q, scale = shared_expert(x, w)
     torch.testing.assert_close(s.mid, q.view(torch.uint8))
-    torch.testing.assert_close(s.midscale[:, None], peak / 448.0, atol=0, rtol=2e-7)
+    torch.testing.assert_close(s.midscale[:, None], scale, atol=0, rtol=0)
     torch.testing.assert_close(s.gate, shared_gate)
-    # Match the production FP8 MMA accumulation, including the final
-    # 16 padded channels. Scalar FP32 dot products round differently.
-    shared = fp8_channel_mm(
-        q,
-        w.shared_down,
-        s.midscale[:, None],
-        w.shared_down_scale[:, None],
-        torch.empty_like(x),
-    ).float()
     # Decode exactly what gate/up left for the subsequent down step.
     buf = s.parts.view(torch.uint8).flatten()
     n = ids.numel()
     packed = buf[: n * 64].view(16, 10, 64)
     scales = buf[n * 64 : n * 68].view(16, 10, 4)
-    decoded = _unpack(packed, scales)
+    decoded = unpack(packed, scales)
     rows = []
     for row, experts in enumerate(ids):
-        gu = _unpack(w.gate_up[experts], w.gate_up_scales[experts])
-        down = _unpack(w.down[experts], w.down_scales[experts])
-        proj = (gu * _round_mx(x[row])).sum(-1).bfloat16().float()
+        gu = unpack(w.gate_up[experts], w.gate_up_scales[experts])
+        down = unpack(w.down[experts], w.down_scales[experts])
+        proj = (gu * round_mx(x[row])).sum(-1).bfloat16().float()
         gate, up = proj.view(10, 3, 2, 32).unbind(2)
         act = (F.silu(gate) * up).reshape(10, 96)
-        activated = F.pad(_round_mx(act), (0, 32))
+        activated = F.pad(round_mx(act), (0, 32))
         torch.testing.assert_close(decoded[row], activated, atol=0, rtol=0)
         result = (down * activated[:, None, :]).sum(-1).bfloat16().float()
         routed = torch.zeros_like(result[0])
@@ -293,7 +231,7 @@ def test_draft_tp8():
         "cuda",
     )
     _launch(draft, 144, c, t, weights, s, 4)
-    ids, probs = _routing(t.mixed, router)
+    ids, probs = routing(t.mixed, router, 10)
     torch.testing.assert_close(s.ids[:4].long(), ids)
     torch.testing.assert_close(s.probs[:4], probs)
     actual = t.local.clone()

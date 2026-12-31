@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("rows", [1, 4, 6])
+@pytest.mark.parametrize("rows", [1, 4, 6, 16])
 def test_hc(rows):
     from tokenspeed_kernel_ppu.ops.monokernel.hc import mixer_2560 as mixer
     from tokenspeed_kernel_ppu.ops.monokernel.layer import FlashNext
