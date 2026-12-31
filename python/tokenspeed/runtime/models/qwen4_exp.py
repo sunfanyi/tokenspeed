@@ -622,13 +622,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         del pp_proxy_tensors
         if (
             self.tp8_target is not None
-            and ctx.forward_mode.is_decode()
-            and ctx.bs == 1
-            and input_ids is not None
-            and (
-                input_ids.shape in ((4,), (16,))
-                or (input_ids.shape == (6,) and self.tp8_target.flash_next)
-            )
+            and self.tp8_target.can_verify(input_ids, ctx)
             and input_deepstack_embeds is None
             and input_embeds is None
         ):

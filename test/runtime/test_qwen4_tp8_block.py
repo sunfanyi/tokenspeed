@@ -176,6 +176,8 @@ def _target(monkeypatch, tmp_path, width, n, rows):
     ],
 )
 def test_chain_block_dispatch(monkeypatch, tmp_path, width, n, rows, setting, blocks):
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
     flag = "TOKENSPEED_PPU_CHAIN_BLOCK_FUSION"
     if setting is None:
         monkeypatch.delenv(flag, raising=False)
@@ -192,7 +194,17 @@ def test_chain_block_dispatch(monkeypatch, tmp_path, width, n, rows, setting, bl
     ctx = SimpleNamespace(
         attn_backend=SimpleNamespace(linear_attn_backend=backend),
         token_to_kv_pool=writes,
-        forward_mode=None,
+        forward_mode=ForwardMode.DECODE,
+        bs=1,
+    )
+    assert plan.can_verify(ids, ctx)
+    assert not plan.can_verify(ids[:1], ctx)
+    assert plan.can_verify(torch.arange(6), ctx) == (width == 2560)
+    assert not plan.can_verify(
+        ids, SimpleNamespace(forward_mode=ForwardMode.DECODE, bs=2)
+    )
+    assert not plan.can_verify(
+        ids, SimpleNamespace(forward_mode=ForwardMode.EXTEND, bs=1)
     )
     mixed, (hidden,) = plan.forward(model, ids, ids, ctx)
     assert plan.run.blocks == blocks
@@ -208,7 +220,7 @@ def test_chain_block_dispatch(monkeypatch, tmp_path, width, n, rows, setting, bl
 
 
 def test_invalid_chain_block_setting(monkeypatch):
-    from tokenspeed.runtime.configs.qwen4_exp_config import use_chain_block_fusion
+    from tokenspeed.runtime.models.qwen4_tp8 import use_chain_block_fusion
 
     monkeypatch.setenv("TOKENSPEED_PPU_CHAIN_BLOCK_FUSION", "2")
     with pytest.raises(ValueError, match="TOKENSPEED_PPU_CHAIN_BLOCK_FUSION"):

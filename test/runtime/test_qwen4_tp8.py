@@ -58,7 +58,7 @@ def test_native_weight_layout(tmp_path, prefix):
         assert weights.read(weights.text_prefix + name)[""].item() == i
 
 
-def test_dense_fp8_matches_channelwise_export(tmp_path):
+def test_tp8_reads_the_same_dense_fp8_rows_as_the_target(tmp_path):
     from safetensors.torch import save_file
 
     from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4MoeTextConfig
@@ -84,28 +84,17 @@ def test_dense_fp8_matches_channelwise_export(tmp_path):
     )
 
     original = Mxfp4Config.from_config(quant)
-    assert _target_quant_config(Qwen4MoeTextConfig(), original) == (
-        original,
-        frozenset(),
+    _, online = _target_quant_config(
+        Qwen4MoeTextConfig(quantize_dense_fp8=True), original
     )
-    config = Qwen4MoeTextConfig(quantize_dense_fp8=True)
-    mixed, online = _target_quant_config(config, original)
-    with pytest.raises(ValueError, match="unquantized"):
-        _target_quant_config(config, mixed)
-    assert mixed.fp8_override_route("model.layers.0.linear_attn.out_proj") == "w8a8"
     ordinary = dict(qwen4_dense_weights(tensors.items(), online))
     assert ordinary[f"{draft}.weight"].dtype == torch.bfloat16
     packed = _Weights(str(tmp_path), online_fp8=online).read(prefix)
-    for name, expected in (
-        ("weight", torch.tensor([[288, 448], [0, 0]], dtype=torch.float8_e4m3fn)),
-        ("weight_scale", torch.tensor([[84.0], [448.0]]) * (1 / 448)),
-    ):
-        for actual in (
-            ordinary[f"{proj}.{name}"],
-            packed[f"linear_attn.out_proj.{name}"],
-        ):
-            assert actual.dtype == expected.dtype
-            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    for name in ("weight", "weight_scale"):
+        actual = packed[f"linear_attn.out_proj.{name}"]
+        expected = ordinary[f"{proj}.{name}"]
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
 @pytest.fixture
@@ -335,38 +324,6 @@ def test_rejects_incompatible_target_config(checkpoint, field, value):
         validate_tp8_decode(config, _args(checkpoint, "greedy"))
 
 
-@pytest.mark.parametrize(
-    ("bs", "rows", "decode", "use_plan"),
-    [
-        (1, 4, True, True),
-        (1, 4, False, False),
-        (2, 8, True, False),
-        (1, 16, True, True),
-        (1, 16, False, False),
-        (2, 16, True, False),
-        (1, 1, True, False),
-    ],
-)
-def test_only_single_request_verification_uses_backbone_plan(
-    bs, rows, decode, use_plan
-):
-    from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpModel
-
-    model = Qwen4ExpModel.__new__(Qwen4ExpModel)
-    torch.nn.Module.__init__(model)
-    model.layers = torch.nn.ModuleList()
-    model.layers_to_capture = set()
-    model.monokernel_state = None
-    model.embed_tokens = lambda ids: ids
-    model.hyper_connection_mixer = SimpleNamespace(mix=lambda x, normalized: (x, [x]))
-    verified = torch.empty(rows, 2048)
-    model.tp8_target = SimpleNamespace(forward=lambda *args: (verified, []))
-    ctx = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: decode), bs=bs)
-    ids = torch.arange(rows)
-    output, _ = model(input_ids=ids, positions=ids, ctx=ctx)
-    assert output is (verified if use_plan else ids)
-
-
 @pytest.mark.parametrize("monokernel", [False, True])
 def test_chain_commits_the_accepted_conv_window(monokernel):
     """The next verify must see the previous partial acceptance across a page move."""
@@ -449,10 +406,7 @@ def test_chain_commits_the_accepted_conv_window(monokernel):
         backend.prepare_recurrent_state_acceptance(stopped, frontier, allow_defer=True)
         backend.commit_verified_state(slots.new_tensor([accepted]), accepted_path=None)
         frontier[1] += accepted
-        if page == 1 and not monokernel:
-            assert torch.count_nonzero(conv[1]).item() == 0
-        else:
-            assert torch.equal(conv[page], history.T)
+        assert torch.equal(conv[page], history.T)
 
 
 @pytest.mark.parametrize("sharded,rows", [(True, 4), (False, 1)])

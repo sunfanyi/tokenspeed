@@ -33,24 +33,151 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 
-from tokenspeed.runtime.configs.qwen4_exp_config import (
-    use_chain_block_fusion,
-    use_int8_draft_head,
-)
-from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
-    qwen4_exp_backend,
-)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
-from tokenspeed.runtime.layers.attention.qsa.metadata import qsa_forward_layout
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
-from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import qwen4_dense_weights
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import tp8
 
+    from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
+
 logger = logging.getLogger(__name__)
 
 _SHARD_COLUMNS = 248320 // 8
+
+
+def use_chain_block_fusion() -> bool:
+    """Use one cooperative launch for each post-PLE chain block."""
+    from tokenspeed.runtime.utils.env import envs
+
+    value = envs.TOKENSPEED_PPU_CHAIN_BLOCK_FUSION.get()
+    if value not in ("0", "1"):
+        raise ValueError("TOKENSPEED_PPU_CHAIN_BLOCK_FUSION must be 0 or 1")
+    return value == "1"
+
+
+def use_int8_draft_head() -> bool:
+    """Select the private proposal projection without changing the target head."""
+    from tokenspeed.runtime.utils.env import envs
+
+    mode = envs.TOKENSPEED_PPU_DRAFT_HEAD.get()
+    if mode not in ("bf16", "int8"):
+        raise ValueError("TOKENSPEED_PPU_DRAFT_HEAD must be bf16 or int8")
+    return mode == "int8"
+
+
+def validate_decode(config: Qwen4ExpTextConfig, args) -> None:
+    """Check the shared target and draft contract before allocating peer memory."""
+    mapping = args.mapping
+    flash_next = config.hidden_size == 2560
+    # Prefill uses EP8 because 640/8 cuts through MXFP4 quantization groups.
+    # The decode-only packing partitions whole groups across the same peers.
+    moe_layout = (1, 8) if flash_next else (8, 1)
+    if (
+        mapping.attn.tp_size != 8
+        or mapping.attn.dp_size != 1
+        or (mapping.moe.tp_size, mapping.moe.ep_size) != moe_layout
+        or args.nnodes != 1
+        or mapping.world_size != 8
+    ):
+        raise ValueError(
+            "Qwen4 PPU --decode-monokernel requires single-node attention TP8/DP1 with EP8 for Flash Next or MoE TP8 for Qwen4"
+        )
+    proposal = (
+        args.speculative_num_steps,
+        args.speculative_eagle_topk,
+        args.speculative_num_draft_tokens,
+    )
+    tree = proposal == (5, 4, 16)
+    long_chain = flash_next and proposal == (5, 1, 6)
+    if (
+        args.speculative_algorithm != "MTP"
+        or not (tree or long_chain or proposal == (3, 1, 4))
+        or args.speculative_draft_moe_quantization != "none"
+        or args.speculative_draft_lm_head_quantization != "none"
+    ):
+        raise ValueError(
+            "Qwen4 PPU --decode-monokernel needs MTP 3/1/4, Flash Next 5/1/6 or tree 5/4/16 with the BF16 draft"
+        )
+    # Tree drafts expose raw vocabulary shards to the ordinary tree scorer.
+    # Sonic can sample these proposals and verify the target without draft q.
+    if use_int8_draft_head():
+        if flash_next and not (
+            long_chain
+            and args.sampling_backend == "sonic"
+            and args.sampling_stream == "batch"
+        ):
+            raise ValueError(
+                "The Flash Next INT8 proposal head requires 5/1/6, sonic, "
+                "--sampling-stream batch"
+            )
+        if not flash_next and not tree:
+            raise ValueError("The Qwen4 INT8 proposal head requires Tree 5/4/16")
+    if tree:
+        if args.sampling_backend not in ("greedy", "sonic"):
+            raise ValueError("Tree MTP requires greedy or sonic")
+    elif flash_next:
+        if args.sampling_backend != "sonic":
+            raise ValueError("Flash Next chain MTP requires sonic")
+    elif args.sampling_backend not in ("greedy", "triton", "sonic"):
+        raise ValueError(
+            "Qwen4 PPU --decode-monokernel requires --sampling-backend greedy, triton or sonic"
+        )
+    if (tree or flash_next) and mapping.lm_head.tp_size != 8:
+        raise ValueError("Sharded TP8 proposals require LM head TP8")
+    if (
+        not args.enable_replay_ssm
+        or args.mamba_ssm_dtype != "bfloat16"
+        or args.kv_cache_dtype != "fp8_e4m3"
+    ):
+        raise ValueError(
+            "Qwen4 PPU --decode-monokernel requires BF16 ReplaySSM and FP8 E4M3 KV"
+        )
+    if args.enable_memory_saver or args.model_update_config is not None:
+        raise ValueError(
+            "Qwen4 TP8 packed weights and IPC buffers do not support memory release or weight updates"
+        )
+    _validate_layout(config, flash_next=flash_next)
+
+
+def _validate_layout(config: Qwen4ExpTextConfig, *, flash_next: bool) -> None:
+    layers = 48 if flash_next else 40
+    expert_width = 640 if flash_next else 512
+    if (
+        config.hidden_size not in (2048, 2560)
+        or config.rms_norm_eps != 1e-6
+        or config.hc_count != 4
+        or config.hc_lowrank != (320 if flash_next else 256)
+        or config.num_hidden_layers != layers
+        or config.num_experts != (512 if flash_next else 256)
+        or config.num_experts_per_tok != (10 if flash_next else 8)
+        or config.moe_intermediate_size != expert_width
+        or config.shared_expert_intermediate_size != expert_width
+        or not config.norm_topk_prob
+        or config.vocab_size != 248320
+        or config.ple_layer_ids != [2]
+        or config.ple_table_layout not in ("global_sharded", "attn_tp_sharded")
+        or config.num_attention_heads != (24 if flash_next else 16)
+        or config.num_key_value_heads != 2
+        or config.head_dim != 256
+        or config.layer_types
+        != (["linear_attention"] * 3 + [FULL_ATTENTION]) * (layers // 4)
+        or config.linear_num_key_heads != 16
+        or config.linear_num_value_heads != (48 if flash_next else 32)
+        or config.linear_key_head_dim != 128
+        or config.linear_value_head_dim != 128
+        or config.linear_conv_kernel_dim != 4
+        or getattr(config, "output_gate_type", None) != "sigmoid"
+        or getattr(config, "indexer_head_dim", None) != 128
+        or getattr(config, "indexer_n_heads", None) != 4
+        or getattr(config, "indexer_kv_heads", None) != 1
+        or getattr(config, "indexer_budget", None) != 2048
+        or getattr(config, "indexer_compress_ratio", None) != 4
+        or getattr(config, "index_share_for_mtp_iteration", False)
+    ):
+        raise ValueError(
+            "Qwen4 PPU --decode-monokernel requires the Qwen4-35B-A3B or Qwen3.8-Flash-Next layout with independent MTP indices"
+        )
 
 
 def _tp8():
@@ -86,6 +213,8 @@ class _Weights:
         )
 
     def read(self, prefix: str) -> dict[str, torch.Tensor]:
+        from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import qwen4_dense_weights
+
         groups = defaultdict(list)
         for key, shard in self.shards.items():
             if key.startswith(prefix) and ".ple." not in key:
@@ -108,8 +237,12 @@ class _Weights:
 
 
 def _paged(
-    layer, backend, pool, mode, positions, *, draft: bool, narrowing=None, ctx=None
+    layer, backend, pool, mode, positions, *, draft: bool, ctx, narrowing=None
 ) -> tp8.PagedCache:
+    from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
+        qwen4_exp_backend,
+    )
+
     indexer = qwen4_exp_backend(backend).indexer_backend
     meta = indexer.metadata_for(mode)
     full = indexer.full_attn_backend.group_view(FULL_ATTENTION, 1)
@@ -130,6 +263,8 @@ def _paged(
     tree = None
     lanes = draft and indexer.tree_draft is not None and indexer.tree_draft.active
     if lanes or (not draft and rows == 16):
+        from tokenspeed.runtime.layers.attention.qsa.metadata import qsa_forward_layout
+
         layout = qsa_forward_layout(
             ctx,
             rows,
@@ -243,6 +378,14 @@ class TP8Target:
             )
         logger.info(
             f"{self.kernels.__name__} TP8 monokernel ready: {len(self.weights)} target layers on rank {self.run.rank}"
+        )
+
+    def can_verify(self, ids, ctx) -> bool:
+        return (
+            ctx.forward_mode.is_decode()
+            and ctx.bs == 1
+            and ids is not None
+            and (ids.shape in ((4,), (16,)) or (self.flash_next and ids.shape == (6,)))
         )
 
     def broadcast_verify(self, packed):
@@ -575,6 +718,7 @@ class TP8Draft:
             inp.forward_mode,
             positions,
             draft=True,
+            ctx=None,
         )
         inputs = None
         if self.flash_next and processor.sampled_logits_vocab_sharded:
