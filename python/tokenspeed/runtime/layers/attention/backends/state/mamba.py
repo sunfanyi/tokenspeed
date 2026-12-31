@@ -824,6 +824,9 @@ class MambaAttnBackend(AttentionBackend):
             cache[key] = rows
         return rows
 
+    def _defer_conv_windows(self) -> bool:
+        return False
+
     def _seed_verify_scratch_batched(
         self, bs: int, draft_token_num: int, *, reads_committed: bool
     ) -> None:
@@ -1034,15 +1037,16 @@ class MambaAttnBackend(AttentionBackend):
             num_layers=copy_tables["num_layers"],
             group_indices=copy_tables["group_sel"],
         )
-        copy_state_rows(
-            copy_tables["conv_scratch"],
-            copy_tables["conv_comp"],
-            src_tiled,
-            dst_rows,
-            row_bytes=copy_tables["conv_bytes"],
-            src_row_strides=copy_tables["conv_scratch_stride"],
-            dst_row_strides=copy_tables["conv_comp_stride"],
-        )
+        if not self._defer_conv_windows():
+            copy_state_rows(
+                copy_tables["conv_scratch"],
+                copy_tables["conv_comp"],
+                src_tiled,
+                dst_rows,
+                row_bytes=copy_tables["conv_bytes"],
+                src_row_strides=copy_tables["conv_scratch_stride"],
+                dst_row_strides=copy_tables["conv_comp_stride"],
+            )
         if self.replay_ssm:
             replay = self._gdn_replay
             if accepted_path is not None:
@@ -2385,24 +2389,27 @@ class MambaAttnBackend(AttentionBackend):
                     conv_rows = mixed_qkv.new_empty(mixed_qkv.shape).view(
                         batch_size, draft_token_num, -1
                     )
-                # Read the committed window and write per-position states into the
-                # verify scratch. The accepted position is committed afterward.
-                first_state_layer = layer_id == self._state_layer_ids()[0]
-                if first_state_layer:
-                    self._seed_verify_scratch_batched(
-                        batch_size,
-                        window,
-                        reads_committed=verify_traits.reads_committed_recurrent_state,
-                    )
-                # The first convolution waits for the seed of every layer.
-                # Later chain layers can read their rows during the projection.
+                defer_conv = self._defer_conv_windows()
                 ready_history_row_step = None
-                conv_read = None
-                if conv_rows is not None and not first_state_layer:
-                    ready_history_row_step = window + 1
+                if defer_conv:
+                    conv_states = conv_comp
+                    conv_read = state_in_blocks[:batch_size]
                 else:
-                    conv_read = self._verify_scratch_base_rows(batch_size, window)
-                conv_states = conv_scratch
+                    first_state_layer = layer_id == self._state_layer_ids()[0]
+                    if first_state_layer:
+                        self._seed_verify_scratch_batched(
+                            batch_size,
+                            window,
+                            reads_committed=verify_traits.reads_committed_recurrent_state,
+                        )
+                    # The first convolution waits for the seed of every layer.
+                    # Later chain layers can read their rows during the projection.
+                    conv_read = None
+                    if conv_rows is not None and not first_state_layer:
+                        ready_history_row_step = window + 1
+                    else:
+                        conv_read = self._verify_scratch_base_rows(batch_size, window)
+                    conv_states = conv_scratch
                 # shouldn't use contiguous here, because causal_conv1d_update
                 # support input non-contiguous
                 mixed_qkv_reshaped = mixed_qkv.view(
@@ -2416,7 +2423,7 @@ class MambaAttnBackend(AttentionBackend):
                     activation,
                     conv_state_indices=conv_read,
                     ready_history_row_step=ready_history_row_step,
-                    output_state_indices=conv_out,
+                    output_state_indices=None if defer_conv else conv_out,
                     parent_indices=self._tree_parents(batch_size, draft_token_num),
                     out=None if conv_rows is None else conv_rows.transpose(1, 2),
                     replay_payload=conv_replay,

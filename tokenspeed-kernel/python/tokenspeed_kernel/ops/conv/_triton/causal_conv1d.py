@@ -437,7 +437,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
 
 @triton.jit
-def _load_conv_taps(base, stride: tl.constexpr, mask, count: tl.constexpr):
+def _load_conv_taps(base, stride, mask, count: tl.constexpr):
     taps = ()
     for tap in tl.static_range(count):
         taps += (tl.load(base + tap * stride, mask, other=0.0),)
@@ -469,6 +469,10 @@ def _causal_conv1d_update_kernel(
     replay_b_ptr,  # (batch * seqlen, gate heads)
     replay_bank,
     replay_bank_stride,
+    windows,
+    previous,
+    lengths,
+    capacity: tl.constexpr,
     # Matrix dimensions
     batch: int,
     dim: tl.constexpr,
@@ -547,7 +551,9 @@ def _causal_conv1d_update_kernel(
         return
 
     if replay_bank is not None:
-        replay_ptr += tl.load(replay_bank).to(tl.int64) * replay_bank_stride
+        bank = tl.load(replay_bank).to(tl.int64)
+        replay_ptr += bank * replay_bank_stride
+
     if HAS_REPLAY_PAYLOAD:
         # Channel block 0 copies the gates: payload row = [REPLAY_FIRST_CHANNEL on | a | b].
         if tl.program_id(1) == 0:
@@ -593,7 +599,7 @@ def _causal_conv1d_update_kernel(
         ).to(tl.int64)
     else:
         conv_state_batch_coord = idx_seq
-    if USE_PAD_SLOT:
+    if USE_PAD_SLOT and windows is None:
         if conv_state_batch_coord == pad_slot_id:
             # not processing as this is not the actual sequence
             return
@@ -625,12 +631,24 @@ def _causal_conv1d_update_kernel(
     mask_w = idx_feats < dim
 
     if not prefetch_history:
-        history = _load_conv_taps(
-            conv_states_base + conv_state_token_offset * stride_conv_state_tok,
-            stride_conv_state_tok,
-            mask_w,
-            KERNEL_WIDTH - 1,
-        )
+        prior = conv_states_base + conv_state_token_offset * stride_conv_state_tok
+        prior_stride = stride_conv_state_tok
+        history_mask = mask_w
+        if windows is not None:
+            # The accepted chain includes its first token. Keep W-1 carried
+            # taps so step s starts at offset s-1 in the raw input stream.
+            span: tl.constexpr = seqlen + KERNEL_WIDTH - 2
+            code = tl.load(previous + idx_seq).to(tl.int64)
+            start = tl.load(lengths + idx_seq) - 1
+            saved = windows + (code * span + start) * dim + idx_feats
+            prior = tl.where(code >= 0, saved, prior)
+            prior_stride = tl.where(code >= 0, dim, stride_conv_state_tok)
+            history_mask = mask_w & ((code >= 0) | (conv_state_batch_coord >= 0))
+        history = _load_conv_taps(prior, prior_stride, history_mask, KERNEL_WIDTH - 1)
+        if windows is not None:
+            target = windows + (bank * capacity + idx_seq) * span * dim + idx_feats
+            for i in tl.static_range(KERNEL_WIDTH - 2):
+                tl.store(target + i * dim, history[i + 1], mask_w)
     if KERNEL_WIDTH >= 2:
         col0 = history[0]
     if KERNEL_WIDTH >= 3:
@@ -640,7 +658,7 @@ def _causal_conv1d_update_kernel(
 
     x_base = x_ptr + (idx_seq * stride_x_seq) + (idx_feats * stride_x_dim)  # [BLOCK_N]
 
-    if not SAVE_INTERMEDIATE and not HAS_OUTPUT_STATE_INDICES:
+    if not SAVE_INTERMEDIATE and not HAS_OUTPUT_STATE_INDICES and windows is None:
         # STEP 2: update conv_state in place.  Speculative verify uses
         # SAVE_INTERMEDIATE and scatters the accepted intermediate window after
         # verification, so writing the real conv_state here is both wrong and
@@ -778,6 +796,12 @@ def _causal_conv1d_update_kernel(
                 replay_ptrs, acc, mask=mask_1d & (idx_feats >= REPLAY_FIRST_CHANNEL)
             )
 
+        if windows is not None:
+            tl.store(
+                target + (idx_token + KERNEL_WIDTH - 2) * dim,
+                x_tokens[idx_token],
+                mask_w,
+            )
         if SAVE_INTERMEDIATE:
             # Save the window state after consuming this token
             # Layout: [batch_position, step, dim, win(K-1)]
@@ -1012,3 +1036,43 @@ def _causal_conv1d_tree_update(
         **({"launch_pdl": True} if enable_pdl else {}),
     )
     return out
+
+
+@triton.jit(do_not_specialize=["batch"])
+def _commit_conv_windows_kernel(
+    scratch,
+    conv,
+    strides,
+    pages,
+    steps,
+    selected,
+    batch,
+    capacity: tl.constexpr,
+    layers: tl.constexpr,
+    channels: tl.constexpr,
+    taps: tl.constexpr,
+    tokens: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Each bank stores its count at the live batch offset, even on a padded graph.
+    first = tl.load(selected + batch).to(tl.int64)
+    total = first + tl.load(selected + capacity + 1 + batch)
+    tiles: tl.constexpr = tl.cdiv(channels, BLOCK)
+    for work in range(tl.program_id(0), total * layers * tiles, tl.num_programs(0)):
+        index = work // (layers * tiles)
+        layer = work // tiles % layers
+        bank = (index >= first).to(tl.int64)
+        row = tl.load(selected + index + bank * (capacity + 1 - first)).to(tl.int64)
+        code = bank * capacity + row
+        page = tl.load(pages + (bank * layers + layer) * capacity + row).to(tl.int64)
+        count = tl.load(steps + code)
+        if (page > 0) & (count > 0):
+            src = tl.load(scratch + layer).to(tl.pointer_type(tl.bfloat16))
+            dst = tl.load(conv + layer).to(tl.pointer_type(tl.bfloat16))
+            # The shared copy table measures page strides in int32 words.
+            dst += page * tl.load(strides + layer) * 2
+            src += (code * (tokens + taps - 1) + count - 1) * channels
+            features = (work % tiles) * BLOCK + tl.arange(0, BLOCK)
+            for i in tl.static_range(taps):
+                x = tl.load(src + i * channels + features, features < channels, 0)
+                tl.store(dst + features * taps + i, x, features < channels)

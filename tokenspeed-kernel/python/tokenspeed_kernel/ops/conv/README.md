@@ -53,13 +53,21 @@ Under PDL, the `inkling_ring_sconv` decode kernel triggers its dependents
 before its own wait. It loads its request metadata and pre-chunk ring taps
 before that wait. It follows projections and collectives, which all wait first.
 
-In GDN chain verification, scratch row `i * (verify_width + 1)` holds the
+In full-window GDN chain verification, scratch row `i * (verify_width + 1)` holds the
 committed convolution window for request `i`. The first recurrent layer seeds
 all layers and waits before reading its window. Each subsequent scratch-backed
 convolution can load its seeded window and static weights while the preceding
 input projection runs. Projected inputs and replay gates are read after the
 PDL wait. Per-token output windows and replay payloads keep their usual layout.
 Tree verification and retained-ring convolution use their own history mapping.
+
+For deferred GDN chains, the Triton update can reuse the scratch as two
+banks when BF16 history is channel-major with two or three taps.
+For a window of `W` taps, each bank holds the last `W - 1` history rows followed
+by the raw input rows for this verify step. Accepting `s` tokens selects the
+`W` rows starting at `s - 1`. The next verify reads that window directly.
+A page change, stop or flush commits it with the recurrent state. Decode
+monokernels write full windows and commit the last accepted one.
 
 ## Prefill convolution for Q, K, and V outputs
 
