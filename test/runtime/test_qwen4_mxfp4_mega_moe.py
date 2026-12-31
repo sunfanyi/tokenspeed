@@ -88,7 +88,7 @@ def test_unchunked_mxfp4_megamoe_requires_max_model_len(monkeypatch, max_model_l
 @pytest.mark.parametrize(
     "backend", [MoeBackend.MEGA_MOE, MoeBackend.DEEP_GEMM_MEGA_MOE]
 )
-@pytest.mark.parametrize("attn_tp", [1, 2])
+@pytest.mark.parametrize("attn_tp", [1, 2, 4])
 def test_qwen4_mxfp4_plan_and_checkpoint(monkeypatch, backend, attn_tp):
     if not deep_gemm._HAS_DEEP_GEMM:
         pytest.skip("Blackwell DeepGEMM registry required; test tensors stay on CPU")
@@ -98,7 +98,12 @@ def test_qwen4_mxfp4_plan_and_checkpoint(monkeypatch, backend, attn_tp):
         process_group_manager, "get_device_process_group", lambda group: None
     )
     mapping = Mapping(
-        rank=2, world_size=4, attn_tp_size=attn_tp, moe_tp_size=1, moe_ep_size=4
+        rank=2,
+        world_size=4,
+        attn_tp_size=attn_tp,
+        attn_qcp_size=4 if attn_tp == 4 else 1,
+        moe_tp_size=1,
+        moe_ep_size=4,
     )
     for key, value in {
         "mapping": mapping,

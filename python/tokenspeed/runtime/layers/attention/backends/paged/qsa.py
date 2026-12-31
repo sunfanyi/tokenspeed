@@ -291,8 +291,10 @@ class QSAAttnBackend(MHAAttnBackend):
             if not isinstance(layout, QSALayout):
                 raise RuntimeError("QSA selection requires the current row layout")
             selected_blocks = selection.selected_blocks
-            request_indices = layout.request_indices
-            query_positions = layout.logical_positions
+            shard = layout.query_shard
+            query_rows = shard or layout
+            request_indices = query_rows.request_indices
+            query_positions = query_rows.logical_positions
             if ctx.draft_narrowing is not None:
                 # Step zero uses the accepted row of each request's verify
                 # window for Q and physical slots. Gather its logical metadata
@@ -325,7 +327,10 @@ class QSAAttnBackend(MHAAttnBackend):
                 and selection.selected_slots.shape[0] != rows
             ):
                 raise RuntimeError("QSA selection must have one row per query")
-            if max_seqlen_q is None:
+            if shard is not None:
+                offsets = shard.offsets
+                cu_query_lens = None
+            elif max_seqlen_q is None:
                 metadata = self.forward_extend_metadata
                 if metadata is None:
                     raise RuntimeError("QSA ragged queries require extend metadata")
@@ -362,6 +367,7 @@ class QSAAttnBackend(MHAAttnBackend):
             )
             if (
                 self._bf16_scratch is not None
+                and shard is None
                 and max_seqlen_q is None
                 and ctx.draft_narrowing is None
                 and self._bf16_scratch.plan.supports_rows(rows)

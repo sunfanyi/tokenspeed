@@ -199,7 +199,10 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
     indexer.compressed_token_page_size = 256
     indexer.recent_page_size = 64
     indexer.compress_ratio = 4
-    indexer._project_qk_raw = lambda hidden: (hidden[:, :1], hidden[:, :1])
+    indexer._project_qk_raw = lambda hidden, *, key_rows=None: (
+        hidden[:, :1],
+        hidden[:, :1],
+    )
     indexer.cache_fields = lambda pool: (None, pool.compressed, None)
 
     def write_and_compress(
@@ -238,9 +241,11 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
             num_extends=len(lengths),
             forward_mode=ForwardMode.EXTEND,
             draft_narrowing=None,
+            query_shard=None,
             attn_backend=backend,
             token_to_kv_pool=pool,
             layout=SimpleNamespace(
+                query_shard=None,
                 logical_positions=logical,
                 request_indices=torch.repeat_interleave(
                     torch.arange(len(lengths), device="cuda", dtype=torch.int32),

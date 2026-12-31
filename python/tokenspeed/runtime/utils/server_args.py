@@ -219,6 +219,8 @@ def _checkpoint_architectures(
     return list(architectures) if isinstance(architectures, list) else []
 
 
+MEGA_MOE_BACKENDS = ("mega_moe", "deep_gemm_mega_moe")
+
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
@@ -368,7 +370,7 @@ def validate_context_parallel_roles(
     qcp_size: int,
     disaggregation_mode: str,
 ) -> None:
-    """Validate KVP/DCP roles and the PD-prefill-only QCP layout.
+    """Validate KVP/DCP roles and which engines may shard extend queries.
 
     Aggregated and PD decode engines require explicit DCP matching KVP.
     """
@@ -382,13 +384,14 @@ def validate_context_parallel_roles(
             f"or decode (got {disaggregation_mode!r})"
         )
     if qcp_size > 1:
-        if disaggregation_mode != "prefill":
+        # ModelConfig validates the target and draft after checkpoint resolution.
+        if disaggregation_mode != "prefill" and not (
+            disaggregation_mode == "null" and kvp_size == 1
+        ):
             raise ValueError(
                 "--query-context-parallel-size > 1 requires --disaggregation-mode "
-                f"prefill (got {disaggregation_mode!r}): the query shard is a "
-                "prefill-role layout whose decode arm runs every row on every "
-                "rank (the drafter's steps only), which no engine serving "
-                "steady-state decode should pay"
+                "prefill except for aggregated Qwen4 QSA with replicated KV "
+                f"(got {disaggregation_mode!r})"
             )
         if kvp_size not in (1, qcp_size):
             raise ValueError(
@@ -463,8 +466,8 @@ def validate_qcp(
 ) -> None:
     """Reject query-context-parallel layouts the first landing does not serve.
 
-    QCP shards an extend forward's rows over the attention TP group; the
-    decode arm serves only the drafter's steps, every row on every rank.
+    QCP shards an extend forward's rows over the attention TP group.
+    Decode runs on replicated rows, including the drafter's later steps.
     These are the layout gaps that rule; the role and size relations live in
     ``validate_context_parallel_roles``, the shard width in ``Mapping``, and
     the backend, device and KV-cache capabilities in ``AttnConfig``, which
@@ -865,9 +868,8 @@ class ServerArgs:
     # path on the mapping's kvp_size, which the drafter's steps on a sharded
     # prefill engine take as well.
     decode_context_parallel_size: int = 1
-    # Query context parallelism on the PD prefill role: shard every extend
-    # forward's rows over the attention TP group (1 = off; equals
-    # kv_parallel_size when on).
+    # Shard extend queries over attention TP. Aggregated Qwen4 QSA
+    # replicates history, while PD prefill may shard its KV pages.
     query_context_parallel_size: int = 1
     disable_deepseek_v41_token_blacklist: bool = False
     deepseek_v41_attention_query_swa_min_tokens: int = 4096
@@ -1316,10 +1318,9 @@ class ServerArgs:
             raise ValueError("DP-local CUDA graphs require CUDA graphs")
         if self.speculative_algorithm != "DSPARK":
             raise ValueError("DP-local CUDA graphs currently require DSPARK")
-        mega_moe_backends = ("mega_moe", "deep_gemm_mega_moe")
         if (
-            self.moe_backend not in mega_moe_backends
-            or (self.draft_moe_backend or self.moe_backend) not in mega_moe_backends
+            self.moe_backend not in MEGA_MOE_BACKENDS
+            or (self.draft_moe_backend or self.moe_backend) not in MEGA_MOE_BACKENDS
         ):
             raise ValueError(
                 "DP-local CUDA graphs require MegaMoE for both target and draft"
@@ -6916,14 +6917,16 @@ class ServerArgs:
             "--query-context-parallel-size",
             type=int,
             default=ServerArgs.query_context_parallel_size,
-            help="Query context parallelism (QCP) on the PD prefill role: shard "
-            "every extend forward's query rows over the attention TP group, rank "
-            "r computing a contiguous slice of the chunk's rows against the "
-            "gathered KV history of its requests. Requires --disaggregation-mode "
-            "prefill, must equal --attn-tp-size and keeps the prefill eager. "
+            help="Query context parallelism (QCP): shard each extend forward's "
+            "query rows over the attention TP group. Qwen4 QSA supports "
+            "aggregated serving with MegaMoE, replicated QSA heads and KV, "
+            "separate full-order decode batches and --disable-prefill-graph. "
+            "Other families require --disaggregation-mode prefill. QCP must "
+            "equal --attn-tp-size and keeps the prefill eager. "
             "--kv-parallel-size must be 1 or equal to it. GPU DSA attention "
-            "needs it equal to --kv-parallel-size and a bf16 KV cache; its "
-            "attention weights are head-replicated unless --attn-head-tp-size "
+            "needs it equal to --kv-parallel-size and a BF16 or packed MXFP8 "
+            "KV cache. Its attention weights are head-replicated unless "
+            "--attn-head-tp-size "
             "equals it, which shards them over the shard group. DeepSeek V4.1 "
             "keeps its attention weights head-replicated; this model-wide layout "
             "is separate from its operator-level "

@@ -57,7 +57,11 @@ from tokenspeed.runtime.utils.hf_transformers_utils import (
     model_loader_architectures,
     resolve_architecture,
 )
-from tokenspeed.runtime.utils.server_args import ServerArgs, kernel_override_env_key
+from tokenspeed.runtime.utils.server_args import (
+    MEGA_MOE_BACKENDS,
+    ServerArgs,
+    kernel_override_env_key,
+)
 from tokenspeed.runtime.utils.spec_block_geometry import (
     BLOCK_SPEC_ALGORITHMS,
     count_dspark_stages,
@@ -894,6 +898,7 @@ class ModelConfig:
         )
 
         self.hf_text_config = get_hf_text_config(self.hf_config)
+        self.qsa_qcp = self._resolve_qsa_qcp(server_args)
         if not is_draft_worker:
             _configure_inkling2_loop(server_args, self.hf_text_config)
         # A registered model states its own family facts; in-tree models
@@ -1237,6 +1242,58 @@ class ModelConfig:
 
         if server_args is not None and server_args.load_format == "extensible":
             override_model_config(self, server_args.ext_yaml)
+
+    def _resolve_qsa_qcp(self, args: ServerArgs) -> bool:
+        """Only a Qwen4 QSA target and its chain MTP head can share this layout."""
+        mapping = self.mapping
+        if mapping is None or not mapping.attn.has_qcp:
+            return False
+
+        arch = resolve_architecture(self.hf_config)
+        if args.disaggregation_mode != "null":
+            if not self.is_draft_worker and arch in QWEN4_ARCHITECTURES:
+                raise ValueError("Qwen4 QCP requires aggregated serving")
+            return False
+        if (
+            arch not in QWEN4_ARCHITECTURES
+            or (arch == "Qwen4ExpForCausalLMNextN") != self.is_draft_worker
+            or (self.is_draft_worker and args.speculative_algorithm != "MTP")
+            or getattr(self.hf_text_config, "indexer_n_heads", None) is None
+        ):
+            raise ValueError(
+                "--query-context-parallel-size > 1 requires --disaggregation-mode "
+                f"prefill except for aggregated Qwen4 QSA (got {arch})"
+            )
+        if self.is_draft_worker:
+            return True
+
+        if args.moe_backend not in MEGA_MOE_BACKENDS or args.all2all_backend != "none":
+            raise ValueError(
+                "Qwen4 QCP requires --moe-backend mega_moe --all2all-backend none"
+            )
+        if (
+            args.decode_monokernel
+            or args.speculative_draft_tree
+            or args.speculative_algorithm not in (None, "MTP")
+        ):
+            raise ValueError(
+                "Qwen4 QCP supports chain MTP or no speculation, without monokernels"
+            )
+        if not (args.disable_prefill_graph or args.enforce_eager):
+            raise ValueError("Qwen4 QCP requires --disable-prefill-graph")
+        width = mapping.attn.qcp_size
+        if (
+            mapping.has_pp
+            or mapping.attn.head_tp_size != 1
+            or mapping.linear_attn.tp_size != width
+            or mapping.moe.tp_size != 1
+            or mapping.moe.ep_size != width
+        ):
+            raise ValueError(
+                "Qwen4 QCP requires PP1, replicated QSA heads, GDN TP and EP "
+                "equal to QCP, and MoE TP1"
+            )
+        return True
 
     @property
     def tokenizer_kwargs(self) -> Mapping[str, object]:

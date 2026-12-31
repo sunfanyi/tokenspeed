@@ -1301,8 +1301,9 @@ Host-load wait, so the round first waits for the draft pool's whole Host
 load, as the target's replay does on a pool that does not declare
 `layer_accesses_wait_for_load`, and the decode-step replays skip the
 per-layer waits their capture noted (an eager step 0 has waited too).
-`begin_split_round` also resets the QSA draft steps' staged-key tags, which a
-narrowed step 0 resets otherwise. The steps replay the decode-steps graph of
+`begin_split_round` also resets the QSA draft steps' staged-key tags. In an
+unsplit round, step 0 resets them even when a query shard keeps all its local
+queries. The steps replay the decode-steps graph of
 the round's request count, and no other round replays it. No graph bakes a
 token bucket and a request count together, so a round of up to 16 requests
 replays at any token count. A mid chunk writes its draft cache and drafts
@@ -1448,7 +1449,7 @@ DSA NextN heads) never calls it — the step loop publishes for step 1+.
 The call is idempotent (a copy of a fixed tensor into the leaves'
 buffers), so it carries no single-layer restriction. `ForwardContext`
 carries no drafter tensors: `accept_lengths` and `draft_seq_lens_buf` are
-gone, the handle's presence is the step-0 discriminator, and no model
+gone, the handle's presence identifies row narrowing, and no model
 computes or edits seq_lens.
 
 Both steps run unconditionally — there is no per-drafter opt-out. What makes
@@ -2806,10 +2807,9 @@ memory use and performance in addition to kernel correctness.
 
 ## Query context parallelism
 
-`--query-context-parallel-size N` (`mapping.attn.qcp_*`, `N ==
-attn.tp_size == attn.kvp_size`) shards every extend forward of a PD prefill
-engine over the attention TP group, over the pages `--kv-parallel-size N`
-shards. One forward, one path: the scheduler plans the whole
+For GPU DSA, `--query-context-parallel-size N` (`mapping.attn.qcp_*`,
+`N == attn.tp_size == attn.kvp_size`) shards every extend forward of a PD
+prefill engine over the attention TP group and its KV pages. The scheduler plans the whole
 chunk on every rank, the executor builds a `QueryShardPlan` from the request
 lengths (`execution/query_shard.py`) and puts it on
 `ForwardContext.query_shard`. The shard is zigzag per request: every
@@ -2847,6 +2847,26 @@ row-layout and request-history consumers; API 3 adapters are incompatible.
 indices (use `device="cpu"` for host-only plans).
 The CPU permutation tables are `span_to_gather_cpu` and `gather_to_span_cpu`;
 their target-device copies are `span_to_gather` and `gather_to_span`.
+
+Qwen4 QSA uses the same zigzag plan for aggregated prefill with
+replicated KV. Each rank keeps its attention queries local and gathers raw
+K/V in request order. The prologue writes the full span, even on a rank
+with no queries. It uses the local rows' original positions for query RoPE.
+The indexer gathers index QK and selects local queries before top-k.
+
+PLE processes the complete span so that convolution taps and checkpoints
+follow request order. GDN scans the span by head and reduce-scatters the
+projected rows back to their owners. Hyperconnections and MegaMoE operate
+on local rows.
+A pure decode step uses the usual replicated token layout. MegaMoE slices
+those rows before dispatch and gathers the outputs again. Padded replay
+therefore skips whole-batch live counts only on this split decode layout.
+MTP consumes the target's owned HC rows on its first extend step and gathers
+only the sampled rows at the model exit. Its QSA cache writes use the full
+chronological positions, while its ordinary BF16 MoE gathers owner rows and
+reduce-scatters expert outputs. Subsequent draft steps and target verify
+use the existing decode path and CUDA graphs. QCP prefill stays eager;
+MTP index sharing across iterations is currently unsupported under QCP.
 
 Adapter migration: a query shard no longer exposes a contiguous range
 (`local_slice`, `local_start`, `local_end`). Use `local_row_ids` for device
@@ -3146,12 +3166,12 @@ backend declares `CudaGraphSupport(prefill_graph=False)` under a query shard
 and the executor never captures one (it also refuses to replay a prefill
 graph for a sharded forward). A graph-capable form needs equal padding on
 every rank so the gathers are even collectives inside the captured segment.
-Each rule lives once: the prefill role and `--kv-parallel-size` equal to the
-shard in `validate_context_parallel_roles`; MIXED rounds, attention DP and
-dense / MoE groups that are neither 1 nor the attention TP width in
-`validate_qcp`; the shard width (`N == attn.tp_size`) in `Mapping`; and the
-attention family (GPU DSA), device, and KV cache (bf16: the gathered write is
-`latent_store`, native rows only) in `AttnConfig`, which sees them resolved.
+At startup, `Mapping` fixes the query group to the attention TP width.
+`validate_qcp` rejects mixed batches, attention DP and incompatible dense
+or MoE groups. `validate_context_parallel_roles` allows aggregated QCP
+only with replicated KV. After checkpoint resolution, `ModelConfig` checks
+the Qwen4 QSA target, its layout and any chain MTP head. `AttnConfig`
+checks the resolved device and KV format for each attention family.
 
 ## Runtime sizes reuse binaries
 

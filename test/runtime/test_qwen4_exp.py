@@ -622,15 +622,21 @@ def _qsa_router(
 
 
 def _qsa_root(
-    *, kernel_page_size: int | None, max_bs: int, spec: int, is_draft: bool
+    *,
+    kernel_page_size: int | None,
+    max_bs: int,
+    spec: int,
+    is_draft: bool,
+    device: str = "cpu",
 ) -> Qwen4ExpBackend:
     config = _qsa_config(kernel_page_size=kernel_page_size, max_bs=max_bs, spec=spec)
     config.is_draft = is_draft
+    config.device = device
     router = attention_registry.create_paged_router(
         config, AttentionArch.MHA, backend_name="qsa"
     )
     pool = make_qsa_pool_for_layers(
-        device="cpu",
+        device=device,
         layer_ids=(3,),
         field_layer_offset=0,
         num_layers=4,
@@ -652,18 +658,19 @@ def _qsa_extend_round(
     query_lengths: list[int],
 ) -> None:
     bs = len(seq_lens)
+    device = block_tables[FULL_ATTENTION].device
     seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
     lengths = torch.tensor(query_lengths, dtype=torch.int32)
     router.init_forward_metadata(
         bs,
         bs,
-        torch.arange(1, bs + 1, dtype=torch.int32),
-        seq_lens,
+        torch.arange(1, bs + 1, dtype=torch.int32, device=device),
+        seq_lens.to(device),
         ForwardMode.EXTEND,
         block_tables=block_tables,
-        extend_seq_lens=lengths,
+        extend_seq_lens=lengths.to(device),
         extend_seq_lens_cpu=lengths,
-        extend_prefix_lens=seq_lens - lengths,
+        extend_prefix_lens=(seq_lens - lengths).to(device),
         extend_prefix_lens_cpu=seq_lens - lengths,
         extend_replay_lens_cpu=torch.zeros_like(seq_lens),
         extend_prompt_lens_cpu=seq_lens,
@@ -890,7 +897,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
         )
     )
 
-    indexer._project_qk_raw = lambda hidden: (
+    indexer._project_qk_raw = lambda hidden, *, key_rows=None: (
         torch.zeros((2, 1)),
         torch.ones((2, 1, 1)),
     )
@@ -941,6 +948,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
         num_extends=2,
         forward_mode=ForwardMode.EXTEND,
         draft_narrowing=None,
+        query_shard=None,
         attn_backend=backend,
         token_to_kv_pool=pool,
     )
@@ -1001,7 +1009,10 @@ def test_qsa_forward_uses_indexer_verify_state_without_model_binding(
     indexer.compress_ratio = 4
     pool = SimpleNamespace(layerwise_load_tracker=None)
     indexer.cache_fields = lambda pool: (None, torch.empty(0), None)
-    indexer._project_qk_raw = lambda hidden: (hidden, hidden[:, None, :])
+    indexer._project_qk_raw = lambda hidden, *, key_rows=None: (
+        hidden,
+        hidden[:, None, :],
+    )
     selection_widths = []
 
     def select(q, *args, **kwargs):
@@ -1013,6 +1024,7 @@ def test_qsa_forward_uses_indexer_verify_state_without_model_binding(
     draft_scratch = tuple(torch.empty(2) for _ in range(3))
     indexer.draft_scratch = lambda *args: draft_scratch
     prepared = SimpleNamespace(
+        query_shard=None,
         logical_positions=torch.arange(8),
         request_indices=torch.zeros(8, dtype=torch.int64),
         qsa_locs=torch.ones(8, dtype=torch.int32),
@@ -1127,6 +1139,7 @@ def test_qwen4_exp_qsa_reuses_per_forward_metadata_across_layers(monkeypatch) ->
         bs=2,
         forward_mode=ForwardMode.EXTEND,
         attn_backend=backend,
+        query_shard=None,
     )
     outputs = (
         torch.tensor([4, 5, 6, 7, 8, 9, 10, 11]),
@@ -1270,7 +1283,9 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
         target_capture_sink=None,
     )
     layer._project_qkv = lambda hidden: (q, k, v, None)
-    layer.indexer = (lambda hidden, positions, context: topk) if sparse else None
+    layer.indexer = (
+        (lambda hidden, positions, context, *, key_rows=None: topk) if sparse else None
+    )
     layer.o_proj = lambda hidden: (hidden, None)
     attn_mode = ForwardMode.DECODE if narrow and not sparse else mode
     round_ctx = ctx
@@ -1326,17 +1341,17 @@ def test_qwen4_exp_nextn_compacts_context_topk_for_mtp_decode() -> None:
     torch.testing.assert_close(decode_topk, rows[[2, 5]])
 
 
-def _qsa_cache_test_indexer(device: str = "cuda"):
+def _qsa_cache_test_indexer(device: str = "cuda", *, head_dim: int = 2):
     indexer = object.__new__(QSAIndexer)
     torch.nn.Module.__init__(indexer)
-    indexer.index_head_dim = 2
+    indexer.index_head_dim = head_dim
     indexer.compress_ratio = 4
     indexer.compressed_token_page_size = 256
     indexer.recent_page_size = 64
     indexer.token_topk = 8
     indexer.block_topk = 2
     indexer.k_layernorm = SimpleNamespace(
-        gemma_weight=torch.ones(2, device=device),
+        gemma_weight=torch.ones(head_dim, device=device),
         variance_epsilon=0.0,
     )
     # Identity neox RoPE table: cos == 1, sin == 0 for every position.
@@ -1349,8 +1364,8 @@ def _qsa_cache_test_indexer(device: str = "cuda"):
         rotary_dim=2,
         mrope_section=None,
     )
-    raw = torch.zeros((3, 4, 1, 2), dtype=torch.float32, device=device)
-    compressed = torch.zeros((3, 64, 1, 2), dtype=torch.float32, device=device)
+    raw = torch.zeros((3, 4, 1, head_dim), dtype=torch.float32, device=device)
+    compressed = torch.zeros((3, 64, 1, head_dim), dtype=torch.float32, device=device)
     rope_positions = torch.zeros((3, 3), dtype=torch.int64, device=device)
     indexer.cache_fields = lambda pool: (raw, compressed, rope_positions)
     indexer._draft_scratch = {}
@@ -2041,28 +2056,11 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
     assert kwargs["k_scale"] == unit and kwargs["v_scale"] == unit
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("query_width", [None, 1, 4])
-@pytest.mark.parametrize("fp8_query", [False, True], ids=["bf16", "fp8"])
-def test_qsa_passes_logical_selection_to_kernel(
-    query_width: int | None, fp8_query: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _qsa_cuda_backend(cache_dtype: torch.dtype, spec_tokens: int):
     from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
-
-    from tokenspeed_kernel.numerics.torch.attention.qsa import (
-        torch_qsa_fp8_single_tile,
-        torch_qsa_selected_attention,
-    )
-    from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
-    from tokenspeed_kernel.platform import ArchVersion, current_platform
-    from tokenspeed_kernel.selection import kernel_override
 
     from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 
-    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
-        pytest.skip("PrimTS QSA requires SM100 or SM103")
-    cache_dtype = torch.float8_e4m3fn if fp8_query else torch.bfloat16
-    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY", "1" if fp8_query else "0")
     plan = make_mha_memory_plan(
         size=512,
         prefix_granularity=64,
@@ -2089,7 +2087,7 @@ def test_qsa_passes_logical_selection_to_kernel(
         attn_tp_size=1,
     )
     config = replace(
-        _qsa_config(kernel_page_size=64, max_bs=2, spec=query_width or 4),
+        _qsa_config(kernel_page_size=64, max_bs=2, spec=spec_tokens),
         device="cuda",
         kv_cache_dtype=cache_dtype,
         context_len=512,
@@ -2101,6 +2099,32 @@ def test_qsa_passes_logical_selection_to_kernel(
     root = Qwen4ExpBackend(config, router, None, None)
     root.set_cache_pool(pool)
     root.init_cuda_graph_state(2)
+    return root, router, pool, plan
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("query_width", [None, 1, 4])
+@pytest.mark.parametrize("fp8_query", [False, True], ids=["bf16", "fp8"])
+def test_qsa_passes_logical_selection_to_kernel(
+    query_width: int | None, fp8_query: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test.runtime.cache_pool_test_utils import make_pool
+
+    from tokenspeed_kernel.numerics.torch.attention.qsa import (
+        torch_qsa_fp8_single_tile,
+        torch_qsa_selected_attention,
+    )
+    from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+    from tokenspeed_kernel.selection import kernel_override
+
+    from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
+
+    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
+        pytest.skip("PrimTS QSA requires SM100 or SM103")
+    cache_dtype = torch.float8_e4m3fn if fp8_query else torch.bfloat16
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY", "1" if fp8_query else "0")
+    root, router, pool, plan = _qsa_cuda_backend(cache_dtype, query_width or 4)
     backend = router.leaves[FULL_ATTENTION]
     lengths = (3, 2) if query_width is None else (query_width, query_width)
     rows = sum(lengths)
@@ -4515,7 +4539,7 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         ctx.attn_backend.sparse_topk.qsa_selection = QSASelection(slots, slots, 4)
         return slots
 
-    def prologue(q, k, v, positions, ctx):
+    def prologue(q, k, v, positions, ctx, *, key_rows=None):
         cache.copy_((k + v).reshape_as(cache))
         return GQAPrologueOutput(q=q * 2, k=None, v=None)
 

@@ -53,6 +53,7 @@ from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.distributed.comm_manager import gather_query_rows
 from tokenspeed.runtime.distributed.comm_ops import (
     token_all_gather,
     token_all_gather_rows,
@@ -77,13 +78,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class QueryShardGather:
-    """Where a query shard's latent rows come together before the KV write.
+    """Where a query shard gathers the rows for a full-span cache write.
 
-    Under query context parallelism every rank rotates its own rows and the
-    prologue all-gathers the rotated latent over ``group`` (per-rank counts
-    ``plan.row_counts``) and puts it in span order (``plan.to_span_order``)
-    before the owner-masked store of the whole extend span, so page ownership
-    stays independent of the query shard.
+    MLA gathers rotated latents. QSA gathers raw K/V before normalization
+    and rotation so each cache write uses the original projection precision.
 
     Attributes:
         plan: The forward's shard plan (``ctx.query_shard``).
@@ -382,16 +380,38 @@ class PagedAttention(nn.Module):
         v: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
+        *,
+        key_rows: QueryShardGather | None = None,
     ) -> GQAPrologueOutput:
         """Run a GQA layer's prologue alone: prepare ``q`` and write K/V.
 
-        :meth:`forward` calls this before core attention; a narrowed draft step
-        calls it and then attends its live rows.
-
-        Returns:
-            The prepared query, and the key/value rows unless the forward
-            decodes (decode attention reads the cache).
+        With ``key_rows``, Q/K/V are local projections and positions cover the
+        full span. Only local queries are returned, including on empty shards.
+        Otherwise prefill also returns the prepared K/V rows.
         """
+        if key_rows is None:
+            cache = self._write_target(q, ctx)
+        else:
+            plan = key_rows.plan
+            kv = gather_query_rows(torch.cat((k, v), dim=-1), plan, key_rows.group)
+            cache = self._write_target(kv, ctx)
+            norm, rotary = self.head_steps(positions)
+            # The Triton prologue supports KV-only writes with zero query heads.
+            gqa_prologue(
+                kv.new_empty((plan.total_rows, 0)),
+                *kv.chunk(2, dim=-1),
+                norm=norm,
+                rotary=rotary,
+                cache=cache,
+                query_dtype=q.dtype,
+                return_kv=False,
+                solution="triton",
+                override=None,
+            )
+            # The local query pass must not write the cache a second time.
+            cache = replace(cache, slots=cache.slots[:0])
+            positions = positions.index_select(-1, plan.local_row_ids)
+
         norm, rotary = self.head_steps(positions)
         return gqa_prologue(
             q,
@@ -399,9 +419,9 @@ class PagedAttention(nn.Module):
             v,
             norm=norm,
             rotary=rotary,
-            cache=self._write_target(q, ctx),
+            cache=cache,
             query_dtype=ctx.attn_backend.query_dtype(self, ctx.forward_mode, q.dtype),
-            return_kv=not ctx.forward_mode.is_decode(),
+            return_kv=key_rows is None and not ctx.forward_mode.is_decode(),
             solution=None,
             override=None,
         )

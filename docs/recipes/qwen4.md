@@ -39,3 +39,20 @@ including the MTP layer, in BF16.
 The draft quantization flags apply only to the draft steps, with an FP8 LM
 head copy and MXFP4 draft experts. They don't change the target's
 verification.
+
+## Query context parallelism
+
+For a Qwen4 QSA checkpoint with MegaMoE-compatible experts, use these
+settings for aggregated serving on eight ranks.
+
+```bash
+--attn-tp-size 8 --query-context-parallel-size 8 --ep-size 8 \
+--lm-head-tp-size 8 --data-parallel-size 1 --moe-backend mega_moe \
+--all2all-backend none --disable-prefill-graph
+```
+
+Each rank processes its own prefill query rows and stores the full KV
+history in BF16 or FP8 E4M3. Keep prefill and decode batches separate.
+For chain MTP, set `index_share_for_mtp_iteration` to `false` and select
+a draft backend compatible with the draft weights, such as
+`--draft-moe-backend flashinfer_cutlass` for BF16 experts where available.

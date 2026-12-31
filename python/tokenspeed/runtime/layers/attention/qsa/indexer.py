@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
+from tokenspeed.runtime.distributed.comm_manager import gather_query_rows
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     break_point,
@@ -61,6 +62,7 @@ from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
 )
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import envs
@@ -170,10 +172,14 @@ class QSAIndexer(nn.Module):
         rope_positions = pool.arena.field(qsa_rope_position_field(layer_id))
         return raw, compressed, rope_positions
 
-    def _project_qk_raw(self, hidden_states):
-        """Project packed raw index queries and keys without materializing copies."""
+    def _project_qk_raw(
+        self, hidden_states, *, key_rows: QueryShardGather | None = None
+    ):
+        """Project index Q/K and restore span order for the fused cache write."""
 
         qk, _ = self.index_qk_proj(hidden_states)
+        if key_rows is not None:
+            qk = gather_query_rows(qk, key_rows.plan, key_rows.group)
         q, k = qk.split(
             [
                 self.index_n_heads * self.index_head_dim,
@@ -492,6 +498,8 @@ class QSAIndexer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
+        *,
+        key_rows: QueryShardGather | None = None,
     ) -> torch.Tensor | DeferredQSASlots:
         """Top-k sparse cache slots for this layer, one eager graph break.
 
@@ -512,7 +520,7 @@ class QSAIndexer(nn.Module):
                 if positions.ndim == 2
                 else positions[:num_real]
             )
-        raw_q, token_k = self._project_qk_raw(hidden_states)
+        raw_q, token_k = self._project_qk_raw(hidden_states, key_rows=key_rows)
         return self.forward_projected(raw_q, token_k, positions, ctx)
 
     def forward_projected(
@@ -545,15 +553,19 @@ class QSAIndexer(nn.Module):
             and not backend.is_draft
         )
         is_draft = backend.is_draft
-        is_draft_first_step = is_draft and ctx.draft_narrowing is not None
+        narrow_draft = is_draft and ctx.draft_narrowing is not None
+        # QCP keeps all local queries at step zero, but starts a new draft ring.
+        is_draft_first_step = narrow_draft or (is_draft and ctx.query_shard is not None)
         is_draft_decode_step = (
             is_draft and ctx.draft_narrowing is None and ctx.forward_mode.is_decode()
         )
         draft_scratch = None
         if is_draft_decode_step and token_k.shape[0] != ctx.bs:
             raise RuntimeError("QSA draft decode requires one row per request")
-        if is_draft_first_step or is_draft_decode_step:
+        if narrow_draft or is_draft_decode_step:
             draft_scratch = self.draft_scratch(ctx.bs, token_k.dtype, token_k.device)
+        elif is_draft_first_step:
+            draft_scratch = self._draft_scratch.get((ctx.bs, token_k.device))
         layout = qsa_forward_layout(
             ctx,
             num_rows,
@@ -568,9 +580,8 @@ class QSAIndexer(nn.Module):
         requests = layout.request_indices
         qsa_locs = layout.qsa_locs
         recent_locs = layout.recent_locs
-        complete_blocks = layout.complete_blocks
         write_mask = None
-        if is_draft_first_step:
+        if narrow_draft:
             # Layout uses the target's verify window. The draft then publishes
             # its accepted frontier for the write mask and the live attention.
             ctx.draft_narrowing.publish_accepted_prefix()
@@ -615,20 +626,23 @@ class QSAIndexer(nn.Module):
             return shared_topk[:num_rows]
         if q is None:
             raise RuntimeError("QSA fused query preparation did not return queries")
+        if ctx.query_shard is not None:
+            q = q.index_select(0, ctx.query_shard.local_row_ids)
+        query_rows = layout.query_shard or layout
         live_page_counts = backend.page_counts_for_topk(
-            ctx, num_rows, layout.queries_per_request
+            ctx, q.shape[0], query_rows.queries_per_request
         )
         selection = self._select(
             q,
-            logical,
-            requests,
+            query_rows.logical_positions,
+            query_rows.request_indices,
             layout.qsa_page_table,
             layout.full_page_table,
             compressed,
             full_page_size=layout.full_kernel_page_size,
-            complete_blocks=complete_blocks,
-            queries_per_request=layout.queries_per_request,
-            defer_slots=root.uses_logical_qsa_prefill(num_rows)
+            complete_blocks=query_rows.complete_blocks,
+            queries_per_request=query_rows.queries_per_request,
+            defer_slots=root.uses_logical_qsa_prefill(q.shape[0])
             and _can_defer_slots(
                 ctx,
                 q,

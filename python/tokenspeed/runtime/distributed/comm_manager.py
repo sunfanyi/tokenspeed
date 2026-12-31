@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import math
 from collections.abc import Callable, Sequence
 
 import torch
@@ -26,6 +27,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce,
     all_to_all_transpose,
     quantized_allreduce_selected,
+    reduce_scatter,
     token_all_gather,
     token_all_gather_rows,
     token_reduce_scatter,
@@ -40,6 +42,37 @@ from tokenspeed.runtime.execution.query_shard import QueryShardPlan, scatter_cou
 from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
 
 IRIS_PREFILL_TWO_SHOT_MIN_ROWS = 384
+
+
+def gather_query_rows(
+    x: torch.Tensor, plan: QueryShardPlan, group: Group
+) -> torch.Tensor:
+    """Gather each rank's owned rows and return the full, chronological span."""
+    if x.ndim == 0 or x.shape[0] != plan.local_rows or len(group) != plan.size:
+        raise ValueError(
+            f"query shard {plan.rank}/{plan.size} expects {plan.local_rows} local "
+            f"rows, got shape {tuple(x.shape)} and group {group}"
+        )
+    shape = (plan.total_rows, *x.shape[1:])
+    width = math.prod(x.shape[1:])
+    if not plan.total_rows or not width:
+        return x.new_empty(shape)
+    rows = x.reshape(plan.local_rows, width)
+    gathered = token_all_gather_rows(rows, group, list(plan.row_counts))
+    return plan.to_span_order(gathered).reshape(shape)
+
+
+def reduce_query_rows(
+    partial: torch.Tensor, plan: QueryShardPlan, group: Group
+) -> torch.Tensor:
+    """Reduce chronological GDN projections [tokens, hidden] to their owners."""
+    if not plan.total_rows:
+        return partial
+    ordered = plan.to_gather_order(partial)
+    # Equal shards already have the dense layout required by reduce-scatter.
+    if min(plan.row_counts) == max(plan.row_counts):
+        return reduce_scatter(ordered, group)
+    return token_reduce_scatter(ordered, group, list(plan.row_counts))
 
 
 def gather_sampled_rows(

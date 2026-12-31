@@ -354,7 +354,9 @@ def test_qsa_state_refreshes_layout_and_commits_live_verify_rows(
         gid: torch.tensor([[1], [2]], dtype=torch.int32, device="cuda")
         for gid in pool.paged_group_ids
     }
-    ctx = SimpleNamespace(bs=2, forward_mode=ForwardMode.DECODE, attn_backend=backend)
+    ctx = SimpleNamespace(
+        bs=2, forward_mode=ForwardMode.DECODE, attn_backend=backend, query_shard=None
+    )
 
     def refresh(actual_bs: int) -> None:
         backend.sparse_topk.qsa_metadata = object()
@@ -857,7 +859,9 @@ def test_qsa_extend_table_bound_includes_prefix_and_mixed_decode(
         lambda *args, **kwargs: (torch.zeros(total_rows, dtype=torch.int32),) * 5,
     )
     layout = qsa_forward_layout(
-        SimpleNamespace(bs=bs, forward_mode=ForwardMode.MIXED, attn_backend=root),
+        SimpleNamespace(
+            bs=bs, forward_mode=ForwardMode.MIXED, attn_backend=root, query_shard=None
+        ),
         total_rows,
         compressed_token_page_size=256,
         recent_page_size=64,
@@ -943,7 +947,11 @@ def test_qsa_draft_narrowing_preserves_layout_and_updates_the_frontier(
 
     monkeypatch.setattr(metadata_module, "qwen4_exp_qsa_prepare_metadata", prepare)
     ctx = SimpleNamespace(
-        attn_backend=root, bs=2, num_extends=1, forward_mode=ForwardMode.MIXED
+        attn_backend=root,
+        bs=2,
+        num_extends=1,
+        forward_mode=ForwardMode.MIXED,
+        query_shard=None,
     )
     kwargs = dict(
         compressed_token_page_size=256,

@@ -618,7 +618,9 @@ def test_mlp_tail_fusion_preserves_intervening_operations(
     model = _tail_fusion_model(dtype, boundary, 3)
     ids = torch.arange(4, device="cuda")
     positions = ids.clone()
-    ctx = SimpleNamespace(forward_mode=ForwardMode.DECODE, input_num_tokens=4)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE, input_num_tokens=4, query_shard=None
+    )
     deepstack = (
         torch.randn(4, 96, device="cuda", dtype=dtype)
         if boundary == "deepstack"
@@ -630,7 +632,7 @@ def test_mlp_tail_fusion_preserves_intervening_operations(
             input_ids=ids,
             positions=positions,
             ctx=ctx,
-            input_embeds=None,
+            input_embeds=model.embed_tokens(ids),
             pp_proxy_tensors=None,
             input_deepstack_embeds=deepstack,
         )
@@ -672,6 +674,7 @@ def test_mlp_tail_fusion_graph_replay_keeps_current_residual(
     model = _tail_fusion_model(torch.bfloat16, "none", layer_count)
     ids = torch.arange(rows, device="cuda")
     ctx = SimpleNamespace(
+        query_shard=None,
         forward_mode=ForwardMode.IDLE if rows == 0 else ForwardMode.DECODE,
         input_num_tokens=rows,
     )

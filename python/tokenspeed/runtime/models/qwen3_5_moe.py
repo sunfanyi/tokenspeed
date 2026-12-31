@@ -236,11 +236,14 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                     "Qwen3.5 MegaMoE requires trivial expert placement without "
                     "EPLB or redundant experts"
                 )
-            if mapping.attn.tp_size == mapping.moe.tp_ep_size:
+            if mapping.attn.tp_size == mapping.moe.tp_ep_size and not (
+                mapping.attn.has_qcp
+                and mapping.moe.tp_size == 1
+                and mapping.attn.qcp_group == mapping.moe.ep_group
+            ):
                 raise ValueError(
-                    "Qwen3.5 MegaMoE requires scattered MoE rows: attention TP must "
-                    "differ from MoE TP*EP; TP8/EP8 is unsupported. Use DP4/TP2/EP8 "
-                    "or DP8/TP1/EP8."
+                    "MegaMoE requires scattered MoE rows: equal attention TP and "
+                    "MoE TP*EP widths need EP over the query shard group"
                 )
         self.comm_manager = CommManager(
             mapping=mapping,
@@ -248,7 +251,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             is_moe=True,
             prev_is_moe=_is_moe_layer(layer_index - 1, config),
             dense_batch_invariant=False,
-            query_sharded=False,
+            query_sharded=mapping.attn.has_qcp,
         )
 
         if self.tp_size > config.num_experts:
@@ -363,7 +366,11 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         max_num_tokens_per_gpu: int,
         ctx: ForwardContext,
     ) -> torch.Tensor:
-        """Route already-scattered rows, including empty collective owners."""
+        """Route each token once and return the row layout of the caller."""
+        # QCP already owns distinct rows on extend. Only replicated decode
+        # rows need slicing before dispatch and gathering after combine.
+        if self.comm_manager.query_sharded:
+            hidden_states = self.comm_manager.slice_scattered_rows(hidden_states, ctx)
         num_tokens = hidden_states.shape[0]
         if num_tokens > 0:
             router_logits, _ = self.gate(hidden_states)
@@ -408,6 +415,8 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 shared_output,
                 output,
             )
+        if self.comm_manager.query_sharded:
+            return self.comm_manager.gather_scattered_rows(output, ctx)
         return output
 
     def _try_router_quantization(self, hidden_states, ctx):

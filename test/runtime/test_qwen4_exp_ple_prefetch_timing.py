@@ -49,7 +49,9 @@ class _RecordingLayer(torch.nn.Module):
     def prefetches_ple(self, rows: int, ctx: object) -> bool:
         return self.ple is not None
 
-    def forward(self, positions, hidden_states, residual, ctx, input_ids):
+    def forward(
+        self, positions, hidden_states, residual, ctx, input_ids, aux_hidden_states
+    ):
         self.events.append(("layer", self.layer_id, ctx))
         return hidden_states, residual
 
@@ -88,13 +90,14 @@ def test_qwen4_exp_prefetch_starts_at_preceding_layer(
     )
     model.hyper_connection_mixer = _RecordingMixer()
     model.monokernel_state = None
+    model.layers_to_capture = set()
     capture = _RecordingCapture() if capturing else None
     monkeypatch.setattr(
         qwen4_exp_module.BreakableCapture,
         "current",
         classmethod(lambda cls: capture),
     )
-    ctx = object()
+    ctx = SimpleNamespace(query_shard=None)
     live_ctx = [ctx]
     monkeypatch.setattr(qwen4_exp_module, "current_forward_ctx", lambda: live_ctx[0])
     input_ids = torch.arange(2)

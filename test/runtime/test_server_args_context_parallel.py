@@ -21,8 +21,8 @@
 """The three context-parallel flags: ``--kv-parallel-size`` (KVP, the sharded
 page storage of an aggregated or PD engine), ``--decode-context-parallel-size``
 (DCP, the decode compute over it) and ``--query-context-parallel-size`` (QCP,
-the prefill role's query-row sharding over it) -- which roles take them, how
-they relate, and the QCP layouts the first landing refuses."""
+prefill query-row sharding) -- which roles take them, how they relate, and
+which QCP layouts are supported."""
 
 from __future__ import annotations
 
@@ -397,20 +397,17 @@ def _dsa_attn_config(**overrides):
     return AttnConfig(**kwargs)
 
 
-def test_the_attention_config_pins_query_sharding_to_a_bf16_native_cache():
-    """The sharded KV write stores gathered rows with ``latent_store``, which
-    writes native rows only: an FP8 / MXFP8 / per-token-head cache is refused
-    where the config is built -- the one place that sees the resolved cache
-    dtype -- not at the first write."""
+def test_dsa_query_sharding_requires_native_bf16_or_packed_mxfp8():
     import torch
 
     assert _dsa_attn_config().qcp_size == 2
+    _dsa_attn_config(kv_cache_dtype=torch.uint8, kv_cache_mxfp8=True)
     for overrides in (
         {"kv_cache_dtype": torch.float8_e4m3fn},
         {"kv_cache_dtype": torch.float8_e4m3fn, "kv_cache_mxfp8": True},
         {"kv_cache_quant_method": "per_token_head"},
     ):
-        with pytest.raises(ValueError, match="bf16 KV cache"):
+        with pytest.raises(ValueError, match="bf16 or packed MXFP8 KV cache"):
             _dsa_attn_config(**overrides)
     # Off, the same caches are allowed.
     _dsa_attn_config(
