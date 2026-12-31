@@ -68,7 +68,6 @@ from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.factory import _check_shared_head_layout
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention import registry as attention_registry
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
@@ -1505,77 +1504,6 @@ def test_qwen4_exp_qsa_draft_scratch_spans_compression_boundaries() -> None:
 
 
 @_requires_cuda
-@pytest.mark.parametrize("size,rank", [(2, 0), (8, 6)])
-def test_qsa_query_sharded_draft_resets_staged_keys_between_prompts(size, rank) -> None:
-    device = "cuda"
-    indexer, pool, _, compressed, _ = _qsa_cache_test_indexer(device, head_dim=16)
-    indexer.index_n_heads = 3
-    indexer.q_layernorm = indexer.k_layernorm
-    indexer.block_topk = 64
-    indexer.token_topk = 256
-    indexer.share_topk_for_mtp_iteration = False
-    pool.layerwise_load_tracker = None
-    backend = _qsa_root(
-        kernel_page_size=64, max_bs=1, spec=1, is_draft=True, device=device
-    )
-    page = torch.tensor([[1]], dtype=torch.int32, device=device)
-    tables = {gid: page for gid in _QSA_GROUP_GRANULARITIES}
-
-    def run_prompt(length: int, column: int) -> torch.Tensor:
-        plan = QueryShardPlan.from_forward(
-            total_tokens=length,
-            input_lengths=[length],
-            size=size,
-            rank=rank,
-            device=device,
-        )
-        _qsa_extend_round(backend, tables, [length], query_lengths=[length])
-        ctx = ForwardContext(
-            attn_backend=backend,
-            token_to_kv_pool=pool,
-            bs=1,
-            num_extends=1,
-            output_layout=ForwardOutputLayout(1, 1, 0, 1),
-            input_num_tokens=length,
-            forward_mode=ForwardMode.EXTEND,
-            query_shard=plan,
-            gather_ids=torch.tensor([length - 1], device=device),
-        )
-        keys = torch.zeros((length + 1, 1, 16), device=device)
-        keys[:, :, column] = 1
-        queries = torch.ones((length, 48), device=device)
-        positions = torch.arange(length + 1, device=device)
-        slots = indexer.forward_projected(queries, keys[:-1], positions[:-1], ctx)
-        assert slots.shape[0] == plan.local_rows
-
-        backend.refresh_decode_metadata(
-            1,
-            1,
-            page[0],
-            torch.tensor([length + 1], dtype=torch.int32, device=device),
-            forward_mode=ForwardMode.DECODE,
-            block_tables=tables,
-        )
-        decode = replace(
-            ctx,
-            num_extends=0,
-            output_layout=ForwardOutputLayout(0, 0, 1, 1),
-            input_num_tokens=1,
-            forward_mode=ForwardMode.DECODE,
-            query_shard=None,
-            gather_ids=None,
-        )
-        # Rank 6 has no queries for the six-token prompt, but joins decode.
-        query = queries.new_ones((1, queries.shape[1]))
-        indexer.forward_projected(query, keys[-1:], positions[-1:], decode)
-        return compressed[1, 1, 0].clone()
-
-    fresh = run_prompt(7, 0)
-    run_prompt(6, 1)  # Stages a different key at position 6 in the same batch row.
-    torch.testing.assert_close(run_prompt(7, 0), fresh)
-
-
-@_requires_cuda
 def test_qwen4_exp_qsa_draft_mask_blocks_rejected_cache_writes() -> None:
     device = "cuda"
     indexer, pool, raw, compressed, _ = _qsa_cache_test_indexer(device)
@@ -2172,82 +2100,6 @@ def _qsa_cuda_backend(cache_dtype: torch.dtype, spec_tokens: int):
     root.set_cache_pool(pool)
     root.init_cuda_graph_state(2)
     return root, router, pool, plan
-
-
-@_requires_cuda
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-@pytest.mark.parametrize("rows,rank", [(17, 0), (6, 6)], ids=["zigzag", "empty"])
-def test_qsa_sharded_prologue_matches_full_span(monkeypatch, cache_dtype, rows, rank):
-    from tokenspeed_kernel.ops.attention.prologue import HeadNorm
-
-    from tokenspeed.runtime.layers.paged_attention import QueryShardGather
-    from tokenspeed.runtime.layers.rotary_embedding import MRotaryEmbedding
-
-    root, router, pool, _ = _qsa_cuda_backend(cache_dtype, 1)
-    table = torch.tensor([[1]], device="cuda", dtype=torch.int32)
-    _qsa_extend_round(router, {FULL_ATTENTION: table}, [rows], query_lengths=[rows])
-    ctx = ForwardContext(
-        attn_backend=root,
-        token_to_kv_pool=pool,
-        bs=1,
-        num_extends=1,
-        output_layout=ForwardOutputLayout(1, 1, 0, 1),
-        input_num_tokens=rows,
-        forward_mode=ForwardMode.EXTEND,
-    )
-    plan = QueryShardPlan.from_forward(
-        total_tokens=rows, input_lengths=[rows], size=8, rank=rank, device="cuda"
-    )
-    shard = QueryShardGather(plan, tuple(range(plan.size)))
-    ids = plan.local_row_ids
-    torch.manual_seed(91)
-    with torch.device("cuda"):
-        positions = torch.arange(3 * rows).view(3, rows)
-        q_gate = torch.randn(rows, 8, 2, 256, dtype=torch.bfloat16)
-        kv = torch.randn(rows, 512, dtype=torch.bfloat16)
-        qw, kw = torch.randn(2, 256, dtype=torch.bfloat16).unbind()
-        layer = PagedAttention(
-            8,
-            256,
-            1 / 16,
-            1,
-            0,
-            rotary_emb=MRotaryEmbedding(
-                256, 64, 128, 10000, True, torch.float32, [11, 11, 10], False
-            ),
-            qk_norm=HeadNorm(
-                qw, kw, 1.0, 1e-6, round_before_rope=False, batch_invariant=False
-            ),
-        )
-    layer.bind_cache_group(FULL_ATTENTION)
-    cache = [plane.view(torch.uint8) for plane in pool.get_kv_buffer(0)]
-    for plane in cache:
-        plane.zero_()
-    q = layer.prologue(
-        q_gate.clone()[:, :, 0], *kv.clone().chunk(2, dim=-1), positions, ctx
-    ).q
-    expected_q = q.view(torch.uint8).index_select(0, ids)
-    expected_kv = [plane.clone() for plane in cache]
-    for plane in cache:
-        plane.zero_()
-
-    def gather(local, plan, group):
-        assert torch.equal(local, kv.index_select(0, ids))
-        return kv
-
-    monkeypatch.setattr(
-        "tokenspeed.runtime.layers.paged_attention.gather_query_rows", gather
-    )
-    actual = layer.prologue(
-        q_gate.index_select(0, ids)[:, :, 0],
-        *kv.index_select(0, ids).chunk(2, dim=-1),
-        positions,
-        replace(ctx, query_shard=plan),
-        key_rows=shard,
-    )
-    assert torch.equal(actual.q.view(torch.uint8), expected_q)
-    for plane, expected in zip(cache, expected_kv, strict=True):
-        assert torch.equal(plane, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

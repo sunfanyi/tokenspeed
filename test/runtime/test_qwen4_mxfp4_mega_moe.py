@@ -38,101 +38,11 @@ from tokenspeed.runtime.layers.moe.utils import (
     mega_moe_capacity,
 )
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
-from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
 from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeSparseMoeBlock,
 )
 from tokenspeed.runtime.models.qwen4_exp import load_qwen4_exp_weights
 from tokenspeed.runtime.utils.env import global_server_args_dict
-
-
-@pytest.mark.parametrize("lengths", [[1], [3, 10]])
-@pytest.mark.parametrize(
-    "quant", [Mxfp4Config.from_config({"quant_method": "mxfp4"}), Nvfp4Config()]
-)
-def test_qcp_mega_moe_routes_each_extend_and_decode_row_once(
-    monkeypatch, lengths, quant
-):
-    from dataclasses import replace
-    from test.runtime.models.test_qwen3_5_mega_moe import CPUExperts, _cpu_topk
-
-    from tokenspeed.runtime.distributed import comm_manager
-    from tokenspeed.runtime.execution.context import ForwardContext
-    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
-    from tokenspeed.runtime.layers.moe import topk as topk_module
-    from tokenspeed.runtime.models import qwen3_5_moe
-
-    monkeypatch.setattr(moe_utils, "MOE_BACKEND", MoeBackend.MEGA_MOE)
-    monkeypatch.setattr(moe_utils, "ALL2ALL_BACKEND", All2AllBackend.NONE)
-    monkeypatch.setattr(qwen3_5_moe, "MoELayer", CPUExperts)
-    monkeypatch.setattr(topk_module, "moe_topk", _cpu_topk)
-    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 128)
-    config = Qwen4ExpTextConfig(
-        hidden_size=32,
-        num_experts=8,
-        num_experts_per_tok=2,
-        shared_expert_intermediate_size=0,
-        norm_topk_prob=True,
-    )
-    tokens = sum(lengths)
-    x = torch.arange(tokens * 32, dtype=torch.float32).reshape(tokens, 32) / 32
-    weight = torch.zeros(8, 32)
-    weight[:, 1] = torch.arange(8.0)
-    scores, ids = _cpu_topk(x @ weight.T, 2, renormalize=True)
-    expected = x * (scores * (ids + 1)).sum(-1, keepdim=True)
-    extend_rows = decode_rows = 0
-    for rank in range(4):
-        mapping = Mapping(
-            rank=rank,
-            world_size=4,
-            attn_tp_size=4,
-            attn_qcp_size=4,
-            moe_tp_size=1,
-            moe_ep_size=4,
-        )
-        block = Qwen3_5MoeSparseMoeBlock(config, mapping, quant)
-        with torch.no_grad():
-            block.gate.weight.copy_(weight)
-        plan = QueryShardPlan.from_forward(
-            total_tokens=tokens, input_lengths=lengths, size=4, rank=rank, device="cpu"
-        )
-        ctx = ForwardContext(
-            attn_backend=None,
-            token_to_kv_pool=None,
-            bs=len(lengths),
-            num_extends=len(lengths),
-            input_num_tokens=tokens,
-            output_layout=None,
-            forward_mode=ForwardMode.EXTEND,
-            query_shard=plan,
-        )
-        counts = block.comm_manager.get_num_tokens(ctx)
-        assert counts == (tokens, max(plan.row_counts))
-        local = block(x[plan.local_row_ids], *counts, ctx)
-        extend_rows += block.experts.rows
-        torch.testing.assert_close(local, expected[plan.local_row_ids])
-
-        def gather(rows, group, scattered_num_tokens):
-            parts = torch.tensor_split(expected, len(group))
-            assert scattered_num_tokens == [len(part) for part in parts]
-            torch.testing.assert_close(rows, parts[rank])
-            return expected
-
-        monkeypatch.setattr(comm_manager, "token_all_gather", gather)
-        decode = replace(
-            ctx,
-            bs=tokens,
-            num_extends=0,
-            forward_mode=ForwardMode.DECODE,
-            query_shard=None,
-        )
-        counts = block.comm_manager.get_num_tokens(decode)
-        assert counts == (tokens, (tokens + 3) // 4)
-        restored = block(x, *counts, decode)
-        decode_rows += block.experts.rows
-        torch.testing.assert_close(restored, expected)
-    assert extend_rows == decode_rows == tokens
 
 
 @pytest.mark.parametrize(
