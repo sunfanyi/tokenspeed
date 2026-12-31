@@ -1062,10 +1062,11 @@ def test_fp8_qsa_index_rejects_incompatible_modes(
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("fp8", [False, True])
 def test_shared_plane_qsa_compression_and_recent_write(graph, fp8, monkeypatch):
-    if fp8 and (
-        torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 9
-    ):
-        pytest.skip("E4M3 scoring requires SM90+")
+    from tokenspeed_kernel.platform import current_platform
+
+    platform = current_platform()
+    if fp8 and not (platform.is_hopper_plus or platform.is_ppu):
+        pytest.skip("E4M3 scoring requires SM90+ or PPU")
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(int(fp8)))
     from tokenspeed_kernel.ops.attention.qsa.triton import (
         qwen4_exp_qsa_compress_and_store,
@@ -1170,7 +1171,9 @@ def test_shared_plane_qsa_compression_and_recent_write(graph, fp8, monkeypatch):
         capture.replay()
     # The same kernel writing a dense output isolates layout addressing from
     # PyTorch/Triton RMSNorm differences at BF16 rounding boundaries.
-    expected = torch.empty((2, 64, 1, 128), device="cuda", dtype=keys.dtype)
+    # PPU rounds directly to FP8, without the intermediate BF16 cast.
+    reference_dtype = torch.float8_e4m3fn if fp8 and platform.is_ppu else keys.dtype
+    expected = torch.empty((2, 64, 1, 128), device="cuda", dtype=reference_dtype)
     qwen4_exp_qsa_compress_and_store(
         keys,
         logical,
