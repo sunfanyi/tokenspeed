@@ -404,17 +404,63 @@ def test_simulated_routing_spreads_tokens_over_fixed_experts(
 ) -> None:
     monkeypatch.setenv("TOKENSPEED_MOE_ROUTING_SIMULATION", "uniform")
     monkeypatch.setattr(topk_module, "_simulated_logits", {})
+    monkeypatch.setattr(topk_module, "_SIMULATED_ROUTING_MIN_ROWS", 16)
     topk = TopK(
         top_k=16,
         output_format=TopKOutputFormat.BYPASSED,
         router_bias_space="score",
     )
     hidden_states = torch.empty((16, 4))
-    router_logits = torch.zeros((16, 896))
+    router_logits = torch.zeros((16, 896), dtype=torch.bfloat16)
 
     logits = topk(hidden_states, router_logits).router_logits
     # 16 tokens choosing 16 of 896 experts at random touch ~223 experts.
-    assert torch.topk(logits, 16).indices.unique().numel() > 180
+    scores, experts = logits.topk(16)
+    assert experts.unique().numel() > 180
+    # BF16 ties should not dominate the selected experts.
+    assert (scores[:, 1:] == scores[:, :-1]).sum() < scores.numel() // 10
 
     again = topk(hidden_states[:4], router_logits[:4]).router_logits
     assert torch.equal(again, logits[:4])
+
+    other = TopK(
+        top_k=16,
+        output_format=TopKOutputFormat.BYPASSED,
+        router_bias_space="score",
+        simulation_rank=1,
+    )
+    other_logits = other(hidden_states, router_logits).router_logits
+    assert not torch.equal(other_logits.topk(16).indices, experts)
+
+    # A biased router on the same rank must keep the original uniform scores.
+    biased = TopK(
+        router_bias_space="score",
+        top_k=16,
+        correction_bias=torch.zeros(896),
+        output_format=TopKOutputFormat.BYPASSED,
+    )
+    expected = torch.rand(
+        router_logits.shape, generator=torch.Generator().manual_seed(0)
+    )
+    assert torch.equal(
+        biased(hidden_states, router_logits).router_logits, expected.bfloat16()
+    )
+    assert torch.equal(topk(hidden_states, router_logits).router_logits, logits)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires graph capture")
+def test_simulated_routing_replays_after_table_growth(monkeypatch):
+    from tokenspeed_kernel.workspace import capture_session
+
+    monkeypatch.setattr(topk_module, "_simulated_logits", {})
+    logits = torch.empty(8, 16, device="cuda")
+    expected = topk_module.simulated_router_logits(logits).clone()
+    graph = torch.cuda.CUDAGraph()
+    with capture_session(graph), torch.cuda.graph(graph):
+        captured = topk_module.simulated_router_logits(logits).clone()
+
+    capacity = topk_module._SIMULATED_ROUTING_MIN_ROWS
+    topk_module.simulated_router_logits(logits.new_empty(capacity + 1, 16))
+    torch.cuda.empty_cache()
+    graph.replay()
+    torch.testing.assert_close(captured, expected, atol=0, rtol=0)
