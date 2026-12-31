@@ -249,38 +249,6 @@ def _check_graph(rank, world_size, device, group, **_):
     assert torch.equal(output.next_token_logprobs, eager[2])
 
 
-def _check_tree_topk(rank, world_size, device, group):
-    from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
-
-    # The last shard's second block is all padding. Ties span ranks and blocks.
-    width = 8256
-    vocab = width + 8191
-    raw = torch.zeros((2, width * world_size), dtype=torch.bfloat16)
-    raw[:, vocab:] = 100
-    raw[0, [2, 7, 8192, width]] = 5
-    raw[0, width + 1] = 9
-    raw[1, [0, width, vocab - 1]] = 4
-    start = rank * width
-    shard = SampledVocabShard(
-        logits=raw[:, start : start + width].to(device),
-        columns=min(width, vocab - start),
-        vocab_start=start,
-        logit_scale=None,
-        softcap=None,
-        softcap_form=None,
-        tp_size=world_size,
-        tp_group=group,
-        gather_full=lambda _: raw[:, :vocab].to(device),
-    )
-    scores, ids = shard.tree_logprob_topk(3)
-    logits = raw[:, :vocab].float()
-    expected = logits.argsort(descending=True, stable=True)[:, :3]
-    torch.testing.assert_close(ids.cpu(), expected)
-    torch.testing.assert_close(
-        scores.cpu(), logits.log_softmax(-1).gather(1, expected), atol=1e-5, rtol=1e-5
-    )
-
-
 def _check_sonic_warmup(rank, world_size, device, group):
     from test.runtime.sampling.test_sonic_vocab_shard import _kernel_test_utils
 
@@ -411,10 +379,6 @@ def test_sonic_shard_warmup_covers_unfiltered_gather():
     if torch.version.hip is not None:
         pytest.skip("Sonic multicast requires NVIDIA GPUs")
     _run(2, _check_sonic_warmup)
-
-
-def test_tree_topk_matches_full_vocab():
-    _run(2, _check_tree_topk)
 
 
 if __name__ == "__main__":

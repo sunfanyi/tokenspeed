@@ -29,7 +29,6 @@ from __future__ import annotations
 from functools import partial
 
 import torch
-from tokenspeed_kernel.ops.sampling import logprob_topk_shard_supports
 
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
@@ -150,6 +149,8 @@ class Qwen4MonokernelForCausalLMNextN(Qwen4ExpForCausalLMNextN):
         self.tp8_draft = TP8Draft(self.model.layers[0], self._checkpoint_dir)
 
     def enable_sharded_tree_scoring(self) -> None:
+        from tokenspeed_kernel.ops.sampling.ppu import logprob_topk_shard_supports
+
         processor = self.logits_processor
         if (
             processor.logit_scale is not None

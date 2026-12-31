@@ -30,6 +30,9 @@ from tokenspeed_kernel.ops.sampling import sonic
 from tokenspeed_kernel.ops.sampling.sonic import MAX_K, Indicator, SlotState, VocabShard
 from tokenspeed_kernel.platform import current_platform
 
+if current_platform().is_ppu:
+    from tokenspeed_kernel.ops.sampling import ppu
+
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="PPU validation")
 
 
@@ -285,8 +288,8 @@ def test_tp8_shared_proposal_matches_depth_draw(step):
             False,
         )
         args = scores, ids, slot, frontier, pools, step, 4, beam
-        scores_new, proposed = sonic.tp8_tree_proposal(*args)
-        _, old = sonic.tree_proposal(*args)
+        scores_new, proposed = ppu.tp8_tree_proposal(*args)
+        _, old = ppu.tree_proposal(*args)
         assert torch.equal(proposed[:, 0], expected.flatten().long())
         assert torch.equal(proposed[:, 0], old[:, 0])
         assert torch.equal(proposed.sort(1).values, ids)
@@ -313,10 +316,10 @@ def test_tp8_shared_proposal_caps_outside_winner_on_replay():
     all_tokens = pools._replace(top_p=torch.ones_like(pools.top_p))
 
     def sample():
-        uncapped = sonic.tree_proposal(scores, ids, slot, frontier, all_tokens, 0, 4, 1)
+        uncapped = ppu.tree_proposal(scores, ids, slot, frontier, all_tokens, 0, 4, 1)
         args = scores, ids, slot, frontier, pools, 0, 4, 1
-        old = sonic.tree_proposal(*args)
-        new = sonic.tp8_tree_proposal(*args)
+        old = ppu.tree_proposal(*args)
+        new = ppu.tp8_tree_proposal(*args)
         return uncapped, old, new
 
     sample()
@@ -353,6 +356,6 @@ def test_tp8_shared_proposal_rejects_wrong_geometry():
     for pool, k, step, beam in [(8, 4, 0, 1), (4, 2, 0, 1), (4, 4, 5, 3), (4, 4, 2, 4)]:
         scores = torch.zeros((4 if step else 1, pool), device="cuda")
         with pytest.raises(ValueError, match="5/4/16"):
-            sonic.tp8_tree_proposal(
+            ppu.tp8_tree_proposal(
                 scores, scores.long(), slot, frontier, pools, step, k, beam
             )

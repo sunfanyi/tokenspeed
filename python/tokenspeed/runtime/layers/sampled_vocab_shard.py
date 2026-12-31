@@ -27,8 +27,6 @@ from collections.abc import Callable
 
 import torch
 from tokenspeed_kernel.ops.sampling import (
-    logprob_topk_partials,
-    merge_logprob_topk,
     vocab_shard_logprob_blocks,
     vocab_shard_logprob_layout,
     vocab_shard_logprobs,
@@ -105,7 +103,6 @@ class SampledVocabShard:
         tp_group: Their global ranks.
         gather_full: The processor's own tail: whole-vocabulary rows,
             scaled and softcapped logits from shard logits.
-        tree_top4: Optional collective scorer for a four-way draft tree.
     """
 
     logits: torch.Tensor
@@ -117,7 +114,6 @@ class SampledVocabShard:
     tp_size: int
     tp_group: tuple[int, ...]
     gather_full: Callable[[torch.Tensor], torch.Tensor]
-    tree_top4: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None
 
     def rows(self, index: slice | torch.Tensor) -> SampledVocabShard:
         """The shard of a subset of the rows."""
@@ -130,23 +126,6 @@ class SampledVocabShard:
         instead of :meth:`top_k`, not after it.
         """
         return self.gather_full(self.logits)
-
-    def tree_logprob_topk(self, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Merge the per-block candidates and denominators from every vocab shard."""
-        if (
-            k == 4
-            and self.tree_top4 is not None
-            and self.logits.shape[0] in (1, 4)
-            and self.logits.is_contiguous()
-        ):
-            return self.tree_top4(self.logits)
-        staged = logprob_topk_partials(
-            self.logits, k, columns=self.columns, vocab_start=self.vocab_start
-        )
-        rows, width = staged.shape
-        landing = staged.new_empty((self.tp_size * rows, width))
-        gathered = gather_topk_pairs(staged, landing, self.tp_size, self.tp_group)
-        return merge_logprob_topk(gathered, k)
 
     def top_k(
         self,

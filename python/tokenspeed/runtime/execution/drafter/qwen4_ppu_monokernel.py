@@ -27,8 +27,24 @@ from typing import TYPE_CHECKING
 import torch
 from typing_extensions import override
 
-from tokenspeed.runtime.execution.drafter.eagle import Eagle, EagleDraftInput
+from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.drafter.eagle import (
+    AcceptedPrefixPublisher,
+    Eagle,
+    EagleDraftInput,
+)
+from tokenspeed.runtime.execution.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardMode,
+)
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.layers.sampled_vocab_shard import (
+    SampledVocabShard,
+    gather_topk_pairs,
+)
+from tokenspeed.runtime.models.qwen4_tp8 import TP8TreeOutput
 from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.tree_spec import TreeSpec
@@ -36,6 +52,24 @@ if TYPE_CHECKING:
         SamplingBackend,
         SpeculativeSamplingPools,
     )
+
+
+def _tree_logprob_topk(
+    shard: SampledVocabShard, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exchange each shard's best tokens and normalization statistics."""
+    from tokenspeed_kernel.ops.sampling.ppu import (
+        logprob_topk_partials,
+        merge_logprob_topk,
+    )
+
+    staged = logprob_topk_partials(
+        shard.logits, k, columns=shard.columns, vocab_start=shard.vocab_start
+    )
+    rows, width = staged.shape
+    landing = staged.new_empty((shard.tp_size * rows, width))
+    gathered = gather_topk_pairs(staged, landing, shard.tp_size, shard.tp_group)
+    return merge_logprob_topk(gathered, k)
 
 
 class Qwen4MonokernelDrafter(Eagle):
@@ -82,15 +116,10 @@ class Qwen4MonokernelDrafter(Eagle):
         model.enable_sharded_tree_scoring()
         self._tp8_tree = model.supports_tp8_tree_plan
 
-    @override
-    def _seed_tree_lanes(self, bs, logits_output, frontier, plan=None):
-        if plan is None:
-            return super()._seed_tree_lanes(bs, logits_output, frontier)
-        from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
-            tp8_seed_tree,
-        )
+    def _seed_tp8_tree(self, logits_output, frontier):
+        from tokenspeed_kernel.ops.sampling.ppu import tp8_seed_tree
 
-        scores, draft_ids = self._tree_candidates(logits_output, bs, frontier, 0)
+        scores, draft_ids = self._tree_candidates(logits_output, 1, frontier, 0)
         tree, lanes = self.draft_tree, self.tree_lanes
         tp8_seed_tree(
             scores,
@@ -116,7 +145,7 @@ class Qwen4MonokernelDrafter(Eagle):
         if self.tree_spec is None:
             return next_tokens
         if self._proposal_pool:
-            from tokenspeed_kernel.ops.sampling.sonic import prioritize_tree_lanes
+            from tokenspeed_kernel.ops.sampling.ppu import prioritize_tree_lanes
 
             prioritize_tree_lanes(
                 self.draft_tree.entry_scores[:bs],
@@ -127,18 +156,34 @@ class Qwen4MonokernelDrafter(Eagle):
                 self.spec_num_steps,
             )
         if bs == 1 and self._tp8_tree and self.hot_token_ids is None:
-            tokens, _ = self.draft_tree.finalize(
-                bs, next_tokens[:, 0], parent_out=self.tree_spec.draft_parent_buf[:bs]
+            from tokenspeed_kernel.ops.sampling.ppu import tp8_finalize_tree
+
+            tree = self.draft_tree
+            return tp8_finalize_tree(
+                tree.entry_scores[:1],
+                tree.entry_parent[:1],
+                tree.entry_depth[:1],
+                tree.entry_tokens[:1],
+                next_tokens[:, 0],
+                self.tree_spec.draft_parent_buf[:1],
             )
-            return tokens
         return super()._draft_window(bs, next_tokens)
 
     @override
     def _tree_candidates(self, logits_output, bs, frontier, step):
         shard = logits_output.vocab_shard
         width = self._proposal_pool or self.draft_tree.topk
+        top4 = (
+            logits_output.tree_top4
+            if isinstance(logits_output, TP8TreeOutput)
+            and shard is not None
+            and width == 4
+            and shard.logits.shape[0] in (1, 4)
+            and shard.logits.is_contiguous()
+            else None
+        )
         if shard is None:
-            from tokenspeed_kernel.ops.sampling import logprob_topk
+            from tokenspeed_kernel.ops.sampling.triton import logprob_topk
 
             logits = logits_output.next_token_logits
             if logits.shape[-1] != self.tree_vocab_size:
@@ -147,24 +192,19 @@ class Qwen4MonokernelDrafter(Eagle):
                     f"got logits of width {logits.shape[-1]}"
                 )
             scores, ids = logprob_topk(logits, width)
+        elif top4 is not None:
+            scores, ids = top4(shard.logits)
         else:
-            scores, ids = shard.tree_logprob_topk(width)
+            scores, ids = _tree_logprob_topk(shard, width)
         if not self._proposal_pool:
             return scores, ids
-        from tokenspeed_kernel.ops.sampling import sonic
+        from tokenspeed_kernel.ops.sampling import ppu
 
         if self._proposal_pools is None:
             raise RuntimeError("Missing Sonic sampling pools")
-        proposal = sonic.tree_proposal
-        if (
-            bs == 1
-            and shard is not None
-            and shard.tree_top4 is not None
-            and shard.logits.is_contiguous()
-            and self._tp8_tree
-            and self._proposal_pool == 4
-        ):
-            proposal = sonic.tp8_tree_proposal
+        proposal = ppu.tree_proposal
+        if bs == 1 and self._tp8_tree and top4 is not None:
+            proposal = ppu.tp8_tree_proposal
         return proposal(
             scores,
             ids,
@@ -213,34 +253,84 @@ class Qwen4MonokernelDrafter(Eagle):
             record_draft_samples=self.runtime_states.record_draft_samples,
         )
 
-    @override
-    def draft(
-        self,
-        draft_input: EagleDraftInput,
-    ) -> torch.Tensor:
-        bs = draft_input.accept_lengths.shape[0]
-        plan = None
-        if (
-            bs == 1
-            and self.tree_lanes is not None
-            and self._tp8_tree
-            and draft_input.num_extends == 0
-            and draft_input.forward_mode.is_decode()
-            and draft_input.input_num_tokens == 16
-            and draft_input.query_shard is None
-            and draft_input.base_model_output.numel() == 16
-            and draft_input.base_model_output.is_contiguous()
-        ):
-            from tokenspeed_kernel.ops.sampling.triton.draft_tree import tp8_tree_plan
+    def _draft_tp8_tree(self, inp: EagleDraftInput) -> torch.Tensor:
+        """Use precomputed lane positions and write slots for the single 5/4/16 tree."""
+        from tokenspeed_kernel.ops.sampling.ppu import tp8_tree_plan
 
-            plan = tp8_tree_plan(
-                self.runtime_states.valid_cache_lengths,
-                self.input_buffers.req_pool_indices_buf[:1],
-                draft_input.accept_lengths,
-                draft_input.base_model_output,
+        plan = tp8_tree_plan(
+            self.runtime_states.valid_cache_lengths,
+            self.input_buffers.req_pool_indices_buf[:1],
+            inp.accept_lengths,
+            inp.base_model_output,
+        )
+        output, topk = self._run_first_step(
+            1,
+            inp,
+            AcceptedPrefixPublisher(self.attn_backend, plan.frontier),
+            inputs=(inp.base_model_output, plan.gather_ids),
+        )
+        ids, hidden = self._seed_tp8_tree(output, plan.frontier)
+        lanes = self.lanes_per_request
+        rank_rows = None
+        if inp.global_num_tokens is not None:
+            batch = (
+                inp.global_bs if inp.global_bs is not None else [1] * self.world_size
             )
-        elif bs == 1 and draft_input.forward_mode.is_decode():
-            window = self._try_fused_draft_chain(draft_input)
-            if window is not None:
-                return window
-        return self._draft(draft_input, plan)
+            rank_rows = [n * lanes for n in batch]
+
+        with self.attn_backend.override_num_extends(0):
+            for i in range(1, self.spec_num_steps):
+                ctx = ForwardContext(
+                    bs=1,
+                    num_extends=0,
+                    output_layout=ForwardOutputLayout(0, 0, 1, lanes),
+                    attn_backend=self.attn_backend,
+                    token_to_kv_pool=self.token_to_kv_pool,
+                    input_num_tokens=lanes,
+                    forward_mode=ForwardMode.DECODE,
+                    capture_hidden_mode=CaptureHiddenMode.LAST,
+                    global_num_tokens=rank_rows,
+                    global_bs=inp.global_bs,
+                    all_decode_or_idle=inp.all_decode_or_idle,
+                )
+                self._attach_dsa_topk(topk)
+                with nvtx_range(
+                    "draft_forward", color="red"
+                ), self.tree_lanes.lane_forward():
+                    self.attn_backend.publish_draft_step_locations(
+                        cache_start=plan.starts[i - 1 : i], num_tokens=lanes
+                    )
+                    output = self.draft_model_runner.forward(
+                        ctx=ctx,
+                        input_ids=ids.reshape(-1),
+                        positions=plan.positions[i - 1],
+                        captured_hidden_states=hidden,
+                        spec_step_idx=i,
+                    )
+                    topk = self._extract_dsa_topk(topk)
+                with nvtx_range("draft_sample", color="yellow"):
+                    ids, hidden = self._expand_tree_lanes(1, i, output)
+        return self._draft_window(1, plan.window)
+
+    @override
+    def draft(self, draft_input: EagleDraftInput) -> torch.Tensor:
+        if (
+            draft_input.accept_lengths.shape[0] == 1
+            and draft_input.forward_mode.is_decode()
+        ):
+            if self.tree_lanes is None:
+                window = self._try_fused_draft_chain(draft_input)
+                if window is not None:
+                    return window
+            elif (
+                self._tp8_tree
+                and draft_input.num_extends == 0
+                and draft_input.input_num_tokens == 16
+                and draft_input.query_shard is None
+                and draft_input.base_model_output.numel() == 16
+                and draft_input.base_model_output.is_contiguous()
+                and self.hot_token_ids is None
+                and not self.draft_uses_mrope
+            ):
+                return self._draft_tp8_tree(draft_input)
+        return super().draft(draft_input)

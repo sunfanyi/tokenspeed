@@ -222,7 +222,9 @@ def test_shared_draw_top_choice_matches_sonic(depth, mode):
         scores[:, :2] = 1.0
     logits = torch.full((rows, vocab), -100.0, device="cuda")
     logits.scatter_(1, tokens, scores)
-    _, proposals = sonic.tree_proposal(
+    from tokenspeed_kernel.ops.sampling.ppu import tree_proposal
+
+    _, proposals = tree_proposal(
         scores,
         tokens,
         req,
@@ -271,6 +273,8 @@ def test_shared_draw_top_choice_matches_sonic(depth, mode):
 )
 def test_shared_draw_fixed_beams(k, steps, budget):
     """All selected parents survive; replacing the final level cannot affect earlier choices."""
+    from tokenspeed_kernel.ops.sampling.ppu import prioritize_tree_lanes
+
     from tokenspeed.runtime.execution.drafter.tree import DraftTree
 
     torch.manual_seed(10)
@@ -293,7 +297,7 @@ def test_shared_draw_fixed_beams(k, steps, budget):
             else:
                 local.view(bs, k, k)[:, beams[i - 1] :, :] = float("-inf")
                 tree.expand(bs, i, local, ids, None)
-        sonic.prioritize_tree_lanes(
+        prioritize_tree_lanes(
             tree.entry_scores,
             torch.arange(bs, device="cuda"),
             torch.full((bs,), 20, device="cuda"),
@@ -314,3 +318,43 @@ def test_shared_draw_fixed_beams(k, steps, budget):
             )
         parent_sets.append(rows)
     assert parent_sets[0] == parent_sets[1]
+
+
+def _check_tree_topk(rank, world_size, device, group):
+    from tokenspeed.runtime.execution.drafter.qwen4_ppu_monokernel import (
+        _tree_logprob_topk,
+    )
+
+    # The last shard's second block is all padding. Ties span ranks and blocks.
+    width = 8256
+    vocab = width + 8191
+    raw = torch.zeros((2, width * world_size), dtype=torch.bfloat16)
+    raw[:, vocab:] = 100
+    raw[0, [2, 7, 8192, width]] = 5
+    raw[0, width + 1] = 9
+    raw[1, [0, width, vocab - 1]] = 4
+    start = rank * width
+    shard = SampledVocabShard(
+        logits=raw[:, start : start + width].to(device),
+        columns=min(width, vocab - start),
+        vocab_start=start,
+        logit_scale=None,
+        softcap=None,
+        softcap_form=None,
+        tp_size=world_size,
+        tp_group=group,
+        gather_full=lambda _: raw[:, :vocab].to(device),
+    )
+    scores, ids = _tree_logprob_topk(shard, 3)
+    logits = raw[:, :vocab].float()
+    expected = logits.argsort(descending=True, stable=True)[:, :3]
+    torch.testing.assert_close(ids.cpu(), expected)
+    torch.testing.assert_close(
+        scores.cpu(), logits.log_softmax(-1).gather(1, expected), atol=1e-5, rtol=1e-5
+    )
+
+
+def test_tree_topk_matches_full_vocab():
+    from test.runtime.distributed.test_vocab_shard_logprobs_nccl import _run
+
+    _run(2, _check_tree_topk)

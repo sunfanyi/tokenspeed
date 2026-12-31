@@ -60,8 +60,6 @@ from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
-    from tokenspeed_kernel.ops.sampling.triton.draft_tree import TreeDraftPlan
-
     from tokenspeed.runtime.execution.drafter.base import DrafterExtendCapture
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
@@ -519,17 +517,18 @@ class Eagle(HiddenStateDrafter):
         bs: int,
         draft_input: EagleDraftInput,
         narrowing: AcceptedPrefixPublisher,
-        plan: TreeDraftPlan | None = None,
+        *,
+        inputs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[LogitsProcessorOutput, DsaTopKState]:
+
         buffers = self.input_buffers
         forward_mode = draft_input.forward_mode
 
-        if plan is None:
-            input_ids, gather_ids = self._get_first_step_input(
+        if inputs is None:
+            inputs = self._get_first_step_input(
                 draft_input, bs, draft_input.input_num_tokens
             )
-        else:
-            input_ids, gather_ids = draft_input.base_model_output, plan.gather_ids
+        input_ids, gather_ids = inputs
         draft_model = self.draft_model_runner.model
         input_num_tokens = draft_input.input_num_tokens
 
@@ -625,7 +624,6 @@ class Eagle(HiddenStateDrafter):
         global_bs: list[int] | None,
         all_decode_or_idle: bool,
         first_input_ids: torch.Tensor | None,
-        plan: TreeDraftPlan | None = None,
     ) -> None:
         """Draft steps ``1 .. S - 1``: ``lanes`` rows per request (1 for a
         chain, K for a draft tree) forward from the accepted frontier.
@@ -646,22 +644,18 @@ class Eagle(HiddenStateDrafter):
         # prefix, not the rejected tail.
         cache_start = frontier if first_step == 1 else frontier - 1
 
+        # +1 is the kernel's read-inclusive convention; advanced per iter.
+        draft_seq_lens = self.draft_seq_lens_buf[:bs]
+        torch.add(cache_start, 1, out=draft_seq_lens)
+
+        positions = cache_start.repeat_interleave(lanes)
         rope_delta = (
             self.input_buffers.mrope_position_deltas_buf[:bs].repeat_interleave(lanes)
             if self.draft_uses_mrope
             else None
         )
-        if plan is None:
-            # +1 is the kernel's read-inclusive convention; advanced per iter.
-            draft_seq_lens = self.draft_seq_lens_buf[:bs]
-            torch.add(cache_start, 1, out=draft_seq_lens)
-            positions = cache_start.repeat_interleave(lanes)
-            slot_starts = positions if self.tree_lanes is None else cache_start.clone()
-        else:
-            # The tree reads the accepted frontier and its lane mask. Only
-            # chains need to publish draft_seq_lens before each forward.
-            assert self.tree_lanes is not None and first_step == 1
-            assert not self.draft_reads_token_history
+        # Step i's write window: a chain's one advancing slot, or K lane slots per request.
+        slot_starts = positions if self.tree_lanes is None else cache_start.clone()
 
         history_pool_indices = None
         if self.draft_reads_token_history:
@@ -676,8 +670,7 @@ class Eagle(HiddenStateDrafter):
         if self.decode_overlap is not None:
             self.decode_overlap.record_prefix()
 
-        # Step 0 narrows to one row per request. Each later step runs one
-        # forward over all of the active lanes, irrespective of verify width.
+        # Each draft step processes one row per lane, independent of verify width.
         step_global_num_tokens = global_num_tokens
         if self.dp_size > 1 or (lanes > 1 and global_num_tokens is not None):
             rank_bs = global_bs if global_bs is not None else [bs] * self.world_size
@@ -686,9 +679,6 @@ class Eagle(HiddenStateDrafter):
             )
 
         for i in range(first_step, self.spec_num_steps):
-            if plan is not None:
-                positions = plan.positions[i - 1]
-                slot_starts = plan.starts[i - 1 : i]
             ctx = ForwardContext(
                 bs=bs,
                 num_extends=0,
@@ -785,10 +775,8 @@ class Eagle(HiddenStateDrafter):
                     )
                     hidden = logits_output.hidden_states
                 else:
-                    draft_ids, hidden = self._expand_tree_lanes(
-                        bs, i, logits_output, frontier
-                    )
-                    if plan is None and i + 1 < self.spec_num_steps:
+                    draft_ids, hidden = self._expand_tree_lanes(bs, i, logits_output)
+                    if i + 1 < self.spec_num_steps:
                         positions.add_(1)
                         draft_seq_lens.add_(1)
                         slot_starts.add_(lanes)
@@ -798,7 +786,6 @@ class Eagle(HiddenStateDrafter):
         bs: int,
         logits_output: LogitsProcessorOutput,
         frontier: torch.Tensor,
-        plan: TreeDraftPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Step 0 of a draft tree: the best K candidates become the lanes.
         Returns their ``[bs, K]`` tokens and ``[bs * K, hidden]`` rows."""
@@ -813,11 +800,7 @@ class Eagle(HiddenStateDrafter):
         return lane_tokens, logits_output.hidden_states.repeat_interleave(topk, dim=0)
 
     def _expand_tree_lanes(
-        self,
-        bs: int,
-        step: int,
-        logits_output: LogitsProcessorOutput,
-        frontier: torch.Tensor,
+        self, bs: int, step: int, logits_output: LogitsProcessorOutput
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Keep each request's best K children as the next lanes; returns
         their tokens and hidden rows (``None`` after the last step)."""
@@ -828,7 +811,9 @@ class Eagle(HiddenStateDrafter):
         lane_tokens = self.draft_tree.expand(
             bs,
             step,
-            *self._tree_candidates(logits_output, bs, frontier, step),
+            *self._tree_candidates(
+                logits_output, bs, self.tree_lanes.frontier[:bs], step
+            ),
             None if last else (lane_mask, logits_output.hidden_states, next_hidden),
         )
         return lane_tokens, next_hidden
@@ -839,8 +824,7 @@ class Eagle(HiddenStateDrafter):
         if self.tree_spec is None:
             return next_tokens
         tokens, parent = self.draft_tree.finalize(bs, next_tokens[:, 0])
-        if self.hot_token_ids is not None:
-            tokens[:, 1:] = self._map_hot(tokens[:, 1:].long()).to(torch.int32)
+        tokens[:, 1:] = self._map_hot(tokens[:, 1:].long()).to(torch.int32)
         self.tree_spec.draft_parent_buf[:bs].copy_(parent)
         return tokens
 
@@ -851,8 +835,7 @@ class Eagle(HiddenStateDrafter):
         self, logits_output: LogitsProcessorOutput
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Each draft row's best K candidates: ``[rows, K]`` log-probabilities
-        (best first) and tokens. The one place a drafter decides how the tree
-        scores candidates; DraftTree only records and selects."""
+        (best first) and tokens."""
         logits = logits_output.next_token_logits
         if logits.shape[-1] != self.tree_vocab_size:
             raise RuntimeError(
@@ -913,12 +896,7 @@ class Eagle(HiddenStateDrafter):
         self,
         draft_input: EagleDraftInput,
     ) -> torch.Tensor:
-        return self._draft(draft_input)
 
-    def _draft(
-        self, draft_input: EagleDraftInput, plan: TreeDraftPlan | None = None
-    ) -> torch.Tensor:
-        """Run the draft with optional precomputed tree positions and slots."""
         bs = draft_input.accept_lengths.shape[0]
         if self._splits_round(bs, draft_input):
             return self._draft_split_extend(bs, draft_input)
@@ -928,39 +906,31 @@ class Eagle(HiddenStateDrafter):
 
         # Layout: column 0 holds the last verified id (the base model's accepted token);
         # columns 1..spec_num_steps hold the drafter's speculative tokens.
-        next_tokens = (
-            plan.window
-            if plan is not None
-            else self._last_verified_window(
-                bs,
-                draft_input,
-                out=buffers.next_tokens[:bs] if replay else None,
-            )
+        next_tokens = self._last_verified_window(
+            bs,
+            draft_input,
+            out=buffers.next_tokens[:bs] if replay else None,
         )
 
         # The runner refreshed the draft decode metadata over the target's
         # post-verify lengths (vc + N). Step 0 narrows to the live rows, whose
         # context is the accepted frontier; the model publishes it through
         # this handle at the moment it switches to those rows.
-        frontier = (
-            plan.frontier
-            if plan is not None
-            else self._accepted_frontier(bs, draft_input)
-        )
+        frontier = self._accepted_frontier(bs, draft_input)
         if replay:
             # The graph reads the frontier where it recorded it.
             frontier = buffers.frontier[:bs].copy_(frontier)
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
 
         # Step 0: the logits processor prunes its outputs to one row per request.
-        logits_output, dsa_topk = self._run_first_step(bs, draft_input, narrowing, plan)
+        logits_output, dsa_topk = self._run_first_step(bs, draft_input, narrowing)
 
         if self.tree_lanes is None:
             draft_ids = self.sample_draft_step(logits_output, step=0)
             next_tokens[:, 1] = self._map_hot(draft_ids)
             hidden = logits_output.hidden_states
         else:
-            draft_ids, hidden = self._seed_tree_lanes(bs, logits_output, frontier, plan)
+            draft_ids, hidden = self._seed_tree_lanes(bs, logits_output, frontier)
 
         if self.spec_num_steps <= 1:
             return self._draft_window(bs, next_tokens)
@@ -1000,7 +970,6 @@ class Eagle(HiddenStateDrafter):
                     global_bs=draft_input.global_bs,
                     all_decode_or_idle=draft_input.all_decode_or_idle,
                     first_input_ids=None,
-                    plan=plan,
                 )
         return self._draft_window(bs, next_tokens)
 

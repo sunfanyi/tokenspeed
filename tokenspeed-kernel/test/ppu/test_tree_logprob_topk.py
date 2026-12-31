@@ -19,24 +19,37 @@
 # SOFTWARE.
 
 
-"""Global tree proposal scores and lowest-id ties across eight BF16 shards."""
+"""Global tree proposal scores and lowest-id ties across eight shards."""
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.sampling import logprob_topk_partials, merge_logprob_topk
 from tokenspeed_kernel.platform import current_platform
+
+if current_platform().is_ppu:
+    from tokenspeed_kernel.ops.sampling.ppu import (
+        logprob_topk_partials,
+        merge_logprob_topk,
+    )
 
 pytestmark = pytest.mark.skipif(not current_platform().is_ppu, reason="PPU validation")
 
 
-@pytest.mark.parametrize("rows", [1, 4])
-@pytest.mark.parametrize("padded", [False, True])
-def test_sharded_tree_top4_replay(rows, padded):
+@pytest.mark.parametrize(
+    "rows,padded,dtype",
+    [
+        (1, False, torch.bfloat16),
+        (1, True, torch.bfloat16),
+        (4, False, torch.bfloat16),
+        (4, True, torch.bfloat16),
+        (4, True, torch.float32),
+    ],
+)
+def test_sharded_tree_top4_replay(rows, padded, dtype):
     width, ranks = 31040, 8
     # Force a partial block with only two real entries and an empty final
     # rank. The invalid columns are positive and would otherwise all win.
     vocab = 6 * width + 8194 if padded else ranks * width
-    x = torch.empty(rows, ranks * width, dtype=torch.bfloat16, device="cuda")
+    x = torch.empty(rows, ranks * width, dtype=dtype, device="cuda")
 
     def propose():
         parts = []
@@ -64,7 +77,7 @@ def test_sharded_tree_top4_replay(rows, padded):
         scores, ids = propose()
 
     generator = torch.Generator().manual_seed(942)
-    real = (torch.randn(rows, vocab, generator=generator) * 3).bfloat16()
+    real = (torch.randn(rows, vocab, generator=generator) * 3).to(dtype)
     ties = torch.full_like(real, -8)
     ties[:, [0, 8192, width, vocab - 1]] = -0.0
     ties[:, [1, 8191, width - 1, width + 17]] = 0.0

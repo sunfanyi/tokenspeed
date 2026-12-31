@@ -234,13 +234,13 @@ EAGLE-Harness does, for one request where its rounds do not chain on the GPU
 
 ### The drafter scores, the tree selects
 
-`Eagle._score_candidates` is the one place a drafter decides how to score
-candidates. A draft can rank full rows or exchange each vocabulary shard's
-top candidates and softmax statistics. Both paths normalize over the full
-vocabulary. `DraftTree`
-only records `(scores, tokens)` and selects. A child's score is at most its
-parent's (`draft_tree_expand` clamps child log-probabilities at 0). A new
-drafter changes the scorer, not the tree machinery.
+`Eagle._tree_candidates` uses the drafter's `_score_candidates` by default.
+The Qwen4 PPU monokernel drafter can instead exchange each vocabulary
+shard's top candidates and softmax statistics. Both paths normalize over
+the full vocabulary. For a single 5/4/16 tree this drafter also plans the
+four lane steps and writes the next round's parents directly.
+`DraftTree` only records and selects candidates. A child's score is at most
+its parent's (`draft_tree_expand` clamps child log-probabilities at 0).
 
 ### Next round's tree rides with next round's tokens
 

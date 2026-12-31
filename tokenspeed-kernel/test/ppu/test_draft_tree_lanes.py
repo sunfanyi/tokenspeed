@@ -99,7 +99,7 @@ def test_draft_tree_lanes(k, hidden):
 
 
 def test_tp8_plan_keeps_verified_frontier_and_lane_slots():
-    from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
+    from tokenspeed_kernel.ops.sampling.ppu import (
         tp8_seed_tree,
         tp8_tree_plan,
     )
@@ -160,6 +160,7 @@ def test_tp8_plan_keeps_verified_frontier_and_lane_slots():
 
 
 def test_tp8_parent_destination():
+    from tokenspeed_kernel.ops.sampling.ppu import tp8_finalize_tree
     from tokenspeed_kernel.ops.sampling.triton.draft_tree import draft_tree_finalize
 
     scores = -torch.arange(68, device="cuda", dtype=torch.float32).view(1, 68)
@@ -169,18 +170,10 @@ def test_tp8_parent_destination():
     depths = torch.where(parent == -1, 1, 2)
     root = torch.tensor([100], device="cuda", dtype=torch.int32)
     buf = torch.full((2, 16), -456, dtype=torch.int32, device="cuda")
-    y, p = draft_tree_finalize(
-        scores,
-        parent,
-        depths,
-        ids,
-        root,
-        num_nodes=16,
-        max_depth=5,
-        rank_bits=6,
-        parent_out=buf[:1],
+    expected, parent_ids = draft_tree_finalize(
+        scores, parent, depths, ids, root, num_nodes=16, max_depth=5, rank_bits=6
     )
-    assert p.data_ptr() == buf.data_ptr()
-    assert p[0].tolist() == [-1, 0] + [1] * 11 + [0] * 3
-    assert y[0].tolist() == [100, 0] + list(range(4, 15)) + [1, 2, 3]
+    actual = tp8_finalize_tree(scores, parent, depths, ids, root, buf[:1])
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(buf[:1], parent_ids)
     assert buf[1].tolist() == [-456] * 16

@@ -578,6 +578,14 @@ the window width, and the salted draft step. Per-request streams keep their
 explicit offsets. The sampler owns the write slots and records each draft
 token once, including when the fused proposal already wrote its distribution.
 
+## PPU tree proposals
+
+The PPU drafter imports `ops.sampling.ppu` for TP8 planning, rank-local
+log-probability summaries and Sonic proposals. The PPU kernels use the
+target sampler's Philox function and stride. The TP8 5/4/16 path shares
+the depth draw with backup lanes while keeping the first choice inside
+the draft nucleus.
+
 ## Canonical draft probability recording
 
 `draft_sample_workspace` requires an explicit `probability_order`. `tiled`

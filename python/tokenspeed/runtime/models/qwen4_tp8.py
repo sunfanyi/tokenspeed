@@ -25,7 +25,8 @@ from __future__ import annotations
 import json
 import logging
 from collections import defaultdict
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -376,6 +377,13 @@ class TP8Target:
         return y
 
 
+@dataclass
+class TP8TreeOutput(LogitsProcessorOutput):
+    """A draft head that can exchange four candidates directly over TP8."""
+
+    tree_top4: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None
+
+
 class TP8Draft:
     """The draft owns separate peer generations, QSA staging and embedding."""
 
@@ -463,6 +471,7 @@ class TP8Draft:
             # The MTP scorer can send four candidates and their normalizer
             # directly to its peers. Wider proposal pools keep the usual gather.
             shard = processor.sampled_vocab_shard(logits, lm_head)
+            top4 = None
             if (
                 processor.config.vocab_size == 248320
                 and shard.tp_size == 8
@@ -478,8 +487,9 @@ class TP8Draft:
                     raise ValueError(
                         "Qwen4 TP8 requires evenly partitioned LM head shards"
                     )
-                shard = replace(shard, tree_top4=self.run.tree_top4)
-            return LogitsProcessorOutput(
+                top4 = self.run.tree_top4
+            return TP8TreeOutput(
+                tree_top4=top4,
                 next_token_logits=None,
                 vocab_shard=shard,
                 hidden_states=captured,
