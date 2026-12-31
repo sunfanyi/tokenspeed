@@ -1069,6 +1069,19 @@ class ModelConfig:
             self.hf_text_config.enable_ple_hot_cache = enable_ple_hot_cache
         self.mm_attention_backend = getattr(server_args, "mm_attention_backend", None)
         self.dtype = _get_and_verify_dtype(self.hf_text_config, dtype)
+        if (
+            is_qwen4_exp_model
+            and server_args.decode_monokernel
+            and not is_draft_worker
+            and current_platform().is_ppu
+        ):
+            from tokenspeed.runtime.configs.qwen4_ppu_monokernel import (
+                validate_tp8_decode,
+            )
+
+            if self.dtype != torch.bfloat16:
+                raise ValueError("PPU TP8 decode requires BF16 model activations")
+            validate_tp8_decode(self.hf_text_config, server_args)
 
         # Derive context length
         derived_context_len = get_context_length(self.hf_text_config)

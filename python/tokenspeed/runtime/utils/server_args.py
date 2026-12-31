@@ -268,12 +268,28 @@ DRAFT_MONOKERNEL_TARGETS = {
 }
 
 
+def _ppu_qwen4_monokernel(architectures: list[str]) -> bool:
+    return (
+        any(
+            arch in ("Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration")
+            for arch in architectures
+        )
+        and current_platform().is_ppu
+    )
+
+
 def draft_takes_decode_monokernel(
     switch: bool, target_architectures: list[str], draft_architectures: list[str]
 ) -> bool:
     """Whether a draft under ``--decode-monokernel`` (``switch``) builds its
     layers from its monokernel class: only a draft in DRAFT_MONOKERNEL_TARGETS
     of one of the targets it lists."""
+    if (
+        switch
+        and "Qwen4ExpForCausalLMNextN" in draft_architectures
+        and _ppu_qwen4_monokernel(target_architectures)
+    ):
+        return True
     return switch and any(
         target in DRAFT_MONOKERNEL_TARGETS.get(draft, ())
         for draft in draft_architectures
@@ -284,7 +300,9 @@ def draft_takes_decode_monokernel(
 def decode_monokernel_refusal(architectures: list[str]) -> str | None:
     """Why ``--decode-monokernel`` cannot serve a checkpoint of
     ``architectures``, or None when a monokernel exists for one of them."""
-    if any(a in DECODE_MONOKERNEL_ARCHITECTURES for a in architectures):
+    if any(
+        a in DECODE_MONOKERNEL_ARCHITECTURES for a in architectures
+    ) or _ppu_qwen4_monokernel(architectures):
         return None
     return (
         f"--decode-monokernel: no decode monokernel for {architectures or 'this model'} "
@@ -2825,6 +2843,11 @@ class ServerArgs:
 
     def _validate_speculative_sampling(self):
         """Check capabilities that are known before loading the draft model."""
+        if self.sampling_backend == "sonic" and not self.eagle_harness:
+            from tokenspeed.runtime.sampling.registry import sonic_tree_supported
+
+            if sonic_tree_supported():
+                return
         if self.speculative_draft_tree and self.sampling_backend not in (
             "flashinfer",
             "triton",
@@ -6202,6 +6225,7 @@ class ServerArgs:
                 "steps (each model's seam names the steps and parallel "
                 "layouts its kernels serve). Models: "
                 f"{', '.join(DECODE_MONOKERNEL_ARCHITECTURES)} on gfx950. "
+                "On T-Head PPU, Qwen4 and Flash Next support TP8 chain and tree MTP. "
                 "Startup fails when a layer cannot be packed for its "
                 "monokernel. A speculative draft with monokernels of its "
                 "own takes the switch too when its target is one they serve ("

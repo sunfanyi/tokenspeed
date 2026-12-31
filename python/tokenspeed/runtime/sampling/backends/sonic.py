@@ -111,6 +111,7 @@ from tokenspeed.runtime.sampling.backends.dspark_renorm import (
     renorm_dspark_probabilities as _renorm_dspark_probabilities,
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
+from tokenspeed.runtime.sampling.registry import sonic_tree_supported
 from tokenspeed.runtime.sampling.sampling_batch_info import (
     DRAFT_REJECT_THRESHOLD,
     SamplingBatchInfo,
@@ -214,7 +215,7 @@ class SonicSamplingBackend(SamplingBackend):
     _HAS_POOL_STATE = True
     _SUPPORTS_DP_VERIFY = False
     supports_packed_verify = True
-    supports_tree_verify = False
+    supports_tree_verify = sonic_tree_supported()
     # Forced lengths over sonic's verify; see ``_synthetic_outputs``.
     _SUPPORTS_SYNTHETIC_ACCEPTANCE = True
 
@@ -247,7 +248,8 @@ class SonicSamplingBackend(SamplingBackend):
         self.spec = self.n_max > 1
         self._last_unfiltered_row = -1
         self._whole_epoch = -1
-        if config.draft_tree:
+        self.chain = self.spec and not config.draft_tree
+        if config.draft_tree and not self.supports_tree_verify:
             raise ValueError("Sonic has no recursive tree rejection sampler")
 
         # Slot-indexed state, +1 for the padding sentinel; timesteps=n_max serves sample and verify.
@@ -274,7 +276,7 @@ class SonicSamplingBackend(SamplingBackend):
             self._sample_count_weights = torch.ones_like(self.lengths_buf)
             self._prefill_state = PrefillSamplingState(self._sample_count_weights)
 
-            if self.spec:
+            if self.chain:
 
                 # verify() drafted-tokens I/O and candidate scratch; see ``_fused_multistep``.
                 self.v_drafted = torch.empty(self.max_bs, self.n_max, dtype=torch.int32)
@@ -285,13 +287,21 @@ class SonicSamplingBackend(SamplingBackend):
                 # Synthetic acceptance's target token per request.
                 self.synthetic_tokens = torch.empty((self.max_bs,), dtype=torch.int32)
 
+            self._tree_verifier = None
+            if self.spec and config.draft_tree:
+                from tokenspeed.runtime.sampling.backends.sonic_tree import (
+                    SonicTreeVerifier,
+                )
+
+                self._tree_verifier = SonicTreeVerifier(rows, self.gamma)
+
             # Vocabulary-sharded rows: this rank's candidates and every rank's.
             self._shard_ranks = self._vocab_shard_ranks(config)
             # Candidates carry draft probabilities recorded over each rank's shard: a third block, and their merged copy.
             self._candidate_drafts: torch.Tensor | None = None
             if self._shard_ranks is not None:
                 width = 2 * MAX_K
-                if self.spec:
+                if self.chain:
                     width = 3 * MAX_K
                     self._candidate_drafts = torch.empty(
                         (rows, MAX_K), dtype=torch.float32
@@ -315,7 +325,7 @@ class SonicSamplingBackend(SamplingBackend):
             self.pool_rows, self.n_max, self.vocab_size, config.random_seed, self.device
         )
         self._exact_state = self.state.with_scalars(self.exact_scalars)
-        if self.spec:
+        if self.chain:
             fused_topk_topp_prepare(config.device)
         with torch.device(self.device):
             self._proposal_top_k = torch.full(
@@ -467,7 +477,7 @@ class SonicSamplingBackend(SamplingBackend):
             offsets = torch.zeros((self.pool_rows,), dtype=torch.int64)
             cand = torch.zeros((self.max_bs, self.n_max), dtype=torch.int32)
             indptr = torch.empty((self.max_bs + 1,), dtype=torch.int64)
-        table = self._warmup_draft_table(columns) if self.spec else None
+        table = self._warmup_draft_table(columns) if self.chain else None
         # The head gather specializes on whether the row count is divisible
         # by 16. One verify window below covers the first batch. Warm the
         # other alignment, if reachable, before the candidate collectives
@@ -507,6 +517,12 @@ class SonicSamplingBackend(SamplingBackend):
                             draft_probs=table,
                             query_start_loc=indptr[: bs + 1],
                         )
+
+        if self._tree_verifier is not None:
+            self._tree_verifier.warmup(
+                self, logits, (slot, shifted), offsets, cand, shard=shard
+            )
+
         # Unfiltered verification gathers the head and any sharded proposal
         # rows even when the local verifier has already warmed this dtype.
         if table is not None:
@@ -563,7 +579,7 @@ class SonicSamplingBackend(SamplingBackend):
 
             shifted_cand = torch.zeros((1, self.n_max + 1), dtype=torch.int32)[:, 1:]
 
-        draft_probs = self._warmup_draft_table(self.vocab_size) if self.spec else None
+        draft_probs = self._warmup_draft_table(self.vocab_size) if self.chain else None
         for slots in (slot, shifted):
 
             for bs in range(1, self.max_bs + 1):
@@ -618,6 +634,9 @@ class SonicSamplingBackend(SamplingBackend):
                     SamplingBatchInfo(),
                 )
 
+        if self._tree_verifier is not None:
+            self._tree_verifier.warmup(self, logits, (slot, shifted), offsets, cand)
+
         # The warm-up gathered slot 0 with counting on; leave it clean.
         self.reset_capture_state()
 
@@ -638,7 +657,7 @@ class SonicSamplingBackend(SamplingBackend):
             sampling_params_list,
             num_tokens_per_req,
         )
-        if self.spec and self._whole_epoch != self._batch_composition_epoch:
+        if self.chain and self._whole_epoch != self._batch_composition_epoch:
             # Decode is a suffix. The same admissions can move from prefill
             # to decode without changing the batch composition epoch.
             self._last_unfiltered_row = -1
@@ -655,7 +674,7 @@ class SonicSamplingBackend(SamplingBackend):
 
     @override
     def cuda_graph_capture_variants(self, num_tokens_per_req: int) -> tuple[str, ...]:
-        if self.spec and num_tokens_per_req > 1:
+        if self.chain and num_tokens_per_req > 1:
             return CUDA_GRAPH_VARIANT_DEFAULT, _WHOLE_VERIFY
         return (CUDA_GRAPH_VARIANT_DEFAULT,)
 
@@ -1295,7 +1314,7 @@ class SonicSamplingBackend(SamplingBackend):
         ``drafted = candidates[:, 1:]`` and read back ``drafted`` (the accepted
         prefix + next token) with ``accept_length = accepted + 1``. Every
         multi-token chain reads recorded proposal probabilities. Width one
-        uses ordinary sampling. Trees require a recursive verifier.
+        uses ordinary sampling. Trees use target draws along the accepted path.
 
         Args:
             logits_output: Target logits (full-width ``[bs * n, V]`` or
@@ -1314,7 +1333,13 @@ class SonicSamplingBackend(SamplingBackend):
         """
 
         if tree is not None:
-            raise ValueError("Sonic has no recursive tree rejection sampler")
+            if self._tree_verifier is None:
+                raise ValueError("Sonic has no recursive tree rejection sampler")
+            if query_start_loc is not None:
+                raise ValueError("tree verification does not support packed queries")
+            return self._tree_verifier.verify(
+                self, logits_output, sampling_info, candidates, tree
+            )
 
         bs, n = candidates.shape
 

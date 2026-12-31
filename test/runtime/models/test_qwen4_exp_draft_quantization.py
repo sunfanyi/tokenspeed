@@ -262,7 +262,9 @@ def test_fp8_head_copy_refuses_a_head_it_cannot_copy():
 def test_draft_projects_through_the_fp8_copy_and_the_target_head_is_unchanged(
     monkeypatch,
 ):
-    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
+    monkeypatch.setattr(
+        qwen4_exp_nextn.Qwen4ExpForCausalLMNextN, "model_cls", _EmbeddingOnlyDraft
+    )
     torch.manual_seed(4)
     vocab, hidden = 1024, 256
     config = PretrainedConfig(

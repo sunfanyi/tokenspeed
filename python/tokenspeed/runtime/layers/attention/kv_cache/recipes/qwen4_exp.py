@@ -282,6 +282,12 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
     def _qsa_layer_ids(self) -> frozenset[int]:
         return frozenset(layer_id for layer_id, _ in self._qsa_layers)
 
+    def _qsa_index_dtype(self, *, target: bool) -> torch.dtype:
+        fp8 = envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX.get() or (
+            target and envs.TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX.get()
+        )
+        return torch.float8_e4m3fn if fp8 else torch.bfloat16
+
     def _qsa_fields(
         self,
     ) -> tuple[tuple[CacheFieldSpec, ...], tuple[CacheFieldSpec, ...]]:
@@ -334,10 +340,9 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                 )
             )
             # Each view has its own atom page table over the shared block stride.
-            fp8_index = fp8_all or (
-                fp8_target_only and layer_id < self.num_target_layers
+            compressed_dtype = self._qsa_index_dtype(
+                target=layer_id < self.num_target_layers
             )
-            compressed_dtype = torch.float8_e4m3fn if fp8_index else torch.bfloat16
             compressed_fields.append(
                 CacheFieldSpec(
                     qsa_compressed_field(layer_id),
@@ -467,7 +472,26 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         # Each layer also keeps an int64 destination element stride.
         ple_commit_bytes = num_ple_layers * (2 * self.attn_config.max_bs + 1) * 8
         return (
-            verify_bytes + ple_commit_bytes + self._qsa_staging_bytes() + scratch_bytes
+            verify_bytes
+            + ple_commit_bytes
+            + self._qsa_staging_bytes()
+            + self._qsa_tree_lane_bytes()
+            + scratch_bytes
+        )
+
+    def _qsa_tree_lane_bytes(self) -> int:
+        k = self.attn_config.speculative_eagle_topk
+        if k <= 1:
+            return 0
+        slots = (
+            self.attn_config.max_bs * (self.attn_config.speculative_num_steps - 1) * k
+        )
+        raw_bytes = torch.empty((), dtype=self.attn_config.dtype).element_size()
+        index_bytes = self._qsa_index_dtype(target=False).itemsize
+        return slots * sum(
+            dim * (raw_bytes + index_bytes) + 3 * 8
+            for layer, dim in self._qsa_layers
+            if layer >= self.num_target_layers
         )
 
     def _qsa_staging_bytes(self) -> int:
@@ -489,6 +513,17 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         key_bytes = len(layers) * capacity * width * index_dim * dtype_bytes
         shared_bytes = capacity * width * (3 + 1 + 1) * 8
         address_bytes = len(layers) * 2 * 8
+        # Trees keep a private compressed index key per speculative node.
+        if self.attn_config.speculative_eagle_topk > 1:
+            key_bytes += (
+                len(layers)
+                * capacity
+                * width
+                * index_dim
+                * self._qsa_index_dtype(target=True).itemsize
+            )
+            shared_bytes += capacity * width * 8
+            address_bytes += len(layers) * 8
         return key_bytes + shared_bytes + address_bytes
 
     @override

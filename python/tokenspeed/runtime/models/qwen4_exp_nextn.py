@@ -67,6 +67,7 @@ from tokenspeed.runtime.models.qwen4_exp import (
 )
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (
     QSAMonokernelLayer,
+    Qwen4MonokernelMixin,
     enable_decode_monokernels,
 )
 from tokenspeed.runtime.utils import add_prefix
@@ -338,9 +339,10 @@ class Qwen4ExpDraftModel(Qwen4ExpModel):
         )
 
 
-class Qwen4ExpForCausalLMNextN(nn.Module):
+class Qwen4ExpForCausalLMNextN(Qwen4MonokernelMixin, nn.Module):
     """One-layer Qwen4-Exp MTP head used by TokenSpeed's MTP drafter."""
 
+    model_cls = Qwen4ExpDraftModel
     bind_checkpoint_dir = bind_checkpoint_dir
     compute_dsa_topk_first_step = True
     # Later steps use draft-owned inputs, QSA indices and cache metadata.
@@ -389,7 +391,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("mtp.fc_hidden", prefix),
         )
-        self.model = Qwen4ExpDraftModel(
+        self.model = self.model_cls(
             config,
             mapping,
             quant_config,
@@ -580,7 +582,12 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
                 fused = self._fuse_inputs(
                     self.model.embed_tokens(input_ids), captured_hidden_states
                 )
-        with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
+        collective_rows, global_rows = (
+            (ctx.input_num_tokens, ctx.global_num_tokens)
+            if ctx.output_layout.decode_width > 1
+            else (ctx.bs, ctx.global_bs)
+        )
+        with report_collective_sizing(ctx, collective_rows, global_rows):
             try:
                 hidden_states, aux_hidden_states = self.model(
                     input_ids,

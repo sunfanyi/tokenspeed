@@ -546,11 +546,16 @@ class QSAIndexer(nn.Module):
         pool = ctx.token_to_kv_pool
         if pool.layerwise_load_tracker is not None:
             pool.layerwise_load_tracker.wait_for_layer(self.layer_id)
-        _, compressed, _ = self.cache_fields(pool)
+        cache = self.cache_fields(pool)
         root = qwen4_exp_backend(ctx.attn_backend)
         backend = root.indexer_backend
         if backend is None:
             raise RuntimeError("QSA requires an indexer backend")
+        if backend.tree_active(ctx.forward_mode):
+            from tokenspeed.runtime.layers.attention.qsa.tree import index_tree
+
+            return index_tree(self, ctx, backend, raw_q, token_k, positions, cache)
+        _, compressed, _ = cache
         verify_bs = ctx.bs - ctx.num_extends
         is_target_verify = (
             (ctx.forward_mode.is_decode() or ctx.forward_mode.is_mixed())

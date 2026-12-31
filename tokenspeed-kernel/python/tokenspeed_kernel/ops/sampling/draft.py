@@ -51,6 +51,32 @@ class DraftSampleWorkspace:
     canonical: CanonicalDraftSampleWorkspace | None
 
 
+@dataclass(frozen=True)
+class VocabShardDraftInputs:
+    """Sampler-owned views for one batch-stream, vocabulary-sharded round.
+
+    Read parameters and the valid frontier at ``slots``. Write each proposal's
+    probabilities to ``draft_probs[writes, step]`` and its global token ID to
+    ``out``. The caller records the ID at the same write slot after the draw.
+    """
+
+    slots: torch.Tensor
+    writes: torch.Tensor
+    temperature: torch.Tensor
+    top_k: torch.Tensor
+    top_p: torch.Tensor
+    seed: torch.Tensor
+    frontier: torch.Tensor
+    offsets: torch.Tensor
+    stats: torch.Tensor
+    landing: torch.Tensor
+    draft_probs: torch.Tensor
+    out: torch.Tensor
+    sentinel: float
+    spec_num_tokens: int
+    ranks: int
+
+
 def draft_sample_workspace(
     max_rows: int,
     vocab_size: int,

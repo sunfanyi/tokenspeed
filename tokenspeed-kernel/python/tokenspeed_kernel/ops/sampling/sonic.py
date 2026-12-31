@@ -437,6 +437,9 @@ def shard_candidates(
     enable_pdl: bool,
     draft_probs: Tensor | None = None,
     query_start_loc: Tensor | None = None,
+    *,
+    ancestors: Tensor | None = None,
+    steps: Tensor | None = None,
 ) -> Tensor:
     """Return this rank's top ``MAX_K`` candidates per row for gather.
 
@@ -470,6 +473,8 @@ def shard_candidates(
         ValueError: The logits are neither bf16 nor fp32, or a row offset
             would pass ``MAX_OFFSET``.
     """
+    if ancestors is not None and drafted is not None:
+        raise ValueError("A row cannot carry both a chain and a tree path")
     _check_offsets(logits, scratchpad)
     _reduce(
         logits,
@@ -481,6 +486,8 @@ def shard_candidates(
         config,
         enable_pdl,
         shard,
+        ancestors,
+        steps,
         query_start_loc=query_start_loc,
     )
     exact = _exact(logits)
@@ -494,6 +501,8 @@ def shard_candidates(
     varlen = drafted is not None and query_start_loc is not None
     if drafted is None:
         batch_size, gamma, block_g, stride_g = rows, 0, None, state.grammar.stride(0)
+        if ancestors is not None:
+            block_g = next_power_of_2(ancestors.shape[1])
     else:
         batch_size = drafted.shape[0]
         gamma, block_g = drafted.shape[1] - 1, next_power_of_2(drafted.shape[1])
@@ -518,7 +527,7 @@ def shard_candidates(
         state.grammar if exact else None,
         state.context_counts if exact else None,
         state.decode_counts if exact else None,
-        drafted if exact else None,
+        (ancestors if ancestors is not None else drafted) if exact else None,
         state.repetition if exact else None,
         state.frequency if exact else None,
         state.presence if exact else None,
@@ -536,6 +545,8 @@ def shard_candidates(
         d_ptr=draft_probs,
         stride_d=None if draft_probs is None else draft_probs.stride(0),
         stride_dg=None if draft_probs is None else draft_probs.stride(1),
+        path_width=None if ancestors is None else ancestors.shape[1],
+        path_stride=None if ancestors is None else ancestors.stride(0),
         whole=True,
         q_ptr=query_start_loc if varlen else None,
         batch_size=batch_size,
@@ -558,6 +569,9 @@ def _merged(
     enable_pdl: bool,
     draft_probs: Tensor | None = None,
     query_start_loc: Tensor | None = None,
+    *,
+    ancestors: Tensor | None = None,
+    steps: Tensor | None = None,
 ) -> dict:
     """Prepare stage-1 candidate arguments for the selection kernels.
 
@@ -577,6 +591,8 @@ def _merged(
             config,
             enable_pdl,
             None,
+            ancestors,
+            steps,
             query_start_loc=query_start_loc,
         )
         return {}
@@ -593,6 +609,8 @@ def _merged(
             enable_pdl,
             draft_probs,
             query_start_loc=query_start_loc,
+            ancestors=ancestors,
+            steps=steps,
         )
     )
     ranks = pairs.shape[0]
@@ -630,27 +648,22 @@ def _draw(
     stride_g, stride_c = state.grammar.stride(0), state.decode_counts.stride(0)
 
     gamma, block_g, stride_tr = 0, None, None
-    if ancestors is None:
-        merged = _merged(
-            logits, state, slots, offsets, None, scratchpad, shard, config, enable_pdl
-        )
-    else:
+    if ancestors is not None:
         gamma, block_g = ancestors.shape[1], next_power_of_2(ancestors.shape[1])
         stride_tr = ancestors.stride(0)
-        _reduce(
-            logits,
-            state,
-            slots,
-            offsets,
-            None,
-            scratchpad,
-            config,
-            enable_pdl,
-            None,
-            ancestors,
-            steps,
-        )
-        merged = {}
+    merged = _merged(
+        logits,
+        state,
+        slots,
+        offsets,
+        None,
+        scratchpad,
+        shard,
+        config,
+        enable_pdl,
+        ancestors=ancestors,
+        steps=steps,
+    )
     cumulative_selection_kernel[(rows,)](
         scratchpad,
         state.indicators,
@@ -795,6 +808,8 @@ def tree_targets(
     scratchpad: Tensor,
     config: SonicConfig,
     enable_pdl: bool,
+    *,
+    shard: VocabShard | None = None,
 ) -> Tensor:
     """Draw one token per node of each request's draft tree, as ``sample`` draws, counting none.
 
@@ -815,6 +830,8 @@ def tree_targets(
         scratchpad: ``[R, >= scratchpad_columns(V)]`` uint32 keys.
         config: The launch config (``pick``).
         enable_pdl: Launch with programmatic dependent launch.
+        shard: Optional vocabulary slice. Omission means full-vocabulary rows;
+            supplied slices gather candidates using the ordinary sampling path.
 
     Returns:
         ``tokens``.
@@ -848,7 +865,7 @@ def tree_targets(
         scratchpad,
         config,
         enable_pdl,
-        None,
+        shard,
         ancestors,
         steps,
     )

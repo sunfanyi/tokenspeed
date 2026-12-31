@@ -23,6 +23,49 @@ Model discovery imports the runtime seams on every platform. Keep GPU-only
 communication imports guarded on Ascend, where Triton does not provide Gluon
 dtypes, so discovery does not require an unused monokernel backend.
 
+## Qwen on PPU
+
+The loader keeps the checkpoint architecture and selects the PPU target and
+NextN classes in `models/qwen4_ppu_monokernel.py` for `--decode-monokernel`.
+The backbone owns the TP8 plan because one launch can span several layers.
+Prefill, batched decode and supplied embeddings use the regular target forward.
+
+`configs/qwen4_ppu_monokernel.py` validates the layout before peer allocation.
+The target binds its verification broadcast to the selected sampler. The MTP
+drafter in `execution/drafter/qwen4_ppu_monokernel.py` uses fused chains and
+sharded tree proposals, reusing Eagle's loop for ordinary steps.
+
+On one host, `--decode-monokernel` runs MTP with attention TP8/DP1. The
+target and draft have separate peer buffers and reuse the page pools from
+prefill. Both layouts require MXFP4 target experts, per-channel FP8 target
+projections, FP8 E4M3 KV, BF16 QSA indices and BF16 ReplaySSM. The peer
+exchange needs Gluon `atomic_load` and `atomic_store` (Triton for SAIL 3.9.0).
+
+| Model | MoE TP/EP | Chain (steps / top-k / tokens) | Chain sampler |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B | 8/1 | 3/1/4 | Greedy, Triton or Sonic |
+| Qwen3.8 Flash Next | 1/8 | 3/1/4 or 5/1/6 | Sonic |
+
+For Qwen4 checkpoints with MXFP4 experts and BF16 dense projections, set
+`--hf-overrides '{"quantize_dense_fp8":true}'` to quantize the target's GDN,
+attention and shared expert projections at load time. Prefill and TP8 decode
+compute the same per-channel FP8 scales from full rows before TP sharding.
+Omit the override for checkpoints that already store FP8 projections.
+
+Both models support 5/4/16 trees with greedy or Sonic sampling. Trees and
+all Flash Next chains require LM head TP8. For a tree, GDN stages the full
+convolution window at each node and commits the last accepted node's window.
+QSA reads the accepted path from the shared cache.
+
+`TOKENSPEED_PPU_DRAFT_HEAD=int8` replaces the BF16 proposal projection for
+Qwen4 trees or Flash Next 5/1/6 chains. The latter require Sonic batch
+sampling for INT8. This approximation can change acceptance lengths.
+
+For one Qwen4 3/1/4 or Flash Next 5/1/6 request,
+`TOKENSPEED_PPU_CHAIN_BLOCK_FUSION=1` runs each group of GDN layers and its
+following QSA in one grid. Layer zero runs separately for PLE. A grid fence
+completes the residual handoff before the peer epoch advances.
+
 ## Invariants
 
 **A forward launches every layer or none.** A monokernel layer takes the
@@ -141,8 +184,8 @@ monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
 Spark target, the MTP drafts of Qwen3.8 and GLM Loop targets) and follows the
 same rule: when a piece of it cannot be packed, startup fails and names each
-piece and why. Every other draft keeps the regular path. The model's layer loop is the
-same with and without the switch.
+piece and why. Every other draft keeps the regular path. Layer-local launches
+share the regular layer loop. Qwen TP8 selects the whole backbone before it.
 
 **Deadlock freedom comes from the plan.** Each stage reads only regions that
 an earlier stage writes, and the plan checks this when it is constructed.

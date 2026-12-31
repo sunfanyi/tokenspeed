@@ -80,6 +80,7 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
     qwen4_exp_delta_layer_decode,
     qwen4_exp_qsa_layer_decode,
 )
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.context import DraftNarrowing, ForwardContext
 from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
@@ -107,6 +108,18 @@ logger = logging.getLogger(__name__)
 # are the requests, or a speculative verify's requests times their tokens.
 # Larger batches keep the regular path.
 MAX_ROWS = 8
+
+
+class Qwen4MonokernelMixin:
+    """Select whole-backbone plans only on platforms that provide them."""
+
+    @classmethod
+    def decode_monokernel_cls(cls):
+        if not current_platform().is_ppu:
+            return cls
+        from tokenspeed.runtime.models.qwen4_ppu_monokernel import PPU_MONOKERNEL_MODELS
+
+        return PPU_MONOKERNEL_MODELS[cls]
 
 
 class Qwen4ExpMonokernelState(MonokernelState):
@@ -880,5 +893,6 @@ __all__ = [
     "DeltaMonokernelLayer",
     "QSAMonokernelLayer",
     "Qwen4ExpMonokernelState",
+    "Qwen4MonokernelMixin",
     "enable_decode_monokernels",
 ]

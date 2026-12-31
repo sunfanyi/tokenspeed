@@ -34,7 +34,14 @@ def _kv_aligned_16(cache: torch.Tensor) -> bool:
 
 
 def sparse_layout_traits(
-    inputs, max_seqlen_q, sparse_metadata, scales, scalar_scales, forced
+    inputs,
+    max_seqlen_q,
+    sparse_metadata,
+    scales,
+    scalar_scales,
+    forced,
+    *,
+    packed=False
 ):
     """A forced FA3 kernel does not need TileLang or its workspace checks."""
     q, k_cache, v_cache, selected_slots = inputs
@@ -55,6 +62,7 @@ def sparse_layout_traits(
         max_seqlen_q=max_seqlen_q,
         sparse_metadata=sparse_metadata,
         scale=scale,
+        packed=packed,
     )
     traits["prefer_ppu_tilelang"] = prefer
     traits["ppu_tilelang_layout"] = supported and unit_scales

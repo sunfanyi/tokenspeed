@@ -337,6 +337,10 @@ def create_model_executor(
             tp_group=model_runner.mapping.attn.tp_group,
         )
 
+    bind_sampler = getattr(model_runner.model, "bind_sampling_backend", None)
+    if bind_sampler is not None:
+        bind_sampler(sampling_backend)
+
     return ModelExecutor(
         config=config,
         model_runner=model_runner,

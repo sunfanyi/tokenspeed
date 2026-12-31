@@ -2484,16 +2484,30 @@ def test_gdn_tree_verify_bf16_state_matches_fp32_state(device: str, T: int, requ
         assert torch.equal(payloads[0], payloads[1])
 
 
+def _chunked_tree_kernel():
+    if current_platform().is_ppu:
+        from tokenspeed_kernel_ppu.ops.attention.gdn.tree_verify import (
+            _gdn_tree_verify_chunked_kernel,
+        )
+    else:
+        from tokenspeed_kernel.ops.attention.gdn.triton import (
+            _gdn_tree_verify_chunked_kernel,
+        )
+
+    return _gdn_tree_verify_chunked_kernel
+
+
 # A bf16 state takes the gfx950 RAW_DOT path with its own V tile ladder.
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_gdn_tree_verify_compiles_once_across_batch_sizes(
     device: str, state_dtype: torch.dtype, require
 ):
     """Both tree kernels compile once per tree size and V tile width, never per batch."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
     require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
     from tokenspeed_kernel.ops.attention.gdn.triton import (
         _fused_gdn_decode_update_kernel,
-        _gdn_tree_verify_chunked_kernel,
     )
 
     num_v_heads = 8
@@ -2532,20 +2546,21 @@ def test_gdn_tree_verify_compiles_once_across_batch_sizes(
             **replay,
         )
 
-    # V tile tiers: half width at a few requests, full up to one program per SM, wider past it.
-    full_batch = current_platform().sm_count // num_v_heads
+    # Fixed warmup batches can miss an entire tile tier on smaller grids.
+    # Exercise the same variant enumeration used before graph capture.
+    full_batch = max(1, current_platform().sm_count // num_v_heads)
     for T, rows, payload in (
         (14, False, False),
         (14, False, True),
         (24, False, False),
         (14, True, False),
     ):
-        for batch in (4, full_batch, full_batch + 1):
-            run(batch, T, rows, payload)
+        with kernel_warmup(enabled=True):
+            run(full_batch, T, rows, payload)
         with assert_no_triton_compile(
-            _gdn_tree_verify_chunked_kernel, _fused_gdn_decode_update_kernel
+            _chunked_tree_kernel(), _fused_gdn_decode_update_kernel
         ):
-            for batch in (1, 2, 3, 5, 8, 17, 33):
+            for batch in (1, 2, 3, 4, 5, 8, 17, 33, full_batch + 1):
                 run(batch, T, rows, payload)
 
 
@@ -2916,7 +2931,6 @@ def test_gdn_decode_page_strided_state(device: str, state_dtype, mode, require):
     """Shared-plane state pages use their input/output strides and preserve gaps."""
     from tokenspeed_kernel.ops.attention.gdn.triton import (
         _fused_gdn_decode_update_kernel,
-        _gdn_tree_verify_chunked_kernel,
     )
 
     op = "gdn_decode_step" if mode == "step" else "gdn_decode_mtp"
@@ -3009,7 +3023,7 @@ def test_gdn_decode_page_strided_state(device: str, state_dtype, mode, require):
 
     check(16)
     with assert_no_triton_compile(
-        _fused_gdn_decode_update_kernel, _gdn_tree_verify_chunked_kernel
+        _fused_gdn_decode_update_kernel, _chunked_tree_kernel()
     ):
         check(65)
 

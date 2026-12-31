@@ -323,6 +323,7 @@ class SamplingBackend(ABC):
 
         # Resolved once; None means maybe_broadcast is a no-op.
         self._tp_pg = None
+        self.verify_broadcast = None
         self._tp_src_global_rank: int | None = None
         if (
             config.enable_tp_sync
@@ -548,6 +549,12 @@ class SamplingBackend(ABC):
         including stale rows past the live batch. No-op when sync is off or
         tp_size <= 1. Graph-safe.
         """
+        if (
+            self._tp_pg is not None
+            and self.verify_broadcast is not None
+            and self.verify_broadcast(self._output_pack_buf)
+        ):
+            return
         self.maybe_broadcast(self._output_pack_buf)
 
     def accepted_path(self, bs: int, num_nodes: int) -> torch.Tensor:

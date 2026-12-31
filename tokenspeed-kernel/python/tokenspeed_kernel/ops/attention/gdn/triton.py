@@ -90,6 +90,7 @@ from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
+    max_active_ctas,
     pdl_enabled,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -1107,6 +1108,31 @@ def _launch_gdn_tree_verify_chunked(
         raise ValueError(
             "replay_payload must be a contiguous [B * T, H * K + HV * V + 2 * HV] "
             "tensor of the dtype of q, k, v, a and b"
+        )
+    if tree_ancestors is not None and current_platform().is_ppu:
+        from tokenspeed_kernel_ppu.ops.attention.gdn.tree_verify import (
+            launch_tree_verify,
+        )
+
+        return launch_tree_verify(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+            tree_ancestors=tree_ancestors,
+            replay_payload=replay_payload,
+            decay_lower_bound=decay_lower_bound,
+            sm_count=current_platform().sm_count,
+            max_active_ctas=max_active_ctas,
+            warm=compile_only or is_warming_up(),
+            compile_only=compile_only,
         )
     o = q.new_empty(B, T, HV, V)
     # Once the (request, head) programs outnumber the SMs, fewer and wider V tiles are faster.

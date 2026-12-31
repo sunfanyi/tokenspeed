@@ -87,6 +87,7 @@ from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import (
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
+    Qwen4MonokernelMixin,
     enable_decode_monokernels,
 )
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
@@ -472,9 +473,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
         if overlap and not capturing:
             selected_slots.record_stream(main_stream)
-            ctx.attn_backend.sparse_topk.qsa_selection.selected_blocks.record_stream(
-                main_stream
-            )
+            selection = ctx.attn_backend.sparse_topk.qsa_selection
+            if selection is not None:
+                selection.selected_blocks.record_stream(main_stream)
         fuse_output_quant = self._should_fuse_output_quant(gate)
         attention_output = self._attn(
             positions,
@@ -970,7 +971,7 @@ class _Qwen4ExpAuxCaptureMixin:
         super().require_aux_capture()
         # The decode monokernels run whole layers in one launch and hand over
         # no attention input.
-        if self.model._decode_monokernel():
+        if self.model.config.decode_monokernel:
             raise NotImplementedError(
                 "Qwen4-Exp aux hidden-state capture (EAGLE3/DFLASH) does not "
                 "support --decode-monokernel"
@@ -987,7 +988,7 @@ class _Qwen4ExpAuxCaptureMixin:
         return super()._capture_indices(draft, layer_ids)
 
 
-class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
+class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, Qwen4MonokernelMixin, BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
 
     supports_packed_verify = False
@@ -1035,7 +1036,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
 
 
 class Qwen4ExpForConditionalGeneration(
-    _Qwen4ExpAuxCaptureMixin, Qwen3_5ForConditionalGeneration
+    _Qwen4ExpAuxCaptureMixin, Qwen4MonokernelMixin, Qwen3_5ForConditionalGeneration
 ):
     """Multimodal Qwen4-Exp entry class using the Qwen3.5 vision tower."""
 

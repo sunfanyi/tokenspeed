@@ -234,11 +234,13 @@ EAGLE-Harness does, for one request where its rounds do not chain on the GPU
 
 ### The drafter scores, the tree selects
 
-`Eagle._score_candidates` is the one place a drafter decides how to score
-candidates (today `logprob_topk` over the full draft vocabulary). `DraftTree`
-only records `(scores, tokens)` and selects. A child's score is at most its
-parent's (`draft_tree_expand` clamps child log-probabilities at 0). A new
-drafter changes the scorer, not the tree machinery.
+`Eagle._tree_candidates` uses the drafter's `_score_candidates` by default.
+The Qwen4 PPU monokernel drafter can instead exchange each vocabulary
+shard's top candidates and softmax statistics. Both paths normalize over
+the full vocabulary. For a single 5/4/16 tree this drafter also plans the
+four lane steps and writes the next round's parents directly.
+`DraftTree` only records and selects candidates. A child's score is at most
+its parent's (`draft_tree_expand` clamps child log-probabilities at 0).
 
 ### Next round's tree rides with next round's tokens
 
@@ -264,8 +266,19 @@ is a point proposal. Greedy requests follow the canonical argmax path.
 Triton uses the same recursive rule for top-p-only and mixed batches.
 
 The tree's topology and per-parent proposal tables are local to a request
-slot. A linear PD frame cannot represent them. Sonic exposes sampled node
-IDs without the target distributions needed for recursive rejection.
+slot. A linear PD frame cannot represent them.
+
+On PPU, Sonic draws from the target distribution at each node, using
+the node's depth for the random key and its ancestor path for penalties.
+The walk accepts the child matching its parent's draw. A sharded head
+gathers candidates before drawing, just as it does for a chain.
+
+For Qwen TP8 monokernels on PPU with Sonic, `TOKENSPEED_TREE_PROPOSAL_POOL`
+sets the width of a shortlist for shared-noise proposals. Zero keeps the
+default scorer. Widths from the tree top-k through 16 use the request seed
+and depth to rank the shortlist. Each depth receives one to top-k lanes,
+with extra lanes assigned to the deepest levels. Only the target draws
+output tokens, including tokens outside the shortlist.
 
 Backends that can do none of these keep `supports_tree_verify = False` and the
 executor refuses tree drafting with them at startup.
@@ -273,7 +286,8 @@ executor refuses tree drafting with them at startup.
 ## Scope
 
 EAGLE3 and EAGLE-style MTP drafters (the `Eagle` drafter; the multi-depth `Mtp`
-drafter refuses trees at startup) and EAGLE4; `greedy`, `triton` and `flashinfer` sampling backends; the `trtllm`
+drafter refuses trees at startup) and EAGLE4; `greedy`, `triton` and `flashinfer`
+sampling backends, plus `sonic` on PPU; the `trtllm`
 attention backend, the `mha` backend with bf16 KV (or unit-scale FP8 E4M3 KV
 on gfx950, through the Gluon `tree_decode`), or `trtllm_mla` / `tokenspeed_mla` for MLA targets and drafts (no
 KV parallelism), with bf16 or FP8 E4M3 KV in full-history KV cache groups, alone or inside the
@@ -282,6 +296,14 @@ no mixed batches, no pipeline parallelism, no prefill/decode disaggregation, no
 attention data parallelism, no sliding window in target layers (draft lanes take a frozen window), no attention sinks in the target
 or draft layers, no target or draft that reads request token history or
 n-gram (Engram) input history, and separate target and draft attention backends.
+
+QSA tree verification requires PPU and `topk > 1`. Each query reads the
+committed prefix and its own ancestors. Branches that complete the same
+compressed block keep separate keys until verification selects a path.
+Verification buffers use the target index dtype and draft lanes use the
+draft index dtype. With target-only FP8 indexing, draft keys stay in BF16.
+GDN and PLE commit the same path. The verifier supports greedy and sampled
+requests.
 
 Each attention backend node declares its own part through `tree_support()`
 (verify and lanes, each supported or refused with a reason).

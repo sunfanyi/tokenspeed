@@ -82,7 +82,13 @@ def draft_overlap_ineligibility(
     from tokenspeed.runtime.execution.drafter.eagle import Eagle
 
     if type(drafter) is not Eagle:
-        return "Draft graph overlap requires the Eagle MTP drafter"
+        # Only audited implementations publish the prefix before the draft tail.
+        from tokenspeed.runtime.execution.drafter.qwen4_ppu_monokernel import (
+            Qwen4MonokernelDrafter,
+        )
+
+        if type(drafter) is not Qwen4MonokernelDrafter:
+            return "Draft graph overlap requires the Eagle MTP drafter"
     reason = drafter.decode_overlap_ineligibility()
     if reason is not None:
         return reason

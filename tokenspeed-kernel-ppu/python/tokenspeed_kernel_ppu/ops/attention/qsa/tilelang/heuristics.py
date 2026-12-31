@@ -59,6 +59,7 @@ def get_optimal_configs(
     *,
     queries_per_req: int | None = None,
     slot_width: int | None = None,
+    packed: bool = False,
 ) -> SparseQSAAttentionConfigs:
     """Choose a launch configuration from the query layout and KV dtype."""
     if kv_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
@@ -74,6 +75,14 @@ def get_optimal_configs(
     q_per_kv = num_q_heads // num_kv_heads
     fp8 = kv_dtype == torch.float8_e4m3fn
     kv_queries = num_queries * num_kv_heads
+
+    if packed:
+        # The tree mask is encoded in each row, not a causal group of queries.
+        queries_per_req = 1
+        if not fp8:
+            return SparseQSAAttentionConfigs(
+                1, 64, cdiv(q_per_kv, 16) * 128, 2, _decode_num_splits(kv_queries)
+            )
 
     # A decode row belongs to one request. Even a large batch has no shared
     # query history to amortize the union of unrelated rows.
@@ -237,12 +246,17 @@ def get_optimal_configs(
 
 
 @lru_cache(maxsize=256)
-def fits_prepare_workspace(rows, heads, kv_heads, width, dtype, query_width, device):
+def fits_prepare_workspace(
+    rows, heads, kv_heads, width, dtype, query_width, device, packed=False
+):
     """A query group and its hash buckets must fit in one CTA's shared memory."""
     if not width or dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         return False
     if kv_heads < 1 or heads % kv_heads or not 1 <= heads // kv_heads <= 32:
         return False
+    if packed:
+        # Packed rows require no union or compaction workspace.
+        return True
     config = get_optimal_configs(
         heads, kv_heads, rows, dtype, queries_per_req=query_width, slot_width=width
     )
@@ -256,7 +270,15 @@ def fits_prepare_workspace(rows, heads, kv_heads, width, dtype, query_width, dev
 
 
 def layout_support(
-    q, k_cache, v_cache, selected_slots, *, max_seqlen_q, sparse_metadata, scale
+    q,
+    k_cache,
+    v_cache,
+    selected_slots,
+    *,
+    max_seqlen_q,
+    sparse_metadata,
+    scale,
+    packed=False,
 ):
     """Return automatic preference and physical layout support for the slot kernel."""
     # Long, ragged GQA8 prefills use the four-query physical-block
@@ -268,7 +290,8 @@ def layout_support(
         and q.shape[1] == 8 * k_cache.shape[1]
     )
     prefer_tilelang = k_cache.dtype == torch.float8_e4m3fn and (
-        max_seqlen_q == 1
+        packed
+        or max_seqlen_q == 1
         or (
             (max_seqlen_q is not None or grouped_prefill)
             and can_group_blocks(sparse_metadata, selected_slots, k_cache.shape[0])
@@ -291,6 +314,7 @@ def layout_support(
             k_cache.dtype,
             max_seqlen_q,
             q.device,
+            packed,
         )
         and max(q.numel(), selected_slots.numel()) < 1 << 31
     )
@@ -298,7 +322,7 @@ def layout_support(
 
 
 @lru_cache(maxsize=128)
-def _representatives(max_batch, query_width, heads, kv_heads, width, dtype):
+def _representatives(max_batch, query_width, heads, kv_heads, width, dtype, packed):
     # Query rows are dynamic. Pick the smallest legal batch for each pair
     # of attention and preparation configurations; larger rows with the
     # same configuration can only tighten the workspace/index bounds.
@@ -312,6 +336,7 @@ def _representatives(max_batch, query_width, heads, kv_heads, width, dtype):
             dtype,
             queries_per_req=query_width,
             slot_width=width,
+            packed=packed,
         )
         prepare = (
             get_prepare_configs(batch, cfg.block_q, rows) if cfg.block_q > 1 else None
@@ -320,7 +345,7 @@ def _representatives(max_batch, query_width, heads, kv_heads, width, dtype):
     return tuple(variants.values())
 
 
-def decode_variants(q, k, slots, *, max_batch, query_width):
+def decode_variants(q, k, slots, *, max_batch, query_width, packed=False):
     """Yield the smallest usable batch and config for each decode specialization."""
     kv_heads = k.shape[1]
     heads = q.shape[1]
@@ -337,6 +362,7 @@ def decode_variants(q, k, slots, *, max_batch, query_width):
         kv_heads,
         width,
         k.dtype,
+        packed,
     ):
         rows = batch * query_width
         if rows > q.shape[0] and cfg.block_q > 1:
@@ -350,6 +376,7 @@ def decode_variants(q, k, slots, *, max_batch, query_width):
             k.dtype,
             query_width,
             q.device,
+            packed,
         ):
             # A forced backend reports this layout error if a real request
             # needs it. Warming a different, supported batch must still work.

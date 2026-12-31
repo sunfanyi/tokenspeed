@@ -38,6 +38,8 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTEN
 from tokenspeed.runtime.layers.attention.qsa.slot_expansion import DeferredQSASlots
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.qsa.tree import QSATreeRows
+
     from tokenspeed.runtime.execution.context import ForwardContext
 
 
@@ -104,6 +106,7 @@ class QSALayout:
     full_page_table: torch.Tensor
     full_kernel_page_size: int
     reset_draft_tags: torch.Tensor | None
+    tree: QSATreeRows | None = None
 
 
 def qsa_forward_layout(

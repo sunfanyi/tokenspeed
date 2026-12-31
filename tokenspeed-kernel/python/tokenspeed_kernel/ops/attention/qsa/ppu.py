@@ -120,7 +120,7 @@ _register_sparse = partial(
     signatures=_BF16_SIGNATURES,
     traits={**_COMMON_TRAITS, "unscaled_kv": frozenset({True})},
     availability=_flash_available,
-    features={"cuda_graph"},
+    features={"cuda_graph", "packed_qsa_slots"},
     priority=Priority.PERFORMANT,
 )
 def ppu_flash_attention_qsa(*args, **kwargs):
@@ -146,7 +146,7 @@ ppu_tilelang_sparse_qsa = _register_sparse(
         "prefer_ppu_tilelang": frozenset({True}),
     },
     availability=_tilelang_available,
-    features={"cuda_graph", "qsa_sparse_metadata", "q_scale"},
+    features={"cuda_graph", "qsa_sparse_metadata", "q_scale", "packed_qsa_slots"},
     priority=Priority.PERFORMANT + 1,
 )(
     partial(

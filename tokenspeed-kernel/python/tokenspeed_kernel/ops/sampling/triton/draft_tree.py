@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import current_platform
 
 __all__ = ["draft_tree_expand", "draft_tree_finalize", "load_tree_ancestry"]
 
@@ -331,6 +332,22 @@ def draft_tree_expand(
         ``[bs, K]`` int64 token of each new lane, best first.
     """
     bs, topk = lane_scores.shape
+    if topk <= 4 and current_platform().is_ppu:
+        from tokenspeed_kernel_ppu.ops.sampling.draft_tree import expand_small_tree
+
+        return expand_small_tree(
+            child_scores,
+            child_tokens,
+            lane_scores,
+            lane_entry,
+            entry_scores,
+            entry_parent,
+            entry_depth,
+            entry_tokens,
+            start=start,
+            depth=depth,
+            next_lanes=next_lanes,
+        )
     lane_tokens = torch.empty((bs, topk), dtype=torch.int64, device=lane_scores.device)
     if bs == 0:
         return lane_tokens

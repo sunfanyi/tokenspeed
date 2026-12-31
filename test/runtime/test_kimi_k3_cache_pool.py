@@ -627,6 +627,7 @@ def _dflash2_mla_attn_config(layer_types, *, is_draft=True):
     server_args = SimpleNamespace(
         speculative_algorithm="DFLASH",
         speculative_num_steps=7,
+        speculative_eagle_topk=1,
         speculative_num_draft_tokens=8,
         attention_backend="mla",
         drafter_attention_backend="mla",

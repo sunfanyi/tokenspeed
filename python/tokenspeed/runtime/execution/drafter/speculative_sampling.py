@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.sampling import (
     DraftSampleWorkspace,
+    VocabShardDraftInputs,
     draft_sample_and_record,
     draft_sample_workspace,
     vocab_shard_draft_record,
@@ -234,6 +235,34 @@ class DraftProposalSampler:
                     (vocab_size,), -1, dtype=torch.int32, device=device
                 )
                 self._inverse_vocab_map.scatter_(0, mapped, draft_columns)
+
+    def batch_shard_inputs(self) -> VocabShardDraftInputs | None:
+        """Expose the active batch's views without transferring sampler ownership.
+
+        Per-request offsets, unsharded sampling and hot vocabularies retain
+        the regular proposal path.
+        """
+        if self._round_offsets is not None or self._shard_ranks is None:
+            return None
+        assert self._shard_stats is not None and self._shard_landing is not None
+        assert self._offsets_pool is not None
+        return VocabShardDraftInputs(
+            slots=self._req_pool_indices_buf,
+            writes=self._state_write_req_pool_indices_buf,
+            temperature=self._pools.temperature,
+            top_k=self._draft_top_k,
+            top_p=self._pools.top_p,
+            seed=self._pools.seed,
+            frontier=self._valid_cache_lengths,
+            offsets=self._offsets_pool,
+            stats=self._shard_stats,
+            landing=self._shard_landing,
+            draft_probs=self._draft_probs,
+            out=self._gumbel_out,
+            sentinel=float(self._sentinel),
+            spec_num_tokens=self._spec_num_tokens,
+            ranks=self._shard_ranks,
+        )
 
     def _check_step(self, step: int) -> None:
         """Refuse a draft step without a verify column."""

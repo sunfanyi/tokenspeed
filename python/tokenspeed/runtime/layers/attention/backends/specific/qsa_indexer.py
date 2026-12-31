@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qwen4_exp_qsa_block_topk_auto_plan,
     qwen4_exp_qsa_block_topk_check_plan,
 )
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -45,7 +46,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
     GroupTableStacks,
 )
-from tokenspeed.runtime.layers.attention.backends.support import CudaGraphSupport
+from tokenspeed.runtime.layers.attention.backends.support import (
+    CudaGraphSupport,
+    TreeSupport,
+)
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -126,6 +130,8 @@ class QSAIndexerBackend(AttentionBackend):
     def __init__(self, config: AttnConfig, full_attn_backend: CacheGroupRouter) -> None:
         super().__init__(config, config.component(SoftmaxAttnConfig))
         self._config = config
+        self.tree_verify = self.tree_draft = None
+        self._tree_lane_buffers = {}
         self.full_attn_backend = full_attn_backend
         self.max_context_len = int(config.context_len)
         self._table_specs: tuple[GroupTableSpec, ...] = ()
@@ -140,6 +146,45 @@ class QSAIndexerBackend(AttentionBackend):
         self._topk_plans: dict[tuple[int, int, int], QSATopKAutoPlan | None] = {}
         self._qsa_config = config.component(QSAConfig)
         self._capture_graph_variant: str | None = None
+
+    def preallocate_tree_lanes(self, max_bs: int, width: int) -> int:
+        from tokenspeed.runtime.layers.attention.qsa.tree import allocate_tree_lanes
+
+        if not self._tree_lane_buffers:
+            self._tree_lane_buffers = allocate_tree_lanes(
+                self.cache_pool, max_bs * width, self._config.dtype
+            )
+        return sum(
+            t.nbytes for buffers in self._tree_lane_buffers.values() for t in buffers
+        )
+
+    def tree_lane_buffers(
+        self, layer_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._tree_lane_buffers[self.cache_pool._field_layer_id(layer_id)]
+
+    def tree_support(self) -> TreeSupport:
+        # A one-child Harness tree has no QSA branch workspace.
+        if current_platform().is_ppu and self._config.speculative_eagle_topk > 1:
+            return TreeSupport(None, None)
+        return super().tree_support()
+
+    def bind_tree_verify(self, inputs):
+        self.tree_verify = inputs
+
+    def bind_tree_draft(self, inputs):
+        self.tree_draft = inputs
+
+    def tree_active(self, mode: ForwardMode) -> bool:
+        return (self.tree_draft is not None and self.tree_draft.active) or (
+            self.tree_verify is not None and mode.is_decode()
+        )
+
+    def tree_boundary_keys(self, layer_id: int, bs: int) -> torch.Tensor:
+        return self._verify_state.boundary_keys(layer_id, bs)
+
+    def tree_qsa_locs(self, bs: int) -> torch.Tensor:
+        return self._verify_state.tree_qsa_locs(bs)
 
     def _table_specs_for(self, cache_pool: CachePool) -> tuple[GroupTableSpec, ...]:
         """Validate this view's indexer groups without publishing any state."""
@@ -292,12 +337,12 @@ class QSAIndexerBackend(AttentionBackend):
         return self._verify_state.verify_staging_buffers(layer_id, bs)
 
     def commit_after_mtp_verify(
-        self, accepted_lengths: torch.Tensor, *, num_extends: int
+        self, accepted_lengths: torch.Tensor, *, num_extends: int, accepted_path=None
     ) -> None:
         """Commit accepted decode rows, excluding the leading extend requests."""
         if self._verify_state is not None:
             self._verify_state.commit_after_mtp_verify(
-                accepted_lengths, num_extends=num_extends
+                accepted_lengths, num_extends=num_extends, accepted_path=accepted_path
             )
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:

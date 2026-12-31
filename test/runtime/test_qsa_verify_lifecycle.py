@@ -88,16 +88,19 @@ def _runner(
     full_backend.device = "cpu"
 
     def commit_recurrent(accepted_lengths, *, num_extends, accepted_path):
+        assert accepted_path is None
         if num_extends:
             return
         events.append("recurrent")
         commits["recurrent"].append(accepted_lengths.tolist())
 
-    def commit_ple(accepted_lengths):
+    def commit_ple(accepted_lengths, *, accepted_path):
+        assert accepted_path is None
         events.append("ple")
         commits["ple"].append(accepted_lengths.tolist())
 
-    def commit_qsa(accepted_lengths, *, num_extends):
+    def commit_qsa(accepted_lengths, *, num_extends, accepted_path):
+        assert accepted_path is None
         events.append("qsa")
         commits["qsa"].append((accepted_lengths.tolist(), num_extends))
 

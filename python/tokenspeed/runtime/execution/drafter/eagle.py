@@ -517,14 +517,18 @@ class Eagle(HiddenStateDrafter):
         bs: int,
         draft_input: EagleDraftInput,
         narrowing: AcceptedPrefixPublisher,
+        *,
+        inputs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[LogitsProcessorOutput, DsaTopKState]:
 
         buffers = self.input_buffers
         forward_mode = draft_input.forward_mode
 
-        input_ids, gather_ids = self._get_first_step_input(
-            draft_input, bs, draft_input.input_num_tokens
-        )
+        if inputs is None:
+            inputs = self._get_first_step_input(
+                draft_input, bs, draft_input.input_num_tokens
+            )
+        input_ids, gather_ids = inputs
         draft_model = self.draft_model_runner.model
         input_num_tokens = draft_input.input_num_tokens
 
@@ -666,20 +670,15 @@ class Eagle(HiddenStateDrafter):
         if self.decode_overlap is not None:
             self.decode_overlap.record_prefix()
 
+        # Each draft step processes one row per lane, independent of verify width.
+        step_global_num_tokens = global_num_tokens
+        if self.dp_size > 1 or (lanes > 1 and global_num_tokens is not None):
+            rank_bs = global_bs if global_bs is not None else [bs] * self.world_size
+            step_global_num_tokens = (
+                rank_bs if lanes == 1 else [count * lanes for count in rank_bs]
+            )
+
         for i in range(first_step, self.spec_num_steps):
-            # make a ctx every time model runner forward
-            # Multi-step decode is pure DECODE mode: one token per request.
-            # global_num_tokens must reflect each rank's batch size, not the
-            # target model's total tokens (which may be bs * spec_num_tokens).
-            step_global_num_tokens = global_num_tokens
-
-            if self.dp_size > 1:
-                if global_bs is not None:
-                    step_global_num_tokens = global_bs
-                else:
-                    # CUDA graph capture path: uniform batch size across ranks.
-                    step_global_num_tokens = [bs] * self.world_size
-
             ctx = ForwardContext(
                 bs=bs,
                 num_extends=0,
@@ -791,7 +790,9 @@ class Eagle(HiddenStateDrafter):
         """Step 0 of a draft tree: the best K candidates become the lanes.
         Returns their ``[bs, K]`` tokens and ``[bs * K, hidden]`` rows."""
         topk = self.lanes_per_request
-        lane_tokens = self.draft_tree.seed(bs, *self._score_candidates(logits_output))
+        lane_tokens = self.draft_tree.seed(
+            bs, *self._tree_candidates(logits_output, bs, frontier, 0)
+        )
         self.tree_lanes.lane_mask[: bs * topk].view(bs, topk).copy_(
             self._tree_seed_lane_mask
         )
@@ -810,7 +811,9 @@ class Eagle(HiddenStateDrafter):
         lane_tokens = self.draft_tree.expand(
             bs,
             step,
-            *self._score_candidates(logits_output),
+            *self._tree_candidates(
+                logits_output, bs, self.tree_lanes.frontier[:bs], step
+            ),
             None if last else (lane_mask, logits_output.hidden_states, next_hidden),
         )
         return lane_tokens, next_hidden
@@ -825,12 +828,14 @@ class Eagle(HiddenStateDrafter):
         self.tree_spec.draft_parent_buf[:bs].copy_(parent)
         return tokens
 
+    def _tree_candidates(self, logits_output, bs, frontier, step):
+        return self._score_candidates(logits_output)
+
     def _score_candidates(
         self, logits_output: LogitsProcessorOutput
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Each draft row's best K candidates: ``[rows, K]`` log-probabilities
-        (best first) and tokens. The one place a drafter decides how the tree
-        scores candidates; DraftTree only records and selects."""
+        (best first) and tokens."""
         logits = logits_output.next_token_logits
         if logits.shape[-1] != self.tree_vocab_size:
             raise RuntimeError(
