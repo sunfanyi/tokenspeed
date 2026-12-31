@@ -86,3 +86,81 @@ def merge_keys(Peers, rank, Epoch, Slots, TopK, Packet, Landing, Ids, Values):
     # Every receiver waits for all eight peers. Before this slot can be
     # reused, all receivers must have started the intervening exchange.
     tl.store(Epoch, tag)
+
+
+# For small K the verifier only needs the probability of each token in
+# the truncated proposal. Carry a fixed-size packet so every request
+# executes the same TP collective on graph replay. Larger K and greedy
+# share the ordinary full-support stats/record path.
+@triton.jit
+def draw_candidates(
+    Values,
+    Ids,
+    Slots,
+    Writes,
+    Temp,
+    TopK,
+    TopP,
+    Seeds,
+    Frontier,
+    Q,
+    Token,
+    Step,
+    First,
+    Sentinel,
+    Q_STRIDE: tl.constexpr,
+    SPEC_N: tl.constexpr,
+    SALT: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Different CTAs own disjoint dense Q intervals. No inter-CTA synchronization.
+    tile = tl.program_id(1)
+    lane = tl.arange(0, 32)
+    slot = tl.load(Slots)
+    write = tl.load(Writes).to(tl.int64)
+    temp = tl.maximum(tl.load(Temp + slot).to(tl.float32), 1.0e-20)
+    kk = tl.load(TopK + slot)
+    pp = tl.load(TopP + slot)
+    x = tl.load(Values + lane)
+    ids = tl.load(Ids + lane)
+    high = tl.max(x, 0)
+
+    # Compute (x - max) / T for the prefix, including
+    # the first crossing. top_k returns values descending, lowest id first.
+    unnorm = tl.where(lane < kk, tl.exp((x - high) / temp), 0.0)
+    mass = tl.sum(unnorm, 0)
+    cum = tl.cumsum(unnorm, 0)
+    last = tl.minimum(tl.sum((cum < pp * mass).to(tl.int32), 0), kk - 1)
+    # +inf and NaNs sort above finite logits. All -inf is also invalid.
+    z = x / temp
+    bad = tl.sum(((x != x) | (z == float("inf"))).to(tl.int32), 0) > 0
+    invalid = bad | (high == -float("inf")) | (high / temp == -float("inf"))
+    keep = (lane <= last) & (z > -float("inf")) & ~invalid
+    z = tl.where(keep, z, -float("inf"))
+    # The full draft sampler uses (x / T) - max(x / T), not (x - max) / T.
+    peak = tl.max(z, 0)
+    weight = tl.where(keep, tl.exp(z - peak), 0.0)
+    q = weight / tl.sum(weight, 0)
+
+    # Clear stale q, including when this slot/frame held dense proposals.
+    # Only this CTA will scatter to its interval below.
+    start = tile * BLOCK
+    cols = start + tl.arange(0, BLOCK)
+    dst = Q + write * Q_STRIDE
+    tl.store(dst + cols, tl.where(invalid, Sentinel, 0.0), mask=cols < N)
+    tl.debug_barrier()
+    local = ids - First
+    own = (local >= start) & (local < start + BLOCK) & (local < N)
+    tl.store(dst + local, q, mask=own & keep)
+
+    if tile == 0:
+        seed = tl.load(Seeds + slot).to(tl.int64)
+        offset = tl.load(Frontier + slot).to(tl.int64) * SPEC_N + SALT + Step
+        u = tl.maximum(tl.rand(tl.randint(seed, offset), ids), 1.0e-7)
+        # Subtract the same peak used by q. At low T a common large
+        # offset can swallow Gumbel noise and bias ties towards low IDs.
+        score = tl.where(keep, (z - peak) - tl.log(-tl.log(u)), -float("inf"))
+        best = tl.max(score, 0)
+        token = tl.min(tl.where(score == best, ids, 2147483647), 0)
+        tl.store(Token, tl.where(invalid, 0, token))
