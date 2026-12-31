@@ -219,7 +219,7 @@ def _checkpoint_architectures(
     return list(architectures) if isinstance(architectures, list) else []
 
 
-_MEGA_MOE_BACKENDS = ("mega_moe", "deep_gemm_mega_moe")
+MEGA_MOE_BACKENDS = ("mega_moe", "deep_gemm_mega_moe")
 
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
@@ -384,7 +384,7 @@ def validate_context_parallel_roles(
             f"or decode (got {disaggregation_mode!r})"
         )
     if qcp_size > 1:
-        # ModelConfig checks the aggregated target once the checkpoint resolves.
+        # ModelConfig validates the target and draft after checkpoint resolution.
         if disaggregation_mode != "prefill" and not (
             disaggregation_mode == "null" and kvp_size == 1
         ):
@@ -1319,8 +1319,8 @@ class ServerArgs:
         if self.speculative_algorithm != "DSPARK":
             raise ValueError("DP-local CUDA graphs currently require DSPARK")
         if (
-            self.moe_backend not in _MEGA_MOE_BACKENDS
-            or (self.draft_moe_backend or self.moe_backend) not in _MEGA_MOE_BACKENDS
+            self.moe_backend not in MEGA_MOE_BACKENDS
+            or (self.draft_moe_backend or self.moe_backend) not in MEGA_MOE_BACKENDS
         ):
             raise ValueError(
                 "DP-local CUDA graphs require MegaMoE for both target and draft"
@@ -2145,40 +2145,6 @@ class ServerArgs:
                 logger.warning("--mm-encoder-tp-mode data on nnodes>1 is experimental")
 
         logger.info(f"Parallelism configuration:\n{self.mapping!s}")
-
-    def validate_qwen4_qcp(self) -> None:
-        """Qwen4 QSA owns query rows; recurrent layers own heads on every row."""
-        attn = self.mapping.attn
-        if self.device != "cuda":
-            raise ValueError("Qwen4 QSA query context parallelism requires a GPU")
-        if self.moe_backend not in _MEGA_MOE_BACKENDS or self.all2all_backend != "none":
-            raise ValueError(
-                "Qwen4 QCP uses MegaMoE for the scattered expert rows; "
-                "set --moe-backend mega_moe --all2all-backend none"
-            )
-        if self.disaggregation_mode != "null" or self.decode_monokernel:
-            raise ValueError(
-                "Qwen4 QCP requires aggregated serving without monokernels"
-            )
-        if (
-            self.speculative_algorithm not in (None, "MTP")
-            or self.speculative_draft_tree
-        ):
-            raise ValueError("Qwen4 QCP supports chain MTP or no speculation")
-        if not (self.disable_prefill_graph or self.enforce_eager):
-            raise ValueError("Qwen4 QCP requires --disable-prefill-graph")
-        if (
-            self.mapping.has_pp
-            or attn.head_tp_size != 1
-            or attn.kvp_size != 1
-            or self.mapping.linear_attn.tp_size != attn.qcp_size
-            or self.mapping.moe.tp_size != 1
-            or self.mapping.moe.ep_size != attn.qcp_size
-        ):
-            raise ValueError(
-                "Qwen4 QCP requires PP1, replicated QSA heads "
-                "and KV, GDN TP and EP equal to QCP, and MoE TP1"
-            )
 
     def _validate_decode_tp_layouts(self):
         """Constraints of the TP layouts over ranks holding different rows:

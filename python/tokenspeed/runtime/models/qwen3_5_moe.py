@@ -34,7 +34,6 @@ from tokenspeed_kernel.ops.moe import try_router_gemm_nvfp4
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig
-from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -219,7 +218,6 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             moe_backend.is_flashinfer_cutedsl() or moe_backend.is_deep_gemm()
         )
         self.use_mega_moe = moe_backend.is_mega_moe()
-        query_sharded = mapping.attn.has_qcp and isinstance(config, Qwen4ExpTextConfig)
         if self.use_mega_moe:
             if mapping.moe.ep_size <= 1:
                 raise ValueError("Qwen3.5 MegaMoE requires EP>1")
@@ -239,13 +237,13 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                     "EPLB or redundant experts"
                 )
             if mapping.attn.tp_size == mapping.moe.tp_ep_size and not (
-                query_sharded
+                mapping.attn.has_qcp
                 and mapping.moe.tp_size == 1
-                and mapping.attn.tp_group == mapping.moe.ep_group
+                and mapping.attn.qcp_group == mapping.moe.ep_group
             ):
                 raise ValueError(
                     "MegaMoE requires scattered MoE rows: equal attention TP and "
-                    "MoE TP*EP widths need Qwen4 QCP with EP over the query group"
+                    "MoE TP*EP widths need EP over the query shard group"
                 )
         self.comm_manager = CommManager(
             mapping=mapping,
@@ -253,7 +251,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             is_moe=True,
             prev_is_moe=_is_moe_layer(layer_index - 1, config),
             dense_batch_invariant=False,
-            query_sharded=query_sharded,
+            query_sharded=mapping.attn.has_qcp,
         )
 
         if self.tp_size > config.num_experts:

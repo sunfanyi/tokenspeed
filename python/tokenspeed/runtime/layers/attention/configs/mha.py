@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 import torch
 
-from tokenspeed.runtime.configs.model_config import ModelConfig, is_qwen4_exp
+from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -99,15 +99,7 @@ class MHAConfig(SoftmaxAttnConfig):
 
         hf_config = model_config.hf_config
         attn = server_args.mapping.attn
-        qsa_qcp = (
-            attn.qcp_size > 1
-            and (not is_draft or server_args.speculative_algorithm == "MTP")
-            and is_qwen4_exp(hf_config)
-            and getattr(model_config.hf_text_config, "indexer_n_heads", None)
-            is not None
-        )
-        if qsa_qcp and not is_draft:
-            server_args.validate_qwen4_qcp()
+        qsa_qcp = attn.has_qcp and model_config.qsa_qcp
         cache_layer_types = resolve_cache_layer_types(
             hf_config,
             num_layers=model_config.num_attention_layers,

@@ -267,6 +267,8 @@ class AttnConfig:
         if self.kv_cache_dtype == torch.int8:
             raise ValueError("INT8 KV cache is not supported by the runtime")
         if self.qcp_size > 1 and softmax_components[0].qsa_qcp:
+            if torch.device(self.device).type != "cuda":
+                raise ValueError("Qwen4 QSA query context parallelism requires a GPU")
             if (
                 self.kvp_size != 1
                 or self.kv_cache_dtype not in (torch.bfloat16, torch.float8_e4m3fn)

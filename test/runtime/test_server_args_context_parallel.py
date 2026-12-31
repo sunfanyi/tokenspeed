@@ -201,6 +201,8 @@ def test_the_prefill_role_accepts_a_full_tp_query_shard():
 
 
 def test_aggregated_qcp_checks_the_resolved_modelscope_target(monkeypatch, tmp_path):
+    from dataclasses import replace
+
     from transformers import Qwen3Config
 
     from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4MoeConfig
@@ -228,6 +230,17 @@ def test_aggregated_qcp_checks_the_resolved_modelscope_target(monkeypatch, tmp_p
     config = MHAConfig.generate(args, target)
     assert config.qcp_size == 2 and config.kvp_size == 1
     assert config.component(MHAConfig).attn_tp_size == 1
+    with pytest.raises(ValueError, match="replicated BF16 or FP8"):
+        replace(config, kv_cache_mxfp8=True)
+
+    for override, reason in (
+        ("--moe-backend=deep_gemm", "--moe-backend mega_moe"),
+        ("--disaggregation-mode=prefill", "requires aggregated serving"),
+    ):
+        unsupported = prepare_server_args([*argv, override])
+        unsupported.mapping.rank = 0
+        with pytest.raises(ValueError, match=reason):
+            load_model_config(unsupported, str(tmp_path / "qwen4"), draft_of=None)
 
     Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path / "qwen3")
     with pytest.raises(ValueError, match="requires --disaggregation-mode prefill"):

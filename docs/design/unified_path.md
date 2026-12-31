@@ -3166,15 +3166,12 @@ backend declares `CudaGraphSupport(prefill_graph=False)` under a query shard
 and the executor never captures one (it also refuses to replay a prefill
 graph for a sharded forward). A graph-capable form needs equal padding on
 every rank so the gathers are even collectives inside the captured segment.
-For DSA, `validate_context_parallel_roles` checks the prefill role and
-`AttnConfig` requires `--kv-parallel-size` to equal the shard width.
-The aggregated exception is checked against the resolved Qwen4 QSA target,
-with its replicated layout validated by `validate_qwen4_qcp`. Other checks
-cover MIXED rounds, attention DP and
-dense / MoE groups that are neither 1 nor the attention TP width in
-`validate_qcp`; the shard width (`N == attn.tp_size`) in `Mapping`; and the
-attention family (GPU DSA), device, and KV cache (bf16: the gathered write is
-`latent_store`, native rows only) in `AttnConfig`, which sees them resolved.
+At startup, `Mapping` fixes the query group to the attention TP width.
+`validate_qcp` rejects mixed batches, attention DP and incompatible dense
+or MoE groups. `validate_context_parallel_roles` allows aggregated QCP
+only with replicated KV. After checkpoint resolution, `ModelConfig` checks
+the Qwen4 QSA target, its layout and any chain MTP head. `AttnConfig`
+checks the resolved device and KV format for each attention family.
 
 ## Runtime sizes reuse binaries
 
